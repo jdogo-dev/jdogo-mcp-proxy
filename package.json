@@ -1,0 +1,37 @@
+{
+  "name": "@jdogo/mcp-proxy",
+  "version": "2.5.0-dev.0",
+  "description": "Put JDogo in front of any MCP server: large JSON tool results become compact JDogo when that is lossless and saves tokens. Byte for byte the same rules as the Java proxy (spec 2.4).",
+  "license": "Apache-2.0",
+  "homepage": "https://jdogo.dev/docs/mcp",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jdogo-dev/jdogo-js.git",
+    "directory": "mcp-proxy"
+  },
+  "type": "commonjs",
+  "main": "dist/proxy.js",
+  "types": "dist/proxy.d.ts",
+  "bin": {
+    "jdogo-mcp-proxy": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "node tests/vectors.test.js && node tests/process.test.js"
+  },
+  "dependencies": {
+    "jdogo": "^2.4.0",
+    "js-tiktoken": "1.0.21"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "typescript": "^7.0.2"
+  }
+}
