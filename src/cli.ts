@@ -1,0 +1,187 @@
+#!/usr/bin/env node
+// npx @jdogo/mcp-proxy [options] -- <server command> [args...]
+// Same options, rules and report as the Java proxy (java -jar jdogo-cli.jar mcp proxy).
+import { spawn } from "child_process";
+import {
+  DEFAULT_MAX_BLOCK_CHARS, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_PENDING_CALLS, DEFAULT_PENDING_TTL_MILLIS,
+  ProxyConfig, ProxyState, defaultConfig, rewriteServerMessage, trackClientMessage,
+} from "./proxy";
+import { setEncoding } from "./tokens";
+
+const HELP = `JDogo MCP Optimization Proxy
+Usage: npx @jdogo/mcp-proxy [options] -- <server command> [args...]
+
+Options:
+  --min-chars <N>                Smallest JSON text to consider (default: 400)
+  --exclude <a,b>                Tool names never rewritten
+  --encoding <o200k_base|cl100k_base> Tokenizer encoding (default: o200k_base)
+  --report                       Print tool savings report to stderr on exit
+  --dry-run                      Measure and report but forward everything unchanged
+  --max-frame-bytes <N>          Messages longer than this pass through unparsed (default: ${DEFAULT_MAX_FRAME_BYTES})
+  --max-block-chars <N>          Text blocks longer than this are never rewritten (default: ${DEFAULT_MAX_BLOCK_CHARS})
+  --max-pending <N>              Most tool calls awaiting a response (default: ${DEFAULT_MAX_PENDING_CALLS})
+  --pending-ttl-seconds <N>      Responses later than this pass through unchanged (default: ${DEFAULT_PENDING_TTL_MILLIS / 1000})
+  --                             Command separator (required; child command follows)
+`;
+
+export interface Parsed { config: ProxyConfig; report: boolean; command: string[] }
+
+/** Parses the options; prints help or an error to stderr and returns null when the proxy should not start. */
+export function parseArgs(args: string[], err: (s: string) => void = (s) => process.stderr.write(s)): Parsed | null {
+  if (args.some((a) => a === "-h" || a === "--help" || a === "help") && !args.includes("--")) { err(HELP); return null; }
+  const sep = args.indexOf("--");
+  if (sep === -1 || sep === args.length - 1) {
+    err("Error: Missing target server command separator '--'.\nUsage: npx @jdogo/mcp-proxy [options] -- <server command> [args...]\n");
+    return null;
+  }
+  const cfg = defaultConfig();
+  let report = false;
+  const value = (i: number, name: string): [string, number] | null => {
+    const a = args[i];
+    if (a.includes("=")) return [a.slice(a.indexOf("=") + 1), i];
+    if (i + 1 < sep) return [args[i + 1], i + 1];
+    err(`Error: Missing value for ${name}\n`);
+    return null;
+  };
+  for (let i = 0; i < sep; i++) {
+    const a = args[i];
+    const name = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+    if (name === "--min-chars") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      if (!/^-?\d+$/.test(v[0])) { err(`Error: Invalid number for --min-chars: ${v[0]}\n`); return null; }
+      cfg.minChars = Number(v[0]);
+    } else if (name === "--exclude") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      for (const t of v[0].split(",")) if (t.trim()) cfg.exclude.add(t.trim());
+    } else if (name === "--encoding") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      const e = v[0].toLowerCase();
+      if (e !== "o200k_base" && e !== "cl100k_base") { err(`Error: Unsupported encoding: ${v[0]} (expected o200k_base or cl100k_base)\n`); return null; }
+      cfg.tokenizer = e;
+    } else if (["--max-frame-bytes", "--max-block-chars", "--max-pending", "--pending-ttl-seconds"].includes(name)) {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      const n = /^\d+$/.test(v[0]) ? Number(v[0]) : -1;
+      if (n <= 0 || n > 2147483647) { err(`Error: ${name} needs a positive whole number: ${v[0]}\n`); return null; }
+      if (name === "--max-frame-bytes") cfg.maxFrameBytes = n;
+      else if (name === "--max-block-chars") cfg.maxBlockChars = n;
+      else if (name === "--max-pending") cfg.maxPendingCalls = n;
+      else cfg.pendingTtlMillis = n * 1000;
+    } else if (a === "--report") report = true;
+    else if (a === "--dry-run") cfg.dryRun = true;
+    else if (a === "-h" || a === "--help" || a === "help") { err(HELP); return null; }
+    else { err(`Error: Unknown proxy option: ${a}\n${HELP}`); return null; }
+  }
+  return { config: cfg, report, command: args.slice(sep + 1) };
+}
+
+/**
+ * Splits a byte stream into messages at '\n' only, keeping every byte. A message longer than maxBytes is handed on
+ * as it arrives, marked partial, and never parsed, so memory stays bounded (spec 2.4 rule 1.3).
+ */
+export class Framer {
+  private buf: Buffer[] = [];
+  private size = 0;
+  private streaming = false;
+
+  constructor(private readonly maxBytes: number, private readonly emit: (m: Buffer, partial: boolean) => void) {}
+
+  push(chunk: Buffer): void {
+    let pos = 0;
+    while (pos < chunk.length) {
+      const nl = chunk.indexOf(0x0a, pos);
+      const end = nl < 0 ? chunk.length : nl + 1;
+      if (this.streaming) {
+        this.emit(chunk.subarray(pos, end), true);
+        if (nl >= 0) this.streaming = false;
+        pos = end;
+        continue;
+      }
+      if (this.size + (end - pos) > this.maxBytes) {
+        this.buf.push(chunk.subarray(pos, end));
+        this.emit(Buffer.concat(this.buf), true);
+        this.buf = []; this.size = 0;
+        this.streaming = nl < 0;
+        pos = end;
+        continue;
+      }
+      this.buf.push(chunk.subarray(pos, end));
+      this.size += end - pos;
+      pos = end;
+      if (nl >= 0) {
+        this.emit(Buffer.concat(this.buf), false);
+        this.buf = []; this.size = 0;
+      }
+    }
+  }
+
+  end(): void {
+    if (this.size > 0) this.emit(Buffer.concat(this.buf), false);
+    this.buf = []; this.size = 0;
+    this.streaming = false;
+  }
+}
+
+const n0 = (x: number) => x.toLocaleString("en-US");
+const pad = (s: string, w: number, left = false) => (left ? s.padEnd(w) : s.padStart(w));
+
+/** The savings report, in the same format as the Java proxy's. */
+export function report(st: ProxyState): string {
+  const line = "-----------------------+----------+------------+--------------+-----------------+--------------+---------";
+  const row = (tool: string, c: number, r: number, j: number, d: number, s: number) =>
+    `${pad(tool, 22, true)} | ${pad(n0(c), 8)} | ${pad(n0(r), 10)} | ${pad(n0(j), 12)} | ${pad(n0(d), 15)} | ${pad(n0(s), 12)} | ${pad((j > 0 ? (s / j) * 100 : 0).toFixed(1), 7)}%`;
+  const out = ["=== JDogo MCP Proxy Report ===", "Token columns cover the rewritten blocks only; other results passed through unchanged.",
+    `${pad("Tool", 22, true)} | ${pad("Calls", 8)} | ${pad("Rewritten", 10)} | ${pad("JSON Tokens", 12)} | ${pad("JDogo + Instr", 15)} | ${pad("Saved Tokens", 12)} | ${pad("Saved %", 8)}`, line];
+  let c = 0, r = 0, j = 0, d = 0, s = 0;
+  for (const [tool, t] of [...st.tools.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    out.push(row(tool, t.calls, t.rewrittenBlocks, t.jsonTokens, t.jdogoTokensWithInstruction, t.savedTokens));
+    c += t.calls; r += t.rewrittenBlocks; j += t.jsonTokens; d += t.jdogoTokensWithInstruction; s += t.savedTokens;
+  }
+  out.push(line, row("Total", c, r, j, d, s));
+  if (st.oversizedFrames + st.oversizedBlocks + st.expiredCalls + st.droppedCalls + st.cancelledCalls > 0) {
+    out.push(`Passed through unchanged: ${st.oversizedFrames} oversized messages, ${st.oversizedBlocks} oversized blocks, ${st.expiredCalls} late responses, ${st.droppedCalls} dropped and ${st.cancelledCalls} cancelled calls`);
+  }
+  out.push("==============================");
+  return out.join("\n") + "\n";
+}
+
+export function main(args: string[]): void {
+  const parsed = parseArgs(args);
+  if (!parsed) { process.exitCode = 1; return; }
+  setEncoding(parsed.config.tokenizer);
+  const st = new ProxyState(parsed.config);
+  const [cmd, ...cmdArgs] = parsed.command;
+  const child = spawn(cmd, cmdArgs, { stdio: ["pipe", "pipe", "inherit"], shell: process.platform === "win32" });
+  child.on("error", (e) => { process.stderr.write(`McpProxy execution failed: ${e.message}\n`); process.exit(1); });
+
+  // client -> server: forwarded as received; tools/call requests are tracked
+  const fromClient = new Framer(parsed.config.maxFrameBytes, (m, partial) => {
+    if (!partial) trackClientMessage(st, m);
+    child.stdin.write(m);
+  });
+  process.stdin.on("data", (b: Buffer) => fromClient.push(b));
+  process.stdin.on("end", () => { fromClient.end(); child.stdin.end(); });
+  child.stdin.on("error", () => { /* the server went away; its exit ends the session */ });
+
+  // server -> client: rewritten when eligible, otherwise byte for byte
+  let inOversized = false;
+  const fromServer = new Framer(parsed.config.maxFrameBytes, (m, partial) => {
+    if (partial) {
+      if (!inOversized) st.oversizedFrames++;
+      inOversized = m[m.length - 1] !== 0x0a;
+      process.stdout.write(m);
+      return;
+    }
+    inOversized = false;
+    process.stdout.write(rewriteServerMessage(st, m));
+  });
+  child.stdout.on("data", (b: Buffer) => fromServer.push(b));
+  child.stdout.on("end", () => fromServer.end());
+
+  for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => child.kill(sig));
+  child.on("close", (code, signal) => {
+    if (parsed.report) process.stderr.write(report(st));
+    process.exitCode = code ?? (signal ? 1 : 0);
+  });
+}
+
+if (require.main === module) main(process.argv.slice(2));

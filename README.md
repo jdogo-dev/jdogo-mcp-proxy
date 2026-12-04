@@ -1,0 +1,47 @@
+# @jdogo/mcp-proxy
+
+Put [JDogo](https://jdogo.dev) in front of any MCP server. Large JSON tool results become compact JDogo, but only when that is lossless and costs fewer tokens; everything else passes through byte for byte.
+
+```bash
+npx @jdogo/mcp-proxy -- <server command> [args...]
+```
+
+For example, in an MCP client's configuration, wrap the command that starts the server:
+
+```json
+{ "command": "npx", "args": ["-y", "@jdogo/mcp-proxy", "--", "npx", "-y", "@modelcontextprotocol/server-everything"] }
+```
+
+## What it changes, and what it never changes
+
+- A `tools/call` result's text block that holds a JSON object or array of at least 400 characters is rewritten as an instruction line and a JDogo document, when that has fewer o200k tokens. The block gains `_meta.jdogo` with the token counts.
+- Every other byte stays as the server sent it: errors, other messages, other blocks, number spellings, escapes.
+- It never rewrites: blocks with text after the JSON value, decimals no double holds exactly, keys JavaScript would reorder, duplicate keys, or results from tools you exclude.
+- It never parses a message larger than 8 MiB, and it forgets calls after 10 minutes or 1,024 waiting calls.
+
+The rules are spec 2.4 ([SPEC_2.4.md](https://github.com/jdogo-dev/jdogo-spec)). This package and the Java proxy (`java -jar jdogo-cli.jar mcp proxy`) pass the same 37 recorded sessions byte for byte.
+
+## Options
+
+| Option | Default | |
+|---|---|---|
+| `--min-chars <N>` | 400 | Smallest JSON text to consider |
+| `--exclude <a,b>` | | Tool names never rewritten |
+| `--encoding <o200k_base\|cl100k_base>` | o200k_base | Tokenizer for the savings decision |
+| `--report` | | Print the savings per tool to stderr when the session ends |
+| `--dry-run` | | Measure and report, but forward everything unchanged |
+| `--max-frame-bytes <N>` | 8388608 | Larger messages pass through unparsed |
+| `--max-block-chars <N>` | 1000000 | Larger text blocks are never rewritten |
+| `--max-pending <N>` | 1024 | Most tool calls awaiting a response |
+| `--pending-ttl-seconds <N>` | 600 | Later responses pass through unchanged |
+
+Start with `--dry-run --report` to see what it would save on your own servers.
+
+## Development
+
+```bash
+npm ci && npm run build && npm test     # replays spec/fixtures/mcp_proxy_vectors.json, then a real session
+JDOGO_JAVA_CLI=path/to/jdogo-cli-2.4.0.jar npm test   # also checks the Java proxy gives identical bytes
+```
+
+Apache 2.0.
