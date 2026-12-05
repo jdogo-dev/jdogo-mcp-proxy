@@ -1,6 +1,7 @@
 // The MCP proxy's rules (spec 2.4), ported from the Java reference (jdogo-mcp McpProxy). Every decision and every
 // output byte must match the shared vectors in spec/fixtures/mcp_proxy_vectors.json.
-import { docEncode, docDecode, instructionFor } from "jdogo";
+import { encode, decode } from "jdogo";
+import { instructionFor } from "jdogo/prompt";
 import { Json, JsonObject, get, has, isNumber, isObject, parseJson, portable, sameValue } from "./json";
 import { countTokens } from "./tokens";
 
@@ -228,13 +229,13 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       if (value === undefined) continue;
       let jdogo: string;
       try {
-        jdogo = docEncode(value);
+        jdogo = encode(value);
       } catch {
         continue;
       }
       if (!jdogo) continue;
       try {
-        if (!sameValue(value, docDecode(jdogo))) continue;
+        if (!sameValue(value, decode(jdogo))) continue;
       } catch {
         continue;
       }
