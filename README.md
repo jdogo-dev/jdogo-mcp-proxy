@@ -41,7 +41,12 @@ Start with `--dry-run --report` to see what it would save on your own servers.
 
 ```bash
 npm ci && npm run build && npm test     # replays spec/fixtures/mcp_proxy_vectors.json, then a real session
-JDOGO_JAVA_CLI=path/to/jdogo-cli-2.4.0.jar npm test   # also checks the Java proxy gives identical bytes
+JDOGO_JAVA_CLI=path/to/jdogo-cli-3.0.0.jar npm test   # also checks the Java proxy gives identical bytes
 ```
 
 Apache 2.0.
+
+## Development
+
+In this repository the proxy depends on the `jdogo` package beside it (`"jdogo": "file:.."`), so its tests always run against the current code: build the root package first (`npm ci && npm run build` at the repository root). Publishing is guarded: `prepublishOnly` refuses while the dependency is not a released version, and the release job sets it (`npm pkg set dependencies.jdogo=^3.0.0`) after `jdogo` itself is on npm.
+

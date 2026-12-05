@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // npx @jdogo/mcp-proxy [options] -- <server command> [args...]
 // Same options, rules and report as the Java proxy (java -jar jdogo-cli.jar mcp proxy).
-import { spawn } from "child_process";
+import { spawnServer } from "./spawn";
 import {
   DEFAULT_MAX_BLOCK_CHARS, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_PENDING_CALLS, DEFAULT_PENDING_TTL_MILLIS,
   ProxyConfig, ProxyState, defaultConfig, rewriteServerMessage, trackClientMessage,
@@ -150,17 +150,21 @@ export function main(args: string[]): void {
   setEncoding(parsed.config.tokenizer);
   const st = new ProxyState(parsed.config);
   const [cmd, ...cmdArgs] = parsed.command;
-  const child = spawn(cmd, cmdArgs, { stdio: ["pipe", "pipe", "inherit"], shell: process.platform === "win32" });
+  const child = spawnServer(cmd, cmdArgs);
   child.on("error", (e) => { process.stderr.write(`McpProxy execution failed: ${e.message}\n`); process.exit(1); });
 
   // client -> server: forwarded as received; tools/call requests are tracked
   const fromClient = new Framer(parsed.config.maxFrameBytes, (m, partial) => {
     if (!partial) trackClientMessage(st, m);
-    child.stdin.write(m);
+    // Backpressure the other way: a server that reads slowly pauses the client's input.
+    if (!child.stdin!.write(m) && !process.stdin.isPaused()) {
+      process.stdin.pause();
+      child.stdin!.once("drain", () => process.stdin.resume());
+    }
   });
   process.stdin.on("data", (b: Buffer) => fromClient.push(b));
-  process.stdin.on("end", () => { fromClient.end(); child.stdin.end(); });
-  child.stdin.on("error", () => { /* the server went away; its exit ends the session */ });
+  process.stdin.on("end", () => { fromClient.end(); child.stdin!.end(); });
+  child.stdin!.on("error", () => { /* the server went away; its exit ends the session */ });
 
   // server -> client: rewritten when eligible, otherwise byte for byte
   let inOversized = false;
@@ -168,14 +172,22 @@ export function main(args: string[]): void {
     if (partial) {
       if (!inOversized) st.oversizedFrames++;
       inOversized = m[m.length - 1] !== 0x0a;
-      process.stdout.write(m);
+      toClient(m);
       return;
     }
     inOversized = false;
-    process.stdout.write(rewriteServerMessage(st, m));
+    toClient(rewriteServerMessage(st, m));
   });
-  child.stdout.on("data", (b: Buffer) => fromServer.push(b));
-  child.stdout.on("end", () => fromServer.end());
+  // Backpressure: when the client reads slower than the server writes, stop reading the server until the
+  // client has taken what is buffered, so output never piles up in memory.
+  function toClient(b: Uint8Array | string): void {
+    if (!process.stdout.write(b) && !child.stdout!.isPaused()) {
+      child.stdout!.pause();
+      process.stdout.once("drain", () => child.stdout!.resume());
+    }
+  }
+  child.stdout!.on("data", (b: Buffer) => fromServer.push(b));
+  child.stdout!.on("end", () => fromServer.end());
 
   for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => child.kill(sig));
   child.on("close", (code, signal) => {
