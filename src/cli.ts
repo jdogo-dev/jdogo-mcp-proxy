@@ -22,6 +22,9 @@ Options:
   --max-pending <N>              Most tool calls awaiting a response (default: ${DEFAULT_MAX_PENDING_CALLS})
   --pending-ttl-seconds <N>      Responses later than this pass through unchanged (default: ${DEFAULT_PENDING_TTL_MILLIS / 1000})
   --                             Command separator (required; child command follows)
+
+Token counts use OpenAI's tokenizers. For other models (Claude, Gemini, ...) they are estimates:
+the savings are real, the exact numbers differ.
 `;
 
 export interface Parsed { config: ProxyConfig; report: boolean; command: string[] }

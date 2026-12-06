@@ -23,16 +23,17 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/vendor-tokenizer.js",
     "test": "node tests/vectors.test.js && node tests/process.test.js && node tests/spawn.test.js && node tests/backpressure.test.js",
     "prepublishOnly": "node scripts/check-publishable.js"
   },
   "dependencies": {
-    "jdogo": "file:..",
-    "js-tiktoken": "1.0.21"
+    "base64-js": "^1.5.1",
+    "jdogo": "file:.."
   },
   "devDependencies": {
     "@types/node": "^20.19.43",
+    "js-tiktoken": "1.0.21",
     "typescript": "^7.0.2"
   }
 }
