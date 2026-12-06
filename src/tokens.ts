@@ -1,11 +1,14 @@
 // Exact token counts, the same as the Java proxy's (jtokkit). Like jtokkit, text that spells a special token such as
 // <|endoftext|> is refused (it throws), and the proxy then forwards the whole message unchanged.
-import { Tiktoken } from "js-tiktoken/lite";
-import o200k_base from "js-tiktoken/ranks/o200k_base";
-import cl100k_base from "js-tiktoken/ranks/cl100k_base";
+// The tokenizer core and the two encodings are copied from js-tiktoken into dist/vendor at build time
+// (scripts/vendor-tokenizer.js), so an install fetches about 3.4 MB instead of the whole 22 MB package.
+import type { Tiktoken as TiktokenType, TiktokenBPE } from "js-tiktoken/lite";
+const { Tiktoken } = require("./vendor/js-tiktoken/lite.cjs") as { Tiktoken: typeof TiktokenType };
+const o200k_base = require("./vendor/js-tiktoken/o200k_base.cjs") as TiktokenBPE;
+const cl100k_base = require("./vendor/js-tiktoken/cl100k_base.cjs") as TiktokenBPE;
 
 let name = "o200k_base";
-let enc: Tiktoken | undefined;
+let enc: TiktokenType | undefined;
 
 /** o200k_base (the default) or cl100k_base. */
 export function setEncoding(encoding: string): void {
