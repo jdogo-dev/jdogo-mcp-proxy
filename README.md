@@ -15,11 +15,12 @@ For example, in an MCP client's configuration, wrap the command that starts the 
 ## What it changes, and what it never changes
 
 - A `tools/call` result's text block that holds a JSON object or array of at least 400 characters is rewritten as an instruction line and a JDogo document, when that has fewer o200k tokens. The block gains `_meta.jdogo` with the token counts.
+- Since 3.1.0 it also reads what many servers send instead of plain JSON: the `str()` of Python values (`[{'id': 1, 'paid': True}]`, as the SQLite server sends), and up to three lines of text before the JSON (`Contents of https://...:`, as the fetch server sends; the lines are kept as they are). `_meta.jdogo.source` says `python` or `lines`.
 - Every other byte stays as the server sent it: errors, other messages, other blocks, number spellings, escapes.
-- It never rewrites: blocks with text after the JSON value, decimals no double holds exactly, keys JavaScript would reorder, duplicate keys, or results from tools you exclude.
+- It never rewrites: blocks with text after the JSON value, Python values JSON cannot hold exactly (tuples, `Decimal`, `datetime`, `nan`), decimals no double holds exactly, keys JavaScript would reorder, duplicate keys, or results from tools you exclude.
 - It never parses a message larger than 8 MiB, and it forgets calls after 10 minutes or 1,024 waiting calls.
 
-The rules are spec 2.4 ([SPEC_2.4.md](https://github.com/jdogo-dev/jdogo-spec)). This package and the Java proxy (`java -jar jdogo-cli.jar mcp proxy`) pass the same 37 recorded sessions byte for byte.
+The rules are spec 2.4 ([SPEC_2.4.md](https://github.com/jdogo-dev/jdogo-spec)). This package and the Java proxy (`java -jar jdogo-cli.jar mcp proxy`) pass the same 47 recorded sessions byte for byte.
 
 ## Options
 
