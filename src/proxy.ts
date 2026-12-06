@@ -4,6 +4,7 @@ import { encode, decode } from "jdogo";
 import { instructionFor } from "jdogo/prompt";
 import { Json, JsonObject, get, has, isNumber, isObject, parseJson, portable, sameValue } from "./json";
 import { countTokens } from "./tokens";
+import { pythonToJson } from "./python";
 
 export const DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_MAX_BLOCK_CHARS = 1_000_000;
@@ -218,14 +219,11 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
         st.oversizedBlocks++;
         continue;
       }
-      let parsed: Json;
-      try {
-        parsed = parseJson(original);
-      } catch {
-        continue;
-      }
-      if (!isObject(parsed) && !Array.isArray(parsed)) continue;
-      const value = portable(parsed);
+      // A JSON object or array (rule 3.1), the same value written as a Python literal (rule 3.7), or a few
+      // lines of text and then JSON to the end (rule 3.8). Anything else is left untouched.
+      const cand = candidate(original);
+      if (!cand) continue;
+      const value = portable(cand.json);
       if (value === undefined) continue;
       let jdogo: string;
       try {
@@ -239,7 +237,7 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       } catch {
         continue;
       }
-      const replacement = instructionFor(jdogo) + "\n" + jdogo;
+      const replacement = cand.kept + instructionFor(jdogo) + "\n" + jdogo;
       const jsonTokens = countTokens(original); // throws on special-token text: the message passes unchanged
       const sentTokens = countTokens(replacement);
       if (sentTokens >= jsonTokens) continue;
@@ -254,7 +252,7 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       if (!st.config.dryRun) {
         edits.push({
           index: i, text: replacement,
-          meta: `{"jsonTokens":${jsonTokens},"jdogoTokens":${jdogoTokens},"instructionTokens":${instructionTokens},"savedTokens":${savedTokens},"tokenizer":${JSON.stringify(st.config.tokenizer)}}`,
+          meta: `{"jsonTokens":${jsonTokens},"jdogoTokens":${jdogoTokens},"instructionTokens":${instructionTokens},"savedTokens":${savedTokens},"tokenizer":${JSON.stringify(st.config.tokenizer)}${cand.source ? `,"source":${JSON.stringify(cand.source)}` : ""}}`,
         });
       }
     }
@@ -266,6 +264,55 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
   } catch {
     return line;
   }
+}
+
+// ------------------------------------------------------------------ what a block holds (rules 3.1, 3.7, 3.8)
+
+/** At most this many lines of text before the JSON are kept (rule 3.8)... */
+export const MAX_KEPT_LINES = 3;
+/** ...and at most this many characters, line breaks included. */
+export const MAX_KEPT_CHARS = 1000;
+
+export interface Candidate { json: Json; kept: string; source?: "python" | "lines" }
+
+/** The text as a JSON object or array with no duplicate key and nothing after it, or undefined. */
+function container(text: string): Json | undefined {
+  try {
+    const v = parseJson(text);
+    return isObject(v) || Array.isArray(v) ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The JSON object or array a text block holds, or undefined: the text itself as JSON (rule 3.1); the text as a
+ * Python literal (rule 3.7, source "python"); or one to MAX_KEPT_LINES lines of text, none starting with '[' or
+ * '{', then JSON that runs to the end of the text (rule 3.8, source "lines"). Nothing may follow the value.
+ */
+export function candidate(text: string): Candidate | undefined {
+  let n = container(text);
+  if (n !== undefined) return { json: n, kept: "" };
+  const py = pythonToJson(text);
+  if (py !== null) {
+    n = container(py);
+    if (n !== undefined) return { json: n, kept: "", source: "python" };
+  }
+  let start = 0;
+  for (let k = 1; k <= MAX_KEPT_LINES; k++) {
+    const nl = text.indexOf("\n", start);
+    if (nl < 0) return undefined;
+    const first = start < text.length ? text[start] : "";
+    if (first === "[" || first === "{") return undefined; // a line that starts like JSON is not text to keep
+    start = nl + 1;
+    if (start > MAX_KEPT_CHARS) return undefined;
+    const next = start < text.length ? text[start] : "";
+    if (next === "[" || next === "{") {
+      n = container(text.slice(start));
+      if (n !== undefined) return { json: n, kept: text.slice(0, start), source: "lines" };
+    }
+  }
+  return undefined;
 }
 
 // ------------------------------------------------------------------ splice (rule 3.4)
