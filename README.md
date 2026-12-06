@@ -41,12 +41,14 @@ Start with `--dry-run --report` to see what it would save on your own servers.
 
 ```bash
 npm ci && npm run build && npm test     # replays spec/fixtures/mcp_proxy_vectors.json, then a real session
-JDOGO_JAVA_CLI=path/to/jdogo-cli-3.0.0.jar npm test   # also checks the Java proxy gives identical bytes
+JDOGO_JAVA_CLI=path/to/jdogo-cli-3.0.1.jar npm test   # also checks the Java proxy gives identical bytes
 ```
 
+In this repository the proxy depends on the `jdogo` package beside it (`"jdogo": "file:.."`), so its tests always run against the current code: build the root package first (`npm ci && npm run build` at the repository root).
+
+## Releasing
+
+Set the version in `mcp-proxy/package.json`, merge, then push the tag `mcp-proxy-vX.Y.Z`. The workflow `release-mcp-proxy.yml` tests the proxy, points its dependency at the released `jdogo` (`^` the root package's version, which must already be on npm), tests again against it and publishes through npm trusted publishing. `prepublishOnly` refuses to publish while the dependency is still `file:..`.
+
 Apache 2.0.
-
-## Development
-
-In this repository the proxy depends on the `jdogo` package beside it (`"jdogo": "file:.."`), so its tests always run against the current code: build the root package first (`npm ci && npm run build` at the repository root). Publishing is guarded: `prepublishOnly` refuses while the dependency is not a released version, and the release job sets it (`npm pkg set dependencies.jdogo=^3.0.0`) after `jdogo` itself is on npm.
 
