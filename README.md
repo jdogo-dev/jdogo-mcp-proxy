@@ -13,6 +13,8 @@
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/node-18%2B-10b981?style=flat-square" alt="Node 18+"></a>
   <a href="https://github.com/jdogo-dev/jdogo-spec/blob/main/SPEC_2.4.md"><img src="https://img.shields.io/badge/spec-2.4-0f172a?style=flat-square" alt="Spec 2.4"></a>
   <a href="https://github.com/jdogo-dev/jdogo-js/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-10b981?style=flat-square" alt="Apache-2.0"></a>
+
+  <a href="https://youtu.be/r4_eN3yPzdk"><img src="https://img.shields.io/badge/YouTube-Watch%20Film%20(1%3A47)-ef4444?style=flat-square&logo=youtube&logoColor=white" alt="Watch Official Film"></a>
 </p>
 
 <p align="center">
