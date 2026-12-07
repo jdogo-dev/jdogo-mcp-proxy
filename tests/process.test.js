@@ -15,7 +15,7 @@ const input = [
 ].map((m) => JSON.stringify(m) + "\n").join("");
 
 const run = (cmd, args) => spawnSync(cmd, args, { input: Buffer.from(input), timeout: 30000 });
-const ts = run("node", [path.join(__dirname, "..", "dist", "cli.js"), "--report", "--", ...server]);
+const ts = run("node", [path.join(__dirname, "..", "dist", "cli.js"), "--report", "--min-chars", "400", "--", ...server]);
 assert.strictEqual(ts.status, 3, "the server's exit code is passed on: " + ts.stderr);
 const out = ts.stdout.toString("utf8").split("\n").filter(Boolean);
 assert.strictEqual(out.length, 4, "one response per request");
@@ -23,11 +23,12 @@ assert.strictEqual(out.length, 4, "one response per request");
 // What the core rules give for the server's own output (the server answers in order)
 const direct = run(server[0], [server[1]]);
 const serverLines = direct.stdout.toString("utf8").split("\n").filter(Boolean);
-const st = new P.ProxyState(P.defaultConfig());
+const st = new P.ProxyState(P.defaultConfig({ minChars: 400 }));
 input.split("\n").filter(Boolean).forEach((l) => P.trackClientMessage(st, Buffer.from(l + "\n")));
 const expected = serverLines.map((l) => Buffer.from(P.rewriteServerMessage(st, Buffer.from(l + "\n"))).toString("utf8").trimEnd());
 assert.deepStrictEqual(out, expected, "the CLI applies the core rules");
-assert.strictEqual(out[0], serverLines[0], "initialize passes byte for byte");
+assert.ok(out[0].includes('"instructions":') && out[0].includes(P.SESSION_NOTE.slice(0, 40)), "the response to initialize gains the session note");
+assert.strictEqual(out[0].replace(/,?"instructions":"[^"]*"/, ""), serverLines[0], "and nothing else in it changes");
 assert.strictEqual(out[2], serverLines[2], "a short text result passes byte for byte");
 assert.ok(out[1].includes('"_meta":{"jdogo":') && out[1].includes('"n":1e3'), "rows rewritten, other bytes kept");
 assert.ok(out[3].includes('"_meta":{"jdogo":'), "string id rewritten too");
@@ -42,3 +43,6 @@ if (process.env.JDOGO_JAVA_CLI) {
   console.log("Java proxy: identical session bytes and report");
 }
 console.log("CLI session: rewrites match the core rules, other messages unchanged, report printed, exit code passed on");
+
+// The default minimum (spec 2.4 rule 3.1): smaller results are left as they came
+assert.strictEqual(P.defaultConfig().minChars, 2000, "default minChars");

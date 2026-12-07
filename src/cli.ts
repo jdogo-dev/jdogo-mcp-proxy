@@ -12,11 +12,17 @@ const HELP = `JDogo MCP Optimization Proxy
 Usage: npx @jdogo/mcp-proxy [options] -- <server command> [args...]
 
 Options:
-  --min-chars <N>                Smallest JSON text to consider (default: 400)
+  --min-chars <N>                Smallest JSON text to consider (default: 2000)
   --exclude <a,b>                Tool names never rewritten
+  --mode <readable|compact>      readable (default): every value in full, best for models;
+                                 compact: smallest, values as prefixes, differences, dictionaries
   --encoding <o200k_base|cl100k_base> Tokenizer encoding (default: o200k_base)
   --report                       Print tool savings report to stderr on exit
   --dry-run                      Measure and report but forward everything unchanged
+  --no-session-note              Do not add the note about JDogo to the server's instructions
+  --end-mark                     End each table with a line that gives its row count
+  --max-result-chars <N>         Longest text sent for one result; a longer table is cut to its
+                                 first rows and says so (default: 0, no limit)
   --max-frame-bytes <N>          Messages longer than this pass through unparsed (default: ${DEFAULT_MAX_FRAME_BYTES})
   --max-block-chars <N>          Text blocks longer than this are never rewritten (default: ${DEFAULT_MAX_BLOCK_CHARS})
   --max-pending <N>              Most tool calls awaiting a response (default: ${DEFAULT_MAX_PENDING_CALLS})
@@ -53,9 +59,17 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
       const v = value(i, name); if (!v) return null; i = v[1];
       if (!/^-?\d+$/.test(v[0])) { err(`Error: Invalid number for --min-chars: ${v[0]}\n`); return null; }
       cfg.minChars = Number(v[0]);
+    } else if (name === "--max-result-chars") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      if (!/^\d+$/.test(v[0])) { err(`Error: Invalid number for --max-result-chars: ${v[0]}\n`); return null; }
+      cfg.maxResultChars = Number(v[0]);
     } else if (name === "--exclude") {
       const v = value(i, name); if (!v) return null; i = v[1];
       for (const t of v[0].split(",")) if (t.trim()) cfg.exclude.add(t.trim());
+    } else if (name === "--mode") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      if (v[0] !== "readable" && v[0] !== "compact") { err(`Error: Unsupported mode: ${v[0]} (expected readable or compact)\n`); return null; }
+      cfg.mode = v[0];
     } else if (name === "--encoding") {
       const v = value(i, name); if (!v) return null; i = v[1];
       const e = v[0].toLowerCase();
@@ -71,6 +85,8 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
       else cfg.pendingTtlMillis = n * 1000;
     } else if (a === "--report") report = true;
     else if (a === "--dry-run") cfg.dryRun = true;
+    else if (a === "--no-session-note") cfg.sessionNote = false;
+    else if (a === "--end-mark") cfg.endMark = true;
     else if (a === "-h" || a === "--help" || a === "help") { err(HELP); return null; }
     else { err(`Error: Unknown proxy option: ${a}\n${HELP}`); return null; }
   }

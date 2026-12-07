@@ -126,19 +126,22 @@ export function portable(v: Json): unknown {
 
 class NotPortable extends Error {}
 
+/** An integer as the readable encoders write it with every digit: a number below 1e15, a bigint from there on. */
+function integer(b: bigint): number | bigint {
+  return b > -1000000000000000n && b < 1000000000000000n ? Number(b) : b;
+}
+
 function toPortable(v: Json): unknown {
   if (v === null || typeof v === "boolean" || typeof v === "string") return v;
   if (Array.isArray(v)) return v.map(toPortable);
   if (v.kind === "number") {
     const t = v.text;
-    if (!/[.eE]/.test(t)) {
-      const b = BigInt(t);
-      const n = Number(t);
-      return Number.isSafeInteger(n) ? n : b;
-    }
+    if (!/[.eE]/.test(t)) return integer(BigInt(t));
     const d = Number(t);
     if (!Number.isFinite(d) || !sameDecimal(t, String(d))) throw new NotPortable();
-    return d;
+    // A whole number written as a decimal (50.0, 1e3, -0.0) is that integer, as Java's proxy holds it, so both
+    // write the same readable text (rule 3.2: 50.0 is 50, -0.0 is 0)
+    return Number.isInteger(d) ? integer(BigInt(d)) : d;
   }
   const o: Record<string, unknown> = {};
   for (const [k, x] of v.members) {
