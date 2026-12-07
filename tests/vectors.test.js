@@ -13,9 +13,10 @@ let failures = 0;
 for (const c of V.cases) {
   const o = c.config || {};
   const cfg = P.defaultConfig({
-    minChars: o.minChars ?? 400, exclude: new Set(o.exclude || []), dryRun: !!o.dryRun,
+    minChars: o.minChars ?? 400, exclude: new Set(o.exclude || []), dryRun: !!o.dryRun, sessionNote: o.sessionNote ?? true, endMark: !!o.endMark, maxResultChars: o.maxResultChars ?? 0,
     maxFrameBytes: o.maxFrameBytes ?? P.DEFAULT_MAX_FRAME_BYTES, maxBlockChars: o.maxBlockChars ?? P.DEFAULT_MAX_BLOCK_CHARS,
     maxPendingCalls: o.maxPendingCalls ?? P.DEFAULT_MAX_PENDING_CALLS, pendingTtlMillis: o.pendingTtlMillis ?? P.DEFAULT_PENDING_TTL_MILLIS,
+    mode: o.mode === "compact" ? "compact" : "readable",
   });
   let now = 0;
   const st = new P.ProxyState(cfg, () => now);

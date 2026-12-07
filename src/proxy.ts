@@ -1,12 +1,14 @@
 // The MCP proxy's rules (spec 2.4), ported from the Java reference (jdogo-mcp McpProxy). Every decision and every
 // output byte must match the shared vectors in spec/fixtures/mcp_proxy_vectors.json.
 import { encode, decode } from "jdogo";
-import { instructionFor } from "jdogo/prompt";
+import { instructionFor, encodeVerbatim } from "jdogo/prompt";
 import { Json, JsonObject, get, has, isNumber, isObject, parseJson, portable, sameValue } from "./json";
 import { countTokens } from "./tokens";
 import { pythonToJson } from "./python";
 
 export const DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
+// Smaller results (schemas, a few rows) save few tokens, and models read them best as they came (agent benchmark, run 4)
+export const DEFAULT_MIN_CHARS = 2000;
 export const DEFAULT_MAX_BLOCK_CHARS = 1_000_000;
 export const DEFAULT_MAX_PENDING_CALLS = 1024;
 export const DEFAULT_PENDING_TTL_MILLIS = 10 * 60 * 1000;
@@ -20,13 +22,32 @@ export interface ProxyConfig {
   maxPendingCalls: number;
   pendingTtlMillis: number;
   tokenizer: string;
+  /** readable (default): every value written in full, the form models read best; compact: the smallest form. */
+  mode: "readable" | "compact";
+  /** Rule 5.1: add SESSION_NOTE to the instructions the server gives when the session opens (default true). */
+  sessionNote: boolean;
+  /** Rule 3.11: a line after the last row that says the table has ended and how many rows it had (default false). */
+  endMark: boolean;
+  /** Rule 3.12: the longest text sent for one block, in characters; a longer table is cut to its first rows (0, the default: no limit). */
+  maxResultChars: number;
 }
+
+/**
+ * Rule 5.1: what a client is told once, when the session opens. Without it, models asked for a file and, given a
+ * table, read the file again (the agent benchmark: Codex up to three times in a row, each time the same table).
+ */
+export const SESSION_NOTE = "Results of this server's tools may arrive as JDogo: the same data as the JSON, written as a compact table. "
+  + "Such a result begins with a sentence that explains how to read it. It holds every value of the original, so calling the tool "
+  + "again returns the same data: read the table, do not fetch it again. When that sentence says the rows are one part of a larger "
+  + "result, the rows before or after them are in the other parts. A result is several times shorter than the same data as JSON, "
+  + "so a file that looks large by its size or its first lines often fits in one result: ask for the whole result first, and for "
+  + "parts only when the whole is refused.";
 
 export function defaultConfig(over: Partial<ProxyConfig> = {}): ProxyConfig {
   return {
-    minChars: 400, exclude: new Set(), dryRun: false, maxFrameBytes: DEFAULT_MAX_FRAME_BYTES,
+    minChars: DEFAULT_MIN_CHARS, exclude: new Set(), dryRun: false, maxFrameBytes: DEFAULT_MAX_FRAME_BYTES,
     maxBlockChars: DEFAULT_MAX_BLOCK_CHARS, maxPendingCalls: DEFAULT_MAX_PENDING_CALLS,
-    pendingTtlMillis: DEFAULT_PENDING_TTL_MILLIS, tokenizer: "o200k_base", ...over,
+    pendingTtlMillis: DEFAULT_PENDING_TTL_MILLIS, tokenizer: "o200k_base", mode: "readable", sessionNote: true, endMark: false, maxResultChars: 0, ...over,
   };
 }
 
@@ -42,6 +63,8 @@ export interface ToolStats {
 export class ProxyState {
   readonly pending = new Map<string, { tool: string; started: number }>();
   readonly tools = new Map<string, ToolStats>();
+  /** The ids of initialize requests waiting for their response (rule 5.1); a session has one, so at most 8 are held. */
+  readonly initIds = new Set<string>();
   droppedCalls = 0;
   expiredCalls = 0;
   cancelledCalls = 0;
@@ -149,7 +172,7 @@ function asBoolean(v: Json | undefined): boolean {
 export function trackClientLine(st: ProxyState, line: string): void {
   if (!line) return;
   const call = line.includes('"tools/call"');
-  if (!call && !line.includes('"notifications/cancelled"')) return;
+  if (!call && !line.includes('"notifications/cancelled"') && !line.includes('"initialize"')) return;
   let node: Json;
   try {
     node = parseJson(line);
@@ -164,6 +187,11 @@ export function trackClientLine(st: ProxyState, line: string): void {
     if (id !== null) st.cancelPending(id);
     return;
   }
+  if (method === "initialize") {
+    const init = idKey(get(node, "id"));
+    if (init !== null && st.initIds.size < 8) st.initIds.add(init);
+    return;
+  }
   if (method !== "tools/call") return;
   const id = idKey(get(node, "id"));
   if (id === null) return;
@@ -174,7 +202,7 @@ export function trackClientLine(st: ProxyState, line: string): void {
 
 // ------------------------------------------------------------------ server side
 
-interface BlockEdit { index: number; text: string; meta: string }
+interface BlockEdit { index: number; text: string; meta: string; original: string }
 
 /** Rewrites one server-to-client message (text without its terminator); returns the same string when nothing changes. */
 export function rewriteServerLine(st: ProxyState, line: string): string {
@@ -189,6 +217,15 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
     if (!isObject(root) || has(root, "method")) return line;
     const id = idKey(get(root, "id"));
     if (id === null) return line;
+    if (st.initIds.delete(id)) {
+      // Rule 5.1: the response to initialize gains the session note
+      if (!st.config.sessionNote || st.config.dryRun) return line;
+      const result = get(root, "result");
+      if (!isObject(result)) return line;
+      const old = get(result, "instructions");
+      if (old !== undefined && typeof old !== "string") return line;
+      return spliceNote(line, old === undefined ? SESSION_NOTE : old + "\n\n" + SESSION_NOTE, old !== undefined, result.members.length === 0) ?? line;
+    }
     const tool = st.takePending(id);
     if (tool === null) return line;
     const stats = st.stats(tool);
@@ -221,13 +258,15 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       }
       // A JSON object or array (rule 3.1), the same value written as a Python literal (rule 3.7), or a few
       // lines of text and then JSON to the end (rule 3.8). Anything else is left untouched.
-      const cand = candidate(original);
+      const cand = candidateOrPart(original);
       if (!cand) continue;
       const value = portable(cand.json);
       if (value === undefined) continue;
       let jdogo: string;
       try {
-        jdogo = encode(value);
+        // Rule 3.3: readable by default, every value written in full, no prefix or suffix taken out; compact on request, smaller but with
+        // prefixes, differences and dictionaries a model has to undo
+        jdogo = st.config.mode === "compact" ? encode(value) : encodeVerbatim(value);
       } catch {
         continue;
       }
@@ -237,7 +276,25 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       } catch {
         continue;
       }
-      const replacement = cand.kept + instructionFor(jdogo) + "\n" + jdogo;
+      let instruction: string | undefined = instructionFor(jdogo);
+      if (cand.source === "part") {
+        // Rule 3.10: the table is a part, and the instruction must not call it complete
+        instruction = partInstruction(instruction, (cand.json as Json[]).length);
+        if (instruction === undefined) continue;
+      }
+      // Rule 3.11: a table of two or more rows can end with a line that says so
+      const end = st.config.endMark ? endMark(instruction, cand) : "";
+      let replacement = cand.kept + instruction + "\n" + jdogo + end + (cand.tail ? "\n" + cand.tail : "");
+      // Rule 3.12: a table longer than the limit is cut to its first rows, and the instruction says which rows are missing
+      let cutTo = 0;
+      if (st.config.maxResultChars > 0 && replacement.length > st.config.maxResultChars && Array.isArray(value)) {
+        const c = cutToFit(st.config, cand, value, original);
+        if (c) {
+          replacement = c.text;
+          jdogo = c.jdogo;
+          cutTo = c.rows;
+        }
+      }
       const jsonTokens = countTokens(original); // throws on special-token text: the message passes unchanged
       const sentTokens = countTokens(replacement);
       if (sentTokens >= jsonTokens) continue;
@@ -251,13 +308,25 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       rewrittenAny = true;
       if (!st.config.dryRun) {
         edits.push({
-          index: i, text: replacement,
-          meta: `{"jsonTokens":${jsonTokens},"jdogoTokens":${jdogoTokens},"instructionTokens":${instructionTokens},"savedTokens":${savedTokens},"tokenizer":${JSON.stringify(st.config.tokenizer)}${cand.source ? `,"source":${JSON.stringify(cand.source)}` : ""}}`,
+          index: i, text: replacement, original,
+          meta: `{"jsonTokens":${jsonTokens},"jdogoTokens":${jdogoTokens},"instructionTokens":${instructionTokens},"savedTokens":${savedTokens},"tokenizer":${JSON.stringify(st.config.tokenizer)}${cand.source ? `,"source":${JSON.stringify(cand.source)}` : ""}${cutTo ? `,"rows":${(value as unknown[]).length},"sentRows":${cutTo}` : ""}}`,
         });
       }
     }
     if (rewrittenAny && edits.length) {
-      const spliced = splice(line, edits);
+      // Rule 3.9: a server may send a block's text again as a string member of result.structuredContent (the
+      // filesystem server: {"content": text}), and some clients show the model that copy only. Such a member
+      // gets the block's new text; any other structuredContent is kept as it is.
+      const copies: CopyEdit[] = [];
+      const structured = get(result, "structuredContent");
+      if (isObject(structured)) {
+        structured.members.forEach(([, v], index) => {
+          if (typeof v !== "string") return;
+          const e = edits.find((x) => x.original === v);
+          if (e) copies.push({ index, text: e.text });
+        });
+      }
+      const spliced = splice(line, edits, copies);
       return spliced ?? line;
     }
     return line;
@@ -273,7 +342,181 @@ export const MAX_KEPT_LINES = 3;
 /** ...and at most this many characters, line breaks included. */
 export const MAX_KEPT_CHARS = 1000;
 
-export interface Candidate { json: Json; kept: string; source?: "python" | "lines" }
+export interface Candidate { json: Json; kept: string; source?: "python" | "lines" | "part"; tail?: string }
+
+/** Rule 3.10: at most this many places in the text are tried as the first whole row of a part of an array. */
+export const MAX_PART_STARTS = 64;
+/** ...and the cut text kept before the rows, and after them, is at most this long: a cut row can be as long as a row. */
+export const MAX_PART_KEPT_CHARS = 4000;
+/** What the instruction says about a table that holds all rows, and what it says about a part (rule 3.10). */
+const allRows = (n: number) => "all " + n + " rows (the complete result; nothing was left out)";
+const partRows = (n: number) => n + " rows (one part of a larger result; the rows before or after it are not in this table)";
+
+/**
+ * Rule 3.11: the line after the last row of a table, or "" when the instruction does not count the rows (fewer than
+ * two rows, or a value that is not an array of rows). A model that cannot count 200 lines by eye sees where they end.
+ */
+function endMark(instruction: string, cand: Candidate): string {
+  if (!Array.isArray(cand.json)) return "";
+  const n = cand.json.length;
+  if (cand.source === "part") return instruction.includes(partRows(n)) ? "\n(end of this part: " + n + " rows)" : "";
+  return instruction.includes(allRows(n)) ? "\n(end of the table: " + n + " rows)" : "";
+}
+
+/** The instruction for a part of an array: the count text changed, or undefined when it is not there exactly once. */
+export function partInstruction(instruction: string, rows: number): string | undefined {
+  const a = allRows(rows);
+  const i = instruction.indexOf(a);
+  if (i < 0 || instruction.indexOf(a, i + 1) >= 0) return undefined;
+  return instruction.slice(0, i) + partRows(rows) + instruction.slice(i + a.length);
+}
+
+/** What the instruction says about a table cut to its first k of n rows (rule 3.12), whole result and part. */
+const cutRows = (k: number, n: number, lines: string) => "the first " + k + " of " + n + " rows (the result was cut to fit a size limit; rows "
+  + (k + 1) + " to " + n + " are not in this table: ask the tool for a smaller part to read them" + lines + ")";
+const cutPartRows = (k: number, n: number) => "the first " + k + " of " + n
+  + " rows of one part of a larger result (cut to fit a size limit; the other rows of this part, and the rows before or after it, are not in this table)";
+
+/**
+ * Rule 3.12: the first rows of a table that is longer than config.maxResultChars, as many as fit, with an instruction
+ * that says how many rows there are and which are missing. A client that refuses a long result shows the model an
+ * error and none of the data (Claude Code, above about 50,000 characters); the model then asks for parts without knowing how
+ * large a part may be. Undefined when fewer than two rows fit: the result then goes out whole.
+ */
+function cutToFit(config: ProxyConfig, cand: Candidate, rows: unknown[], original: string): { text: string; jdogo: string; rows: number } | undefined {
+  const n = rows.length;
+  const build = (k: number): { text: string; jdogo: string } | undefined => {
+    const first = rows.slice(0, k);
+    let j: string;
+    try {
+      j = config.mode === "compact" ? encode(first) : encodeVerbatim(first);
+      if (!j || !sameValue(first, decode(j))) return undefined;
+    } catch {
+      return undefined;
+    }
+    const ins = instructionFor(j);
+    const a = allRows(k);
+    const i = ins.indexOf(a);
+    if (i < 0 || ins.indexOf(a, i + 1) >= 0) return undefined;
+    const said = cand.source === "part" ? cutPartRows(k, n) : cutRows(k, n, cand.source === undefined ? lineNote(original, k) : "");
+    return { text: cand.kept + ins.slice(0, i) + said + ins.slice(i + a.length) + "\n" + j, jdogo: j };
+  };
+  let lo = 2, hi = n - 1;
+  let best: { text: string; jdogo: string; rows: number } | undefined;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const b = build(mid);
+    if (b && b.text.length <= config.maxResultChars) {
+      best = { ...b, rows: mid };
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return best;
+}
+
+/**
+ * Where the first k rows end in the original text, for a model that asks the server for parts by line: "; in the
+ * original text of T lines, these rows are lines 1 to L". Empty when the text is not an array of objects written
+ * over several lines each.
+ */
+export function lineNote(t: string, k: number): string {
+  let i = 0;
+  while (i < t.length && isWs(t[i])) i++;
+  if (t[i] !== "[") return "";
+  i++;
+  for (let r = 0; r < k; r++) {
+    while (i < t.length && (isWs(t[i]) || t[i] === ",")) i++;
+    if (t[i] !== "{") return "";
+    i = objectEnd(t, i);
+    if (i < 0) return "";
+  }
+  const count = (end: number) => {
+    let c = 1;
+    for (let j = 0; j < end; j++) if (t[j] === "\n") c++;
+    return c;
+  };
+  let end = t.length;
+  while (end > 0 && isWs(t[end - 1])) end--;
+  const last = count(i);
+  if (last < 2 * k) return "";
+  return "; in the original text of " + count(end) + " lines, these rows are lines 1 to " + last;
+}
+
+const isWs = (c: string) => c === " " || c === "\t" || c === "\n" || c === "\r";
+
+/** The index after the object that starts at i (strings and nesting followed, nothing else checked), or -1 when it does not end. */
+function objectEnd(t: string, i: number): number {
+  let depth = 0;
+  for (let j = i; j < t.length; j++) {
+    const c = t[j];
+    if (c === '"') {
+      for (j++; j < t.length && t[j] !== '"'; j++) if (t[j] === "\\") j++;
+      if (j >= t.length) return -1;
+    } else if (c === "{" || c === "[") depth++;
+    else if (c === "}" || c === "]") {
+      if (--depth === 0) return j + 1;
+      if (depth < 0) return -1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Rule 3.10: a part of a JSON array of objects, as a server gives it when it cuts its output by lines or characters
+ * (the filesystem server's head and tail, the fetch server's pages). Whole rows are found between an incomplete
+ * start and an incomplete end; both stay as they came (kept and tail, each at most MAX_PART_KEPT_CHARS).
+ */
+function part(text: string): Candidate | undefined {
+  let tried = 0;
+  let prev = ""; // the last character before j that is not white space
+  for (let j = 0; j < text.length && j <= MAX_PART_KEPT_CHARS && tried < MAX_PART_STARTS; j++) {
+    const c = text[j];
+    if (isWs(c)) continue;
+    if (c === "{" && (prev === "" || prev === "," || prev === "[")) {
+      tried++;
+      const rows: Json[] = [];
+      let at = j, last = j;
+      for (;;) {
+        const end = objectEnd(text, at);
+        if (end < 0) break;
+        let v: Json;
+        try {
+          v = parseJson(text.slice(at, end));
+        } catch {
+          break;
+        }
+        rows.push(v);
+        last = end;
+        let k = end;
+        while (k < text.length && isWs(text[k])) k++;
+        if (text[k] !== ",") break;
+        k++;
+        while (k < text.length && isWs(text[k])) k++;
+        if (text[k] !== "{") break;
+        at = k;
+      }
+      let close = last;
+      while (close < text.length && isWs(text[close])) close++;
+      if (prev === "[" && text[close] === "]") {
+        // The array that opens before this row closes after the last one: it is whole, not a part. It is a
+        // list inside a cut row, or the whole value with text after it (rule 3.1). The search goes on after it.
+        j = close;
+        prev = "]";
+        continue;
+      }
+      let endOfText = text.length;
+      while (endOfText > 0 && isWs(text[endOfText - 1])) endOfText--;
+      // An array that opens before this row and closes at the end of the text, with a row in it that is not
+      // rewritable (a duplicate key), is whole too: the block stays as it came.
+      if (prev === "[" && text[endOfText - 1] === "]") return undefined;
+      if (rows.length >= 2 && text.length - last <= MAX_PART_KEPT_CHARS) {
+        return { json: rows, kept: text.slice(0, j), source: "part", tail: text.slice(last) };
+      }
+    }
+    prev = c;
+  }
+  return undefined;
+}
 
 /** The text as a JSON object or array with no duplicate key and nothing after it, or undefined. */
 function container(text: string): Json | undefined {
@@ -305,7 +548,7 @@ export function candidate(text: string): Candidate | undefined {
     const first = start < text.length ? text[start] : "";
     if (first === "[" || first === "{") return undefined; // a line that starts like JSON is not text to keep
     start = nl + 1;
-    if (start > MAX_KEPT_CHARS) return undefined;
+    if (start > MAX_PART_KEPT_CHARS) return undefined;
     const next = start < text.length ? text[start] : "";
     if (next === "[" || next === "{") {
       n = container(text.slice(start));
@@ -315,11 +558,19 @@ export function candidate(text: string): Candidate | undefined {
   return undefined;
 }
 
+/** candidate(), then a part of an array (rule 3.10) when the text is none of those. */
+export function candidateOrPart(text: string): Candidate | undefined {
+  return candidate(text) ?? part(text);
+}
+
 // ------------------------------------------------------------------ splice (rule 3.4)
 
 interface Member { key: string; start: number; end: number }
 
-function splice(s: string, edits: BlockEdit[]): string | null {
+/** A member of result.structuredContent that repeats a rewritten block's text (rule 3.9): its position and the new text. */
+interface CopyEdit { index: number; text: string }
+
+function splice(s: string, edits: BlockEdit[], copies: CopyEdit[] = []): string | null {
   try {
     const ws = (i: number) => { while (i < s.length && (s[i] === " " || s[i] === "\t" || s[i] === "\n" || s[i] === "\r")) i++; return i; };
     const skip = (i: number): number => {
@@ -390,7 +641,8 @@ function splice(s: string, edits: BlockEdit[]): string | null {
     const need = (ms: Member[], k: string) => { const m = find(ms, k); if (!m) throw new Error("no " + k); return m; };
 
     const result = need(members(ws(0)), "result");
-    const content = need(members(result.start), "content");
+    const resultMembers = members(result.start);
+    const content = need(resultMembers, "content");
     const els = elements(content.start);
     const ops: [number, number, string][] = [];
     for (const e of edits) {
@@ -408,10 +660,67 @@ function splice(s: string, edits: BlockEdit[]): string | null {
         ops.push([end - 1, end - 1, ',"_meta":{"jdogo":' + e.meta + "}"]);
       }
     }
+    if (copies.length) {
+      const sm = members(need(resultMembers, "structuredContent").start);
+      for (const c of copies) {
+        const m = sm[c.index];
+        if (s[m.start] !== '"') throw new Error("not a string");
+        ops.push([m.start, m.end, JSON.stringify(c.text)]);
+      }
+    }
     ops.sort((a, b) => b[0] - a[0]);
     let out = s;
     for (const [a, b, ins] of ops) out = out.slice(0, a) + ins + out.slice(b);
     return out;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Rule 5.1: the response to initialize with result.instructions set to text, every other byte kept. The value is
+ * replaced when the member exists; otherwise the member is added as the last one of result.
+ */
+function spliceNote(s: string, text: string, exists: boolean, emptyResult: boolean): string | null {
+  try {
+    const isSpace = (c: string) => c === " " || c === "\t" || c === "\n" || c === "\r";
+    const ws = (i: number) => { while (i < s.length && isSpace(s[i])) i++; return i; };
+    const str = (i: number) => { // the index after the string that starts at i
+      if (s[i] !== '"') throw new Error("not a string");
+      for (i++; s[i] !== '"'; i++) { if (i >= s.length) throw new Error("open string"); if (s[i] === "\\") i++; }
+      return i + 1;
+    };
+    const value = (i: number): number => { // the index after the value that starts at i
+      if (s[i] === '"') return str(i);
+      if (s[i] === "{" || s[i] === "[") { const e = objectEnd(s, i); if (e < 0) throw new Error("open value"); return e; }
+      let j = i;
+      while (j < s.length && "{}[],:".indexOf(s[j]) < 0 && !isSpace(s[j])) j++;
+      if (j === i) throw new Error("empty value");
+      return j;
+    };
+    const member = (obj: number, key: string): [number, number, number] => { // value start, value end, object end
+      if (s[obj] !== "{") throw new Error("not an object");
+      let i = ws(obj + 1);
+      let found: [number, number] | undefined;
+      while (s[i] !== "}") {
+        const ke = str(i);
+        const k = JSON.parse(s.slice(i, ke)) as string;
+        i = ws(ke);
+        if (s[i] !== ":") throw new Error("expected :");
+        const vs = ws(i + 1), ve = value(vs);
+        if (k === key) found = [vs, ve];
+        i = ws(ve);
+        if (s[i] === ",") i = ws(i + 1);
+        else if (s[i] !== "}") throw new Error("expected , or }");
+      }
+      return found ? [found[0], found[1], i] : [-1, -1, i];
+    };
+    const [rs] = member(ws(0), "result");
+    if (rs < 0) return null;
+    const [vs, ve, close] = member(rs, "instructions");
+    if (exists) return vs < 0 ? null : s.slice(0, vs) + JSON.stringify(text) + s.slice(ve);
+    if (vs >= 0) return null;
+    return s.slice(0, close) + (emptyResult ? "" : ",") + '"instructions":' + JSON.stringify(text) + s.slice(close);
   } catch {
     return null;
   }
@@ -452,6 +761,7 @@ export function rewriteServerMessage(st: ProxyState, message: Uint8Array): Uint8
 
 const TOOLS_CALL = enc.encode("tools/call");
 const CANCELLED = enc.encode("notifications/cancelled");
+const INITIALIZE = enc.encode("initialize");
 
 function contains(hay: Uint8Array, needle: Uint8Array): boolean {
   outer: for (let i = 0; i + needle.length <= hay.length; i++) {
@@ -463,7 +773,7 @@ function contains(hay: Uint8Array, needle: Uint8Array): boolean {
 
 /** Notes a client message; the message itself is always forwarded as received. */
 export function trackClientMessage(st: ProxyState, message: Uint8Array): void {
-  if (!contains(message, TOOLS_CALL) && !contains(message, CANCELLED)) return;
+  if (!contains(message, TOOLS_CALL) && !contains(message, CANCELLED) && !contains(message, INITIALIZE)) return;
   const text = strictText(message, message.length - terminatorLength(message));
   if (text !== null) trackClientLine(st, text);
 }
