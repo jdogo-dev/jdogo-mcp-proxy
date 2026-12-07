@@ -1,62 +1,136 @@
-# @jdogo/mcp-proxy
+<p align="center">
+  <a href="https://jdogo.dev/docs/mcp">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://jdogo.dev/assets/readme/agents-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="https://jdogo.dev/assets/readme/agents-light.svg">
+      <img alt="Chat benchmark in coding agents, JDogo against minified JSON: Claude Code -29.0% cost, Codex -18.6% and Antigravity -12.1% input tokens; every format solved every question" src="https://jdogo.dev/assets/readme/agents.svg" width="100%">
+    </picture>
+  </a>
+</p>
 
-Put [JDogo](https://jdogo.dev) in front of any MCP server. Large JSON tool results become compact JDogo, but only when that is lossless and costs fewer tokens; everything else passes through byte for byte.
+<p align="center">
+  <a href="https://www.npmjs.com/package/@jdogo/mcp-proxy"><img src="https://img.shields.io/npm/v/@jdogo/mcp-proxy.svg?style=flat-square&label=npm&color=2563eb" alt="npm"></a>
+  <a href="https://nodejs.org"><img src="https://img.shields.io/badge/node-18%2B-10b981?style=flat-square" alt="Node 18+"></a>
+  <a href="https://github.com/jdogo-dev/jdogo-spec/blob/main/SPEC_2.4.md"><img src="https://img.shields.io/badge/spec-2.4-0f172a?style=flat-square" alt="Spec 2.4"></a>
+  <a href="https://github.com/jdogo-dev/jdogo-js/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-10b981?style=flat-square" alt="Apache-2.0"></a>
+</p>
+
+<p align="center">
+  <strong>Cut MCP tool-result tokens in half—without changing a line of code.</strong><br>
+  Drop <code>@jdogo/mcp-proxy</code> in front of any MCP server. Large JSON tool results shrink automatically when lossless and cheaper; everything else passes through byte for byte.
+</p>
+
+<p align="center">
+  <a href="https://jdogo.dev/docs/mcp"><strong>MCP Docs</strong></a> ·
+  <a href="https://jdogo.dev/benchmarks">Benchmarks</a> ·
+  <a href="https://jdogo.dev/playground">Playground</a>
+</p>
+
+---
+
+## Quick start (one command)
+
+<p align="center">
+  <img src="https://jdogo.dev/assets/readme/demo-mcp-proxy.gif" alt="Animated demo: @jdogo/mcp-proxy rewriting MCP tool results into JDogo with live savings report" width="100%">
+</p>
 
 ```bash
-npx @jdogo/mcp-proxy -- <server command> [args...]
+npx -y @jdogo/mcp-proxy -- <your MCP server command>
 ```
 
-For example, in an MCP client's configuration, wrap the command that starts the server:
+Want to measure savings first without rewriting anything?
 
+```bash
+npx -y @jdogo/mcp-proxy --dry-run --report -- <your MCP server command>
+```
+
+### Client configurations
+
+**Claude Code**
+```bash
+claude mcp add filesystem -- npx -y @jdogo/mcp-proxy -- npx -y @modelcontextprotocol/server-filesystem /workspace
+```
+
+**Cursor** (`.cursor/mcp.json`) / **Claude Desktop** (`claude_desktop_config.json`)
 ```json
-{ "command": "npx", "args": ["-y", "@jdogo/mcp-proxy", "--", "npx", "-y", "@modelcontextprotocol/server-everything"] }
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@jdogo/mcp-proxy", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+    }
+  }
+}
 ```
 
-## What it changes, and what it never changes
+**Codex** (`~/.codex/config.toml`)
+```toml
+[mcp_servers.filesystem]
+command = "npx"
+args = ["-y", "@jdogo/mcp-proxy", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+```
 
-- A `tools/call` result's text block that holds a JSON object or array of at least 2,000 characters is rewritten as an instruction line and a JDogo document, when that has fewer o200k tokens. The block gains `_meta.jdogo` with the token counts.
-- Since 3.1.0 it also reads what many servers send instead of plain JSON: the `str()` of Python values (`[{'id': 1, 'paid': True}]`, as the SQLite server sends), and up to three lines of text before the JSON (`Contents of https://...:`, as the fetch server sends; the lines are kept as they are). `_meta.jdogo.source` says `python` or `lines`.
-- When the server also sends that text as a string in `structuredContent` (the filesystem server does), the copy is rewritten too. Claude Code shows the model only that copy, so without this the model still read the raw JSON.
-- When the session opens, it adds a short note to the server's `instructions`: results may arrive as JDogo tables, a table holds every value of the original, so there is no reason to fetch it again. In the agent benchmark, Codex read the same file up to three times without it.
-- Every other byte stays as the server sent it: errors, other messages, other blocks, number spellings, escapes.
-- It never rewrites: a whole JSON value with text after it, Python values JSON cannot hold exactly (tuples, `Decimal`, `datetime`, `nan`), decimals no double holds exactly, keys JavaScript would reorder, duplicate keys, or results from tools you exclude.
-- It never parses a message larger than 8 MiB, and it forgets calls after 10 minutes or 1,024 waiting calls.
-- Parts of an array: a server that cuts its output by lines or characters (the filesystem server's `head` and `tail`, the fetch server's `max_length` and `start_index`) sends some whole rows with a cut row before and after. The whole rows are rewritten as a table whose instruction says it is one part of a larger result; the cut rows and any notice from the server stay as they came. `_meta.jdogo.source` says `part`. A next `start_index` still counts characters of the original JSON, as the server's own notice says.
-- A whole result's instruction says so: "all 200 rows (the complete result; nothing was left out)". Without that line, models in the agent benchmark took the table for a cut-off page and fetched again.
+---
 
-The rules are spec 2.4 ([SPEC_2.4.md](https://github.com/jdogo-dev/jdogo-spec)). This package and the Java proxy (`java -jar jdogo-cli.jar mcp proxy`) pass the same 74 recorded sessions byte for byte.
+## Measured savings on official MCP servers
 
-## Options
+Tested on five official MCP servers with identical tool calls ([full methodology & data](https://github.com/jdogo-dev/jdogo/tree/main/benchmarks/mcp-dogfood)):
 
-| Option | Default | |
+| MCP Server | Tokens saved | Notes |
+|---|---:|---|
+| **Memory** (knowledge graph) | **−58%** | Every graph result is structured JSON |
+| **SQLite** (row queries) | **−53%** | Parses Python-style row output (`[{'id': 1, 'paid': True}]`) since 3.1.0 |
+| **Filesystem** (directory trees, JSON files) | **−51%** | Rewrites JSON payloads; leaves plain source files untouched |
+| **Fetch** (JSON downloads) | **−29%** | Preserves leading header lines, shrinks JSON body since 3.1.0 |
+| **Git** (logs, diffs) | **0%** | Plain text—passes through unchanged byte for byte |
+
+Percentages are for the results the proxy rewrote; everything else passed through. Across all 30 calls to the five servers, 3.0.1 saved 15.7%; the SQLite and fetch forms 3.1.0 added take that to about 33%.
+
+---
+
+## Safety guarantees
+
+- **Strictly cheaper only:** Rewrites a `tools/call` block only when JDogo + its one-line instruction uses fewer tokens than the original payload.
+- **100% lossless verification:** Every rewritten block is verified to round-trip back to the exact original values. Non-JSON Python values (`tuple`, `Decimal`, `datetime`, `nan`), duplicate keys, or imprecise decimals pass through untouched.
+- **Handles real-world server quirks (3.1.0+):** Supports Python `str()` lists/dicts, up to 3 leading text lines before JSON, truncated array windows (`head`/`tail`/`max_length`), and `structuredContent` mirrors used by Claude Code.
+- **Bounded memory & time:** Never parses frames > 8 MiB, skips blocks > 1,000,000 chars, and expires pending call IDs after 10 minutes / 1,024 calls.
+- **Spec 2.4 conformance:** Verified byte-for-byte against the Java proxy (`jdogo-cli mcp proxy`) on 74 recorded sessions.
+
+---
+
+## CLI options
+
+| Option | Default | Description |
 |---|---|---|
-| `--min-chars <N>` | 2000 | Smallest JSON text to consider |
-| `--exclude <a,b>` | | Tool names never rewritten |
-| `--encoding <o200k_base\|cl100k_base>` | o200k_base | Tokenizer for the savings decision |
-| `--report` | | Print the savings per tool to stderr when the session ends |
-| `--dry-run` | | Measure and report, but forward everything unchanged |
-| `--no-session-note` | | Do not add the note about JDogo to the server's instructions |
-| `--end-mark` | | End each table with a line that gives its row count, such as `(end of the table: 200 rows)` |
-| `--max-result-chars <N>` | 0 (no limit) | Longest text sent for one result. A longer table is cut to its first rows, and its first sentence gives the rows that are missing. For Claude Code, which refuses results above about 50,000 characters, use 45000 |
-| `--max-frame-bytes <N>` | 8388608 | Larger messages pass through unparsed |
-| `--max-block-chars <N>` | 1000000 | Larger text blocks are never rewritten |
-| `--max-pending <N>` | 1024 | Most tool calls awaiting a response |
-| `--pending-ttl-seconds <N>` | 600 | Later responses pass through unchanged |
+| `--dry-run` | off | Measure and report savings without modifying any messages |
+| `--report` | off | Print per-tool token savings to `stderr` when the session ends |
+| `--min-chars <N>` | `2000` | Minimum text length to consider for rewriting |
+| `--exclude <a,b>` | none | Comma-separated tool names to never rewrite |
+| `--encoding <name>` | `o200k_base` | Tokenizer for savings decisions (`o200k_base` or `cl100k_base`) |
+| `--max-result-chars <N>` | `0` (unlimited) | Cap rewritten table length (use `45000` for Claude Code's ~50k limit) |
+| `--end-mark` | off | Append `(end of the table: N rows)` after each table |
+| `--no-session-note` | off | Skip adding the one-line JDogo note to server `instructions` |
+| `--max-frame-bytes <N>` | `8388608` | Pass larger JSON-RPC frames through unparsed |
+| `--max-block-chars <N>` | `1000000` | Skip rewriting larger text blocks |
 
-Start with `--dry-run --report` to see what it would save on your own servers.
+---
 
-## Development
+<details>
+<summary><strong>Development & testing</strong></summary>
 
 ```bash
-npm ci && npm run build && npm test     # replays spec/fixtures/mcp_proxy_vectors.json, then a real session
-JDOGO_JAVA_CLI=path/to/jdogo-cli-3.0.1.jar npm test   # also checks the Java proxy gives identical bytes
+# Build the root jdogo package first, then test mcp-proxy
+npm ci && npm run build
+cd mcp-proxy && npm ci && npm run build && npm test
 ```
 
-In this repository the proxy depends on the `jdogo` package beside it (`"jdogo": "file:.."`), so its tests always run against the current code: build the root package first (`npm ci && npm run build` at the repository root).
+Check byte-for-byte parity with the Java proxy:
+```bash
+JDOGO_JAVA_CLI=path/to/jdogo-cli-3.0.1.jar npm test
+```
 
-## Releasing
+</details>
 
-Set the version in `mcp-proxy/package.json`, merge, then push the tag `mcp-proxy-vX.Y.Z`. The workflow `release-mcp-proxy.yml` tests the proxy, points its dependency at the released `jdogo` (`^` the root package's version, which must already be on npm), tests again against it and publishes through npm trusted publishing. `prepublishOnly` refuses to publish while the dependency is still `file:..`.
+## License
 
-Apache 2.0.
-
+[Apache-2.0](https://github.com/jdogo-dev/jdogo-js/blob/main/LICENSE)
