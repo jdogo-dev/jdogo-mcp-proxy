@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@jdogo/mcp-proxy"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/npm-mcp.svg" alt="npm v3.1.0"></a>
+  <a href="https://www.npmjs.com/package/@jdogo/mcp-proxy"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/npm-mcp.svg" alt="npm v3.2.0"></a>
   <a href="https://nodejs.org"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/node-ver.svg" alt="Node 18+"></a>
   <a href="https://github.com/jdogo-dev/jdogo-spec/blob/main/SPEC_2.4.md"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/spec-24.svg" alt="MCP Spec 2.4"></a>
   <a href="https://github.com/jdogo-dev/jdogo-js/blob/main/LICENSE"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/license.svg" alt="Apache-2.0"></a>
@@ -101,7 +101,7 @@ Percentages are for the results the proxy rewrote; everything else passed throug
 
 - **Strictly cheaper only:** Rewrites a `tools/call` block only when JDogo + its one-line instruction uses fewer tokens than the original payload.
 - **100% lossless verification:** Every rewritten block is verified to round-trip back to the exact original values. Non-JSON Python values (`tuple`, `Decimal`, `datetime`, `nan`), duplicate keys, or imprecise decimals pass through untouched.
-- **Handles real-world server quirks (3.1.0+):** Supports Python `str()` lists/dicts, up to 3 leading text lines before JSON, truncated array windows (`head`/`tail`/`max_length`), and `structuredContent` mirrors used by Claude Code.
+- **Handles real-world server quirks:** Python `str()` lists/dicts and up to 3 leading text lines before JSON (3.1.0+); truncated array windows (`head`/`tail`/`max_length`) and the `structuredContent` copies Claude Code reads (3.2.0+).
 - **Bounded memory & time:** Never parses frames > 8 MiB, skips blocks > 1,000,000 chars, and expires pending call IDs after 10 minutes / 1,024 calls.
 - **Spec 2.4 conformance:** Verified byte-for-byte against the Java proxy (`jdogo-cli mcp proxy`) on 74 recorded sessions.
 
