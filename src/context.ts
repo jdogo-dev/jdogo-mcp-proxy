@@ -1,0 +1,1118 @@
+// JDogo 4.0 RC Adaptive AI Context Runtime for @jdogo/mcp-proxy:
+// - Phase 4 Production-Grade Context Runtime:
+//   * Opaque high-entropy context handles (ctx_<16-hex>) scoped to sessionId
+//   * Immutable version-addressable snapshots (v1, v2, ...) for delta replay & context recovery
+//   * Optional disk persistence (--context-dir <path>) for restart survival
+//   * 7 Virtual Deterministic MCP Tools:
+//     jdogo_describe, jdogo_query, jdogo_slice, jdogo_lookup, jdogo_snapshot, jdogo_diff, jdogo_release
+// - Cross-Turn Stateful Delta Sync (UNCHANGED / typed +added/~changed/-removed patches)
+import { createHash, randomBytes } from "crypto";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "fs";
+import { join } from "path";
+import { encode } from "jdogo";
+import { encodeVerbatim } from "jdogo/prompt";
+import { runCompute, verifyResult, schemaCard } from "jdogo/compute";
+
+export const DEFAULT_LAZY_MIN_ROWS = 20;
+export const DEFAULT_CONTEXT_MAX_ENTRIES = 64;
+export const DEFAULT_CONTEXT_MAX_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_CONTEXT_TTL_MILLIS = 30 * 60 * 1000;
+export const DEFAULT_MAX_VERSIONS_PER_HANDLE = 8;
+export const DEFAULT_ADAPTIVE_LAZY_THRESHOLD_TOKENS = 4000;
+export const DEFAULT_PRICE_PER_MILLION_TOKENS = 3.0;
+
+export type RouteDecision =
+  | "json"
+  | "jdogo"
+  | "lazy_handle"
+  | "delta_unchanged"
+  | "delta_patch";
+
+export interface VersionSnapshot {
+  version: number;
+  rows: Record<string, unknown>[];
+  data: unknown;
+  rawBytes: number;
+  jsonTokens: number;
+  fingerprint: string;
+  pagedArgs?: string;
+  createdAt: number;
+}
+
+export interface ContextEntry {
+  handle: string;
+  sessionId: string;
+  tool: string;
+  argsKey: string;
+  data: unknown;
+  rows: Record<string, unknown>[];
+  wrapperKey?: string;
+  idField: string | null;
+  rawBytes: number;
+  jsonTokens: number;
+  fingerprint: string;
+  pagedArgs?: string;
+  version: number;
+  versions: Map<number, VersionSnapshot>;
+  createdAt: number;
+  lastAccessedAt: number;
+  schemaSummary: string;
+}
+
+export interface RouteMetrics {
+  json: number;
+  jdogo: number;
+  lazy_handle: number;
+  delta_unchanged: number;
+  delta_patch: number;
+  schemaProtectedPassthrough: number;
+  virtualToolCalls: number;
+  virtualQueryVerified: number;
+}
+
+export interface DeltaDiff {
+  kind: "unchanged" | "patch";
+  handle: string;
+  fromVersion: number;
+  toVersion: number;
+  idField?: string;
+  added?: Record<string, unknown>[];
+  changed?: Array<{ id: unknown; before: Record<string, unknown>; after: Record<string, unknown> }>;
+  removed?: unknown[];
+  totalRows: number;
+}
+
+export const VIRTUAL_TOOL_NAMES = new Set([
+  "jdogo_ctx",
+  "jdogo_describe",
+  "jdogo_query",
+  "jdogo_slice",
+  "jdogo_lookup",
+  "jdogo_snapshot",
+  "jdogo_diff",
+  "jdogo_release",
+]);
+
+// Single unified tool (~275 tokens vs ~930 for 7 separate tools) to eliminate per-turn schema bloat on small tasks.
+// All 7 individual tool names (jdogo_query, jdogo_diff, etc.) remain accepted directly for backwards compatibility.
+export const VIRTUAL_TOOLS = [
+  {
+    name: "jdogo_ctx",
+    description:
+      "Deterministic operations on a JDogo handle (ctx_*): query (count, count distinct(col), sum, avg, min, max, median, group by, where), lookup (exact field match), slice (paged rows), diff (exact changes between versions; prefer diff over snapshot), describe, snapshot (full recovery), release.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["query", "lookup", "slice", "diff", "describe", "snapshot", "release"] },
+        handle: { type: "string" },
+        expr: {
+          type: "string",
+          description:
+            "For query: e.g. 'count distinct(region)', 'sum(amount) where status = \"paid\"', 'top 5 group by region with sum(amount)'.",
+        },
+        field: { type: "string", description: "For lookup: field or dot path." },
+        value: { description: "For lookup: exact match value." },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        fields: { type: "array", items: { type: "string" } },
+        version: { type: "integer", minimum: 1 },
+        fromVersion: { type: "integer", minimum: 1 },
+        toVersion: { type: "integer", minimum: 1 },
+        format: { type: "string", enum: ["jdogo", "json"] },
+      },
+      required: ["op", "handle"],
+    },
+  },
+] as const;
+
+export const LAZY_SESSION_NOTE =
+  " Large tables may arrive as a JDogo handle (ctx_*). Call `jdogo_ctx` with op=query|lookup|slice|diff|describe|snapshot|release (prefer diff over snapshot to inspect changes).";
+
+export const DELTA_SESSION_NOTE =
+  " Repeated calls may return a compact Delta Sync (UNCHANGED or +added/~changed/-removed patch); use `jdogo_ctx` op=diff to compare versions.";
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Extracts a tabular array of row objects from either a top-level array or a wrapper object (e.g. { items: [...] }). */
+export function extractRows(data: unknown): { rows: Record<string, unknown>[]; wrapperKey?: string } | null {
+  if (Array.isArray(data)) {
+    if (data.length > 0 && data.every(isRecord)) return { rows: data };
+    return null;
+  }
+  if (isRecord(data)) {
+    let bestKey: string | undefined;
+    let bestRows: Record<string, unknown>[] | undefined;
+    for (const [k, v] of Object.entries(data)) {
+      if (Array.isArray(v) && v.length > 0 && v.every(isRecord)) {
+        if (!bestRows || v.length > bestRows.length) {
+          bestKey = k;
+          bestRows = v;
+        }
+      }
+    }
+    if (bestRows && bestKey !== undefined) return { rows: bestRows, wrapperKey: bestKey };
+  }
+  return null;
+}
+
+// Prefer structured ID / SKU / code / key fields before display fields like "name"
+const PRIMARY_ID_CANDIDATES = [
+  "id", "_id", "uuid", "sku", "key", "code",
+  "order_id", "product_id", "item_id", "user_id", "customer_id", "ticket_id", "pod_id", "account_id", "slug",
+];
+const FALLBACK_ID_CANDIDATES = ["name", "title", "email"];
+
+/** Finds a unique primitive identifier column across all rows (preferring id/sku/code/key over name), or null. */
+export function detectIdField(rows: Record<string, unknown>[]): string | null {
+  if (rows.length === 0) return null;
+  const first = rows[0];
+  const keys = Object.keys(first);
+  const idLikeSuffix = (k: string) => {
+    const low = k.toLowerCase();
+    return low.endsWith("_id") || low.endsWith("id") || low.endsWith("_sku") || low.endsWith("sku") || low.endsWith("_code") || low.endsWith("_key");
+  };
+  const primarySet = new Set(PRIMARY_ID_CANDIDATES);
+  const fallbackSet = new Set(FALLBACK_ID_CANDIDATES);
+  const ordered = [
+    ...PRIMARY_ID_CANDIDATES.filter((c) => keys.includes(c)),
+    ...keys.filter((k) => !primarySet.has(k) && !fallbackSet.has(k) && idLikeSuffix(k)),
+    ...FALLBACK_ID_CANDIDATES.filter((c) => keys.includes(c)),
+  ];
+  for (const k of ordered) {
+    const seen = new Set<string>();
+    let ok = true;
+    for (const r of rows) {
+      const v = r[k];
+      if (typeof v !== "string" && typeof v !== "number") { ok = false; break; }
+      const tag = typeof v + ":" + String(v);
+      if (seen.has(tag)) { ok = false; break; }
+      seen.add(tag);
+    }
+    if (ok) return k;
+  }
+  return null;
+}
+
+export function sha256(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function generateOpaqueHandle(): string {
+  return "ctx_" + randomBytes(8).toString("hex");
+}
+
+function stableStringify(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map(stableStringify).join(",") + "]";
+  const keys = Object.keys(v as Record<string, unknown>).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + stableStringify((v as Record<string, unknown>)[k])).join(",") + "}";
+}
+
+function getDotPath(obj: Record<string, unknown>, path: string): unknown {
+  const parts = path.split(".");
+  let cur: unknown = obj;
+  for (const p of parts) {
+    if (!isRecord(cur) || !(p in cur)) return undefined;
+    cur = cur[p];
+  }
+  return cur;
+}
+
+export interface ContextStoreOptions {
+  maxEntries?: number;
+  maxBytes?: number;
+  ttlMillis?: number;
+  maxVersionsPerHandle?: number;
+  sessionId?: string;
+  persistDir?: string;
+  clock?: () => number;
+}
+
+export class ContextStore {
+  private readonly entries = new Map<string, ContextEntry>();
+  private readonly byCallKey = new Map<string, string>(); // `${sessionId}\0${tool}\0${argsKey}` -> handle
+  private totalBytes = 0;
+  readonly maxEntries: number;
+  readonly maxBytes: number;
+  readonly ttlMillis: number;
+  readonly maxVersionsPerHandle: number;
+  readonly sessionId: string;
+  readonly persistDir?: string;
+  readonly clock: () => number;
+
+  constructor(opts: ContextStoreOptions = {}) {
+    this.maxEntries = opts.maxEntries ?? DEFAULT_CONTEXT_MAX_ENTRIES;
+    this.maxBytes = opts.maxBytes ?? DEFAULT_CONTEXT_MAX_BYTES;
+    this.ttlMillis = opts.ttlMillis ?? DEFAULT_CONTEXT_TTL_MILLIS;
+    this.maxVersionsPerHandle = opts.maxVersionsPerHandle ?? DEFAULT_MAX_VERSIONS_PER_HANDLE;
+    this.sessionId = opts.sessionId ?? ("sess_" + randomBytes(6).toString("hex"));
+    this.persistDir = opts.persistDir;
+    this.clock = opts.clock ?? (() => Date.now());
+    if (this.persistDir) {
+      try { mkdirSync(this.persistDir, { recursive: true }); } catch { /* ignore */ }
+    }
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  private persistPath(handle: string): string | null {
+    if (!this.persistDir || !/^ctx_[a-f0-9]{16}$/.test(handle)) return null;
+    return join(this.persistDir, `${handle}.json`);
+  }
+
+  private persistEntry(entry: ContextEntry): void {
+    const p = this.persistPath(entry.handle);
+    if (!p) return;
+    try {
+      const serialized = {
+        ...entry,
+        versions: [...entry.versions.entries()],
+      };
+      writeFileSync(p, JSON.stringify(serialized), "utf8");
+    } catch { /* non-fatal persistence failure */ }
+  }
+
+  private loadPersisted(handle: string): ContextEntry | undefined {
+    const p = this.persistPath(handle);
+    if (!p || !existsSync(p)) return undefined;
+    try {
+      const raw = JSON.parse(readFileSync(p, "utf8")) as Omit<ContextEntry, "versions"> & {
+        versions: Array<[number, VersionSnapshot]>;
+      };
+      if (raw.sessionId !== this.sessionId) return undefined;
+      if (this.clock() - raw.lastAccessedAt > this.ttlMillis) {
+        try { unlinkSync(p); } catch { /* ignore */ }
+        return undefined;
+      }
+      const entry: ContextEntry = { ...raw, versions: new Map(raw.versions) };
+      this.entries.set(handle, entry);
+      this.totalBytes += entry.rawBytes;
+      this.byCallKey.set(`${entry.sessionId}\0${entry.tool}\0${entry.argsKey}`, handle);
+      return entry;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private evictExpired(): void {
+    const now = this.clock();
+    for (const [handle, e] of this.entries) {
+      if (now - e.lastAccessedAt > this.ttlMillis) {
+        this.release(handle);
+      }
+    }
+  }
+
+  /** Explicitly releases a handle from memory (and disk if persisted). Returns true if it existed. */
+  release(handle: string): boolean {
+    const e = this.entries.get(handle);
+    const p = this.persistPath(handle);
+    if (p && existsSync(p)) {
+      try { unlinkSync(p); } catch { /* ignore */ }
+    }
+    if (!e) return false;
+    this.entries.delete(handle);
+    this.totalBytes -= e.rawBytes;
+    const callKey = `${e.sessionId}\0${e.tool}\0${e.argsKey}`;
+    if (this.byCallKey.get(callKey) === handle) this.byCallKey.delete(callKey);
+    return true;
+  }
+
+  private enforceBudget(): void {
+    while (this.entries.size > this.maxEntries || this.totalBytes > this.maxBytes) {
+      const oldest = this.entries.keys().next().value as string | undefined;
+      if (!oldest) break;
+      this.release(oldest);
+    }
+  }
+
+  get(handle: string): ContextEntry | undefined {
+    this.evictExpired();
+    let e = this.entries.get(handle);
+    if (!e && this.persistDir) e = this.loadPersisted(handle);
+    if (!e) return undefined;
+    if (e.sessionId !== this.sessionId) return undefined;
+    e.lastAccessedAt = this.clock();
+    this.entries.delete(handle);
+    this.entries.set(handle, e);
+    return e;
+  }
+
+  getVersion(handle: string, version?: number): { entry: ContextEntry; snap: VersionSnapshot } | undefined {
+    const entry = this.get(handle);
+    if (!entry) return undefined;
+    const v = version ?? entry.version;
+    const snap = entry.versions.get(v);
+    if (!snap) return undefined;
+    return { entry, snap };
+  }
+
+  getByCall(tool: string, argsKey: string): ContextEntry | undefined {
+    this.evictExpired();
+    const handle = this.byCallKey.get(`${this.sessionId}\0${tool}\0${argsKey}`);
+    return handle ? this.get(handle) : undefined;
+  }
+
+  /** Stores or updates a dataset in the session store with immutable version snapshots and optional delta diff. */
+  put(
+    tool: string,
+    argsKey: string,
+    data: unknown,
+    rows: Record<string, unknown>[],
+    wrapperKey: string | undefined,
+    rawText: string,
+    jsonTokens: number,
+    pagedArgs?: string,
+  ): { entry: ContextEntry; delta: DeltaDiff | null } {
+    this.evictExpired();
+    const now = this.clock();
+    const rawBytes = Buffer.byteLength(rawText, "utf8");
+    const fingerprint = sha256(rawText);
+    const idField = detectIdField(rows);
+    const prev = this.getByCall(tool, argsKey);
+
+    let delta: DeltaDiff | null = null;
+    let handle: string;
+    let version = 1;
+    let versions: Map<number, VersionSnapshot>;
+
+    if (prev) {
+      handle = prev.handle;
+      versions = prev.versions;
+      if (prev.fingerprint === fingerprint) {
+        delta = {
+          kind: "unchanged",
+          handle,
+          fromVersion: prev.version,
+          toVersion: prev.version,
+          totalRows: rows.length,
+        };
+        prev.lastAccessedAt = now;
+        return { entry: prev, delta };
+      }
+      version = prev.version + 1;
+      if (idField && prev.idField === idField) {
+        const diff = diffKeyedRows(prev.rows, rows, idField);
+        if (diff) {
+          delta = {
+            kind: "patch",
+            handle,
+            fromVersion: prev.version,
+            toVersion: version,
+            idField,
+            added: diff.added,
+            changed: diff.changed,
+            removed: diff.removed,
+            totalRows: rows.length,
+          };
+        }
+      }
+      this.totalBytes -= prev.rawBytes;
+    } else {
+      handle = generateOpaqueHandle();
+      versions = new Map();
+    }
+
+    versions.set(version, { version, rows, data, rawBytes, jsonTokens, fingerprint, pagedArgs, createdAt: now });
+    while (versions.size > this.maxVersionsPerHandle) {
+      const oldestV = versions.keys().next().value as number;
+      versions.delete(oldestV);
+    }
+
+    let summary = "";
+    try {
+      summary = schemaCard(rows);
+    } catch {
+      summary = `${rows.length} rows, fields: [${Object.keys(rows[0] ?? {}).join(", ")}]`;
+    }
+
+    const entry: ContextEntry = {
+      handle,
+      sessionId: this.sessionId,
+      tool,
+      argsKey,
+      data,
+      rows,
+      wrapperKey,
+      idField,
+      rawBytes,
+      jsonTokens,
+      fingerprint,
+      pagedArgs,
+      version,
+      versions,
+      createdAt: prev ? prev.createdAt : now,
+      lastAccessedAt: now,
+      schemaSummary: summary,
+    };
+
+    this.entries.delete(handle);
+    this.entries.set(handle, entry);
+    this.byCallKey.set(`${this.sessionId}\0${tool}\0${argsKey}`, handle);
+    this.totalBytes += rawBytes;
+    this.persistEntry(entry);
+    this.enforceBudget();
+    return { entry, delta };
+  }
+}
+
+export function diffKeyedRows(
+  prevRows: Record<string, unknown>[],
+  nextRows: Record<string, unknown>[],
+  idField: string,
+  allowLarge = false,
+): {
+  added: Record<string, unknown>[];
+  changed: Array<{ id: unknown; before: Record<string, unknown>; after: Record<string, unknown> }>;
+  removed: unknown[];
+} | null {
+  const prevMap = new Map<string, { id: unknown; row: Record<string, unknown>; canon: string }>();
+  for (const r of prevRows) {
+    const id = r[idField];
+    const key = typeof id + ":" + String(id);
+    prevMap.set(key, { id, row: r, canon: stableStringify(r) });
+  }
+  const added: Record<string, unknown>[] = [];
+  const changed: Array<{ id: unknown; before: Record<string, unknown>; after: Record<string, unknown> }> = [];
+  const seen = new Set<string>();
+
+  for (const r of nextRows) {
+    const id = r[idField];
+    const key = typeof id + ":" + String(id);
+    seen.add(key);
+    const old = prevMap.get(key);
+    if (!old) {
+      added.push(r);
+    } else {
+      const nextCanon = stableStringify(r);
+      if (old.canon !== nextCanon) {
+        const beforeDiff: Record<string, unknown> = {};
+        const afterDiff: Record<string, unknown> = {};
+        const allKeys = new Set([...Object.keys(old.row), ...Object.keys(r)]);
+        for (const k of allKeys) {
+          if (stableStringify(old.row[k]) !== stableStringify(r[k])) {
+            beforeDiff[k] = old.row[k];
+            afterDiff[k] = r[k];
+          }
+        }
+        changed.push({ id, before: beforeDiff, after: afterDiff });
+      }
+    }
+  }
+
+  const removed: unknown[] = [];
+  for (const [key, old] of prevMap) {
+    if (!seen.has(key)) removed.push(old.id);
+  }
+
+  if (!allowLarge) {
+    const touched = added.length + changed.length + removed.length;
+    if (touched > Math.max(10, nextRows.length * 0.5)) return null;
+  }
+  return { added, changed, removed };
+}
+
+function compactFieldTypes(rows: Record<string, unknown>[]): string {
+  const first = rows[0] ?? {};
+  return Object.keys(first)
+    .map((k) => {
+      const v = first[k];
+      const t = v === null ? "null" : Array.isArray(v) ? "arr" : typeof v === "number" ? "num" : typeof v === "boolean" ? "bool" : typeof v === "object" ? "obj" : "str";
+      return `${k}:${t}`;
+    })
+    .join(",");
+}
+
+/** Formats an ultra-compact Lazy Context Handle card (~70-110 tokens) — full schemaCard available via jdogo_describe. */
+export function formatLazyHandle(entry: ContextEntry, mode: "readable" | "compact", pagedArgs?: string): string {
+  const sample = entry.rows.slice(0, 1);
+  let sampleEncoded = "";
+  try {
+    sampleEncoded = mode === "compact" ? encode(sample) : encodeVerbatim(sample);
+  } catch {
+    sampleEncoded = JSON.stringify(sample);
+  }
+  const wrap = entry.wrapperKey ? ` field=${entry.wrapperKey}` : "";
+  const key = entry.idField ? ` key=${entry.idField}` : "";
+  const lines = [
+    `JDogo Lazy Context Handle: ${entry.handle} (jcp/1.0 v${entry.version} tool=${entry.tool || "?"}${wrap} rows=${entry.rows.length}${key})`,
+    `Schema: ${compactFieldTypes(entry.rows)}`,
+    `Sample(1/${entry.rows.length}): ${sampleEncoded}`,
+  ];
+  if (pagedArgs) {
+    lines.push(
+      `Note: upstream call used ${pagedArgs}; this handle holds only that page — call ${entry.tool || "the tool"} without limit/offset if you need the full dataset.`,
+    );
+  }
+  lines.push(`Use \`jdogo_ctx\` (handle="${entry.handle}", op=query|lookup|slice|diff|describe|snapshot|release).`);
+  return lines.join("\n");
+}
+
+/** Formats an ultra-compact Delta Sync payload (UNCHANGED ~22 tokens, or typed patch). */
+export function formatDeltaSync(delta: DeltaDiff, tool: string, mode: "readable" | "compact"): string {
+  if (delta.kind === "unchanged") {
+    return `JDogo Delta Sync [UNCHANGED]: ${delta.handle} (v${delta.toVersion} tool=${tool || "?"} rows=${delta.totalRows}) — identical to prior response.`;
+  }
+  const lines = [
+    `JDogo Delta Sync [PATCH]: ${delta.handle} (v${delta.fromVersion}->v${delta.toVersion} key=${delta.idField} rows=${delta.totalRows} +${delta.added?.length ?? 0} added, ~${delta.changed?.length ?? 0} changed, -${delta.removed?.length ?? 0} removed)`,
+  ];
+  const encodeBlock = (v: unknown) => {
+    try {
+      return mode === "compact" ? encode(v) : encodeVerbatim(v);
+    } catch {
+      return JSON.stringify(v);
+    }
+  };
+  if (delta.added && delta.added.length > 0) {
+    lines.push(`+${encodeBlock(delta.added)}`);
+  }
+  if (delta.changed && delta.changed.length > 0) {
+    const flat = delta.changed.map((c) => ({ [delta.idField!]: c.id, ...c.after }));
+    lines.push(`~${encodeBlock(flat)}`);
+  }
+  if (delta.removed && delta.removed.length > 0) {
+    lines.push(`-${JSON.stringify(delta.removed)}`);
+  }
+  return lines.join("\n");
+}
+
+export interface VirtualToolResult {
+  isError?: boolean;
+  text: string;
+  verified?: boolean;
+}
+
+/**
+ * Normalizes common SQL-like / natural LLM query word orders into jdogo/compute's canonical grammar:
+ * - count_distinct(col) / count(distinct col) -> count distinct(col)
+ * - count(*) / count() -> count
+ * - single-quoted literals 'foo' -> "foo" and == -> =
+ * - "<agg> by <col> [where <cond>]" or "<agg> [where <cond>] [group] by <col>" -> "group by <col> with <agg> [where <cond>]"
+ * - "[top|bottom [N]] group by <col> [where <cond>]" (no aggregate) -> "[top|bottom [N]] group by <col> with count [where <cond>]"
+ * - "[rank | top [N] | bottom [N]] group by <col> <agg>" (missing 'with') -> "... group by <col> with <agg>"
+ */
+export function normalizeQueryExpr(raw: string): string {
+  let s = raw.trim().replace(/\s+/g, " ");
+  // Single-quoted string literals -> double-quoted (only simple literals without embedded double quotes)
+  s = s.replace(/'([^'"]*)'/g, '"$1"');
+  // == -> =
+  s = s.replace(/==/g, "=");
+  // count_distinct(col) or count(distinct col) -> count distinct(col)
+  s = s.replace(/\bcount_distinct\s*\(\s*([^)]+?)\s*\)/gi, "count distinct($1)");
+  s = s.replace(/\bcount\s*\(\s*distinct\s+([^)]+?)\s*\)/gi, "count distinct($1)");
+  // count(*) or count() -> count
+  s = s.replace(/\bcount\s*\(\s*\*?\s*\)/gi, "count");
+
+  // Reorder "<agg> [group] by <col> [where <cond>] [having ...]" -> "group by <col> with <agg> [where <cond>] [having ...]"
+  const aggByCol = /^(count\s+distinct\([^)]+\)|(?:count|sum|avg|min|max|median)\s*\([^)]+\)|count)\s+(?:group\s+)?by\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s+where\s+(.+?))?(?:\s+(having\s+.+))?$/i.exec(s);
+  if (aggByCol) {
+    const [, agg, col, wherePart, havingPart] = aggByCol;
+    s = `group by ${col} with ${agg}` + (wherePart ? ` where ${wherePart}` : "") + (havingPart ? ` ${havingPart}` : "");
+  }
+
+  // Reorder "<agg> [where <cond>] [group] by <col> [having ...]" -> "group by <col> with <agg> [where <cond>] [having ...]"
+  const aggFirst = /^(count\s+distinct\([^)]+\)|(?:count|sum|avg|min|max|median)\s*\([^)]+\)|count)\s+(?:where\s+(.+?)\s+)?(?:group\s+)?by\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s+(having\s+.+))?$/i.exec(s);
+  if (aggFirst) {
+    const [, agg, wherePart, col, havingPart] = aggFirst;
+    s = `group by ${col} with ${agg}` + (wherePart ? ` where ${wherePart}` : "") + (havingPart ? ` ${havingPart}` : "");
+  }
+
+  // Reorder "[rank | top [N] | bottom [N]] group by <cols> where <cond> with <agg>" -> "... group by <cols> with <agg> where <cond>"
+  const whereBeforeWith = /^((?:rank\s+|(?:top|bottom)(?:\s+\d+)?\s+)?group\s+by\s+[A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)*)\s+where\s+(.+?)\s+with\s+(count\s+distinct\([^)]+\)|(?:count|sum|avg|min|max|median)\s*\([^)]+\)|count)(?:\s+(having\s+.+))?$/i.exec(s);
+  if (whereBeforeWith) {
+    const [, head, wherePart, agg, havingPart] = whereBeforeWith;
+    s = `${head} with ${agg} where ${wherePart}` + (havingPart ? ` ${havingPart}` : "");
+  }
+
+  // Insert missing "with" in "[rank | top [N] | bottom [N]] group by <col> <agg> ..."
+  s = s.replace(
+    /\b(group\s+by\s+[A-Za-z_][A-Za-z0-9_.]*)\s+(?!with\b)(count\s+distinct\(|(?:count|sum|avg|min|max|median)\b)/i,
+    "$1 with $2",
+  );
+
+  // Default omitted aggregate in "[rank | top [N] | bottom [N]] group by <cols> [where <cond>]" -> "... with count [where <cond>]"
+  const noAgg = /^((?:rank\s+|(?:top|bottom)(?:\s+\d+)?\s+)?group\s+by\s+[A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)*)(?:\s+(where\s+.+))?$/i.exec(s);
+  if (noAgg) {
+    const [, head, wherePart] = noAgg;
+    s = `${head} with count` + (wherePart ? ` ${wherePart}` : "");
+  }
+
+  return s;
+}
+
+/**
+ * Handles multi-column group-by expressions (e.g. `group by action, result with count where ...`)
+ * by synthesizing a composite key `__jdogo_gb_key` and delegating filtering/aggregation to `runCompute`.
+ */
+function runMultiColumnGroupBy(
+  expr: string,
+  rows: Record<string, unknown>[],
+): {
+  value: Array<{ group: Record<string, unknown>; key: string; score: number }>;
+  columns: string[];
+  totalGroups: number;
+} | null {
+  const m = /^(?:(rank)\s+|(top|bottom)(?:\s+(\d+))?\s+)?group\s+by\s+([A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)+)\s+with\s+(count|(?:sum|avg)\s*\([^)]+\))(?:\s+where\s+(.+))?$/i.exec(expr.trim());
+  if (!m) return null;
+  const isRank = Boolean(m[1]);
+  const order = (m[2] || "top").toLowerCase() === "bottom" ? "bottom" : "top";
+  const limit = m[3] ? Math.max(1, Number(m[3])) : undefined;
+  const cols = m[4].split(",").map((c) => c.trim()).filter(Boolean);
+  const agg = m[5];
+  const whereClause = m[6];
+
+  const keyToTuple = new Map<string, Record<string, unknown>>();
+  const keyedRows = rows.map((r) => {
+    const tuple: Record<string, unknown> = {};
+    const parts: string[] = [];
+    for (const c of cols) {
+      const val = c.includes(".") ? getDotPath(r, c) : r[c];
+      tuple[c] = val ?? null;
+      parts.push(String(val ?? "null"));
+    }
+    const key = parts.join(" | ");
+    if (!keyToTuple.has(key)) keyToTuple.set(key, tuple);
+    return { ...r, __jdogo_gb_key: key };
+  });
+
+  const rankExpr = `rank group by __jdogo_gb_key with ${agg}` + (whereClause ? ` where ${whereClause}` : "");
+  const rankRes = runCompute(rankExpr, keyedRows);
+  if (!rankRes.ok || !Array.isArray(rankRes.value)) return null;
+
+  const scored: Array<{ group: Record<string, unknown>; key: string; score: number }> = [];
+  for (const rawKey of rankRes.value) {
+    const key = String(rawKey);
+    const subCond = whereClause
+      ? `(${whereClause}) and __jdogo_gb_key = ${JSON.stringify(key)}`
+      : `__jdogo_gb_key = ${JSON.stringify(key)}`;
+    const sub = runCompute(`${agg} where ${subCond}`, keyedRows);
+    if (sub.ok && typeof sub.value === "number") {
+      scored.push({ group: keyToTuple.get(key) ?? {}, key, score: sub.value });
+    }
+  }
+  scored.sort((a, b) => (order === "bottom" ? a.score - b.score : b.score - a.score));
+
+  const out = isRank || limit === undefined ? scored : scored.slice(0, limit);
+  return { value: out, columns: cols, totalGroups: scored.length };
+}
+
+/**
+ * Handles group-by tie errors from runCompute by computing the full ranked group list
+ * and returning EVERY strict leader above the cutoff PLUS all tied groups at the cutoff
+ * (never dropping leaders, and never falsely marking a tied result as verified="passed").
+ */
+function resolveGroupByTie(
+  expr: string,
+  errorMsg: string,
+  rows: Record<string, unknown>[],
+): {
+  leaders: Array<{ group: string; score: number }>;
+  tied_at_cutoff: string[];
+  tied_at_cutoff_count: number;
+  cutoff_score: number;
+  tied_at_position: number;
+  groups: Array<{ group: string; score: number }>;
+  truncated: boolean;
+} | null {
+  if (!/tie/i.test(errorMsg)) return null;
+  const gm = /^(?:(top|bottom)(?:\s+(\d+))?\s+)?group\s+by\s+([A-Za-z_][A-Za-z0-9_.]*)\s+with\s+(count|(?:sum|avg)\s*\([^)]+\))(?:\s+where\s+(.+))?$/i.exec(expr.trim());
+  if (!gm) return null;
+  const order = (gm[1] || "top").toLowerCase() === "bottom" ? "bottom" : "top";
+  const limit = gm[2] ? Math.max(1, Number(gm[2])) : 1;
+  const col = gm[3];
+  const agg = gm[4];
+  const whereClause = gm[5];
+
+  // Get all groups via jdogo/compute's own rank query (handles nested paths & where filtering identically)
+  const rankExpr = `rank group by ${col} with ${agg}` + (whereClause ? ` where ${whereClause}` : "");
+  const rankRes = runCompute(rankExpr, rows);
+  if (!rankRes.ok || !Array.isArray(rankRes.value) || rankRes.value.length === 0) return null;
+
+  // Compute exact score for each ranked group (rank group by returns descending order; reverse for bottom)
+  const orderedNames = order === "bottom" ? [...rankRes.value].reverse() : rankRes.value;
+  const scored: Array<{ group: string; score: number }> = [];
+  for (const rawName of orderedNames) {
+    const g = String(rawName);
+    const lit = typeof rawName === "number" ? String(rawName) : JSON.stringify(g);
+    const subCond = whereClause ? `(${whereClause}) and ${col} = ${lit}` : `${col} = ${lit}`;
+    const sub = runCompute(`${agg} where ${subCond}`, rows);
+    if (sub.ok && typeof sub.value === "number") {
+      scored.push({ group: g, score: sub.value });
+    }
+  }
+  if (scored.length === 0) return null;
+
+  // Ensure deterministic sort by score in the requested direction
+  scored.sort((a, b) => (order === "bottom" ? a.score - b.score : b.score - a.score));
+
+  const cutIdx = Math.min(limit - 1, scored.length - 1);
+  const cutoffScore = scored[cutIdx].score;
+  const leaders = scored.filter((x) => (order === "bottom" ? x.score < cutoffScore : x.score > cutoffScore));
+  const allTiedAtCutoff = scored.filter((x) => x.score === cutoffScore);
+
+  const MAX_TIED_RETURNED = 200;
+  const truncated = allTiedAtCutoff.length > MAX_TIED_RETURNED;
+  const tiedSlice = allTiedAtCutoff.slice(0, MAX_TIED_RETURNED);
+
+  return {
+    leaders,
+    tied_at_cutoff: tiedSlice.map((x) => x.group),
+    tied_at_cutoff_count: allTiedAtCutoff.length,
+    cutoff_score: cutoffScore,
+    tied_at_position: limit,
+    groups: [...leaders, ...tiedSlice],
+    truncated,
+  };
+}
+
+/**
+ * When a query matches 0 rows, checks equality filters (`col = "val"`) in the `where` clause against
+ * the column's actual distinct values (if low-cardinality, <= 15 unique values) so a typo like
+ * `result = "failed"` instead of `"failure"` surfaces the real values instead of silently returning 0.
+ */
+function zeroMatchValueHints(
+  expr: string,
+  rows: Record<string, unknown>[],
+): Record<string, { queried: string; available_values: unknown[] }> | undefined {
+  const wm = /\bwhere\s+(.+)$/i.exec(expr);
+  if (!wm) return undefined;
+  const wherePart = wm[1];
+  const hints: Record<string, { queried: string; available_values: unknown[] }> = {};
+  const re = /\b([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*"([^"]+)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(wherePart)) !== null) {
+    const col = m[1];
+    const queried = m[2];
+    if (hints[col]) continue;
+    const distinct = new Set<unknown>();
+    let tooMany = false;
+    for (const r of rows) {
+      const v = col.includes(".") ? getDotPath(r, col) : r[col];
+      if (v === undefined || v === null) continue;
+      distinct.add(v);
+      if (distinct.size > 15) { tooMany = true; break; }
+    }
+    if (!tooMany && distinct.size > 0 && !distinct.has(queried)) {
+      hints[col] = { queried, available_values: [...distinct].sort() };
+    }
+  }
+  return Object.keys(hints).length > 0 ? hints : undefined;
+}
+
+/** Evaluates jdogo_ctx (unified) or any of the 7 individual virtual JDogo MCP tools deterministically. */
+export function executeVirtualTool(
+  store: ContextStore,
+  name: string,
+  args: Record<string, unknown>,
+  mode: "readable" | "compact",
+): VirtualToolResult {
+  // Support unified `jdogo_ctx` tool by dispatching `op` -> `jdogo_<op>`
+  if (name === "jdogo_ctx") {
+    const op = typeof args.op === "string" ? args.op.trim().toLowerCase() : "";
+    if (!op) return { isError: true, text: `Missing required parameter "op" (query|lookup|slice|diff|describe|snapshot|release).` };
+    name = `jdogo_${op}`;
+  }
+  const handle = typeof args.handle === "string" ? args.handle.trim() : "";
+  if (!handle) {
+    return { isError: true, text: `Missing required parameter "handle" (expected e.g. "ctx_...").` };
+  }
+
+  if (name === "jdogo_release") {
+    const existed = store.release(handle);
+    return {
+      text: JSON.stringify({ handle, released: existed }),
+    };
+  }
+
+  const version = typeof args.version === "number" && Number.isInteger(args.version) && args.version >= 1
+    ? args.version
+    : undefined;
+
+  if (name === "jdogo_describe") {
+    const entry = store.get(handle);
+    if (!entry) {
+      return { isError: true, text: `Context handle "${handle}" not found or expired.` };
+    }
+    const descriptor = {
+      protocol: "jcp/1.0",
+      handle: entry.handle,
+      tool: entry.tool,
+      version: entry.version,
+      availableVersions: [...entry.versions.keys()],
+      recordCount: entry.rows.length,
+      idField: entry.idField,
+      wrapperKey: entry.wrapperKey ?? null,
+      fields: Object.keys(entry.rows[0] ?? {}),
+      fingerprint: entry.fingerprint.slice(0, 16),
+      jsonTokens: entry.jsonTokens,
+      ttlSeconds: Math.round(store.ttlMillis / 1000),
+      ...(entry.pagedArgs ? { partial: true, paging_args: entry.pagedArgs } : {}),
+      capabilities: ["describe", "query", "slice", "lookup", "snapshot", "diff", "release"],
+      schema: entry.schemaSummary.trim(),
+    };
+    return { text: JSON.stringify(descriptor) };
+  }
+
+  if (name === "jdogo_diff") {
+    const entry = store.get(handle);
+    if (!entry) return { isError: true, text: `Context handle "${handle}" not found or expired.` };
+    const fromV = typeof args.fromVersion === "number" && Number.isInteger(args.fromVersion) ? args.fromVersion : -1;
+    const toV = typeof args.toVersion === "number" && Number.isInteger(args.toVersion) ? args.toVersion : entry.version;
+    const a = entry.versions.get(fromV);
+    const b = entry.versions.get(toV);
+    if (!a || !b) {
+      return {
+        isError: true,
+        text: `Version(s) unavailable for ${handle} (requested v${fromV} -> v${toV}; available: [${[...entry.versions.keys()].join(", ")}]).`,
+      };
+    }
+    if (a.fingerprint === b.fingerprint) {
+      return { text: formatDeltaSync({ kind: "unchanged", handle, fromVersion: fromV, toVersion: toV, totalRows: b.rows.length }, entry.tool, mode) };
+    }
+    if (!entry.idField) {
+      return { isError: true, text: `Cannot compute keyed diff for ${handle}: dataset has no unique identifier column.` };
+    }
+    const d = diffKeyedRows(a.rows, b.rows, entry.idField, true)!;
+    return {
+      text: formatDeltaSync({
+        kind: "patch", handle, fromVersion: fromV, toVersion: toV,
+        idField: entry.idField, added: d.added, changed: d.changed, removed: d.removed, totalRows: b.rows.length,
+      }, entry.tool, mode),
+    };
+  }
+
+  const resolved = store.getVersion(handle, version);
+  if (!resolved) {
+    const exists = store.get(handle);
+    if (exists && version !== undefined) {
+      return {
+        isError: true,
+        text: `Version v${version} not found for ${handle} (available: [${[...exists.versions.keys()].join(", ")}]).`,
+      };
+    }
+    return {
+      isError: true,
+      text: `Context handle "${handle}" not found or expired. Re-run the original tool to refresh the dataset.`,
+    };
+  }
+  const { entry, snap } = resolved;
+
+  if (name === "jdogo_snapshot") {
+    const fmt = args.format === "json" ? "json" : "jdogo";
+    const maxRows = typeof args.maxRows === "number" && Number.isInteger(args.maxRows) && args.maxRows >= 1
+      ? Math.min(args.maxRows, 2000)
+      : 500;
+    const rows = snap.rows.slice(0, maxRows);
+    const truncated = rows.length < snap.rows.length;
+    let body: string;
+    if (fmt === "json") {
+      body = JSON.stringify(rows);
+    } else {
+      try {
+        body = mode === "compact" ? encode(rows) : encodeVerbatim(rows);
+      } catch {
+        body = JSON.stringify(rows);
+      }
+    }
+    const header = `${handle} snapshot (v${snap.version}, ${rows.length} of ${snap.rows.length} rows${truncated ? ", capped by maxRows" : ""}, format=${fmt}):`;
+    return { text: `${header}\n${body}` };
+  }
+
+  if (name === "jdogo_query") {
+    const rawExpr = typeof args.expr === "string" ? args.expr.trim() : "";
+    if (!rawExpr) return { isError: true, text: `Missing required parameter "expr" for jdogo_query.` };
+    const wantVerify = args.verify !== false;
+    const partialFields = snap.pagedArgs
+      ? {
+          partial: true,
+          paging_args: snap.pagedArgs,
+          partial_warning: `Computed over a paged subset (${snap.pagedArgs}), not the full dataset; re-call ${entry.tool || "the tool"} without limit/offset for complete data.`,
+        }
+      : {};
+    let expr = rawExpr;
+    let res = runCompute(expr, snap.rows, { withRefs: true });
+    if (!res.ok) {
+      const normalized = normalizeQueryExpr(rawExpr);
+      if (normalized !== rawExpr) {
+        const retry = runCompute(normalized, snap.rows, { withRefs: true });
+        if (retry.ok || (retry.error && (/tie/i.test(retry.error) || /non-numeric/i.test(retry.error)))) {
+          expr = normalized;
+          res = retry;
+        }
+      }
+      // Multi-column group by (e.g. `group by action, result with count()`)
+      if (!res.ok) {
+        const multi = runMultiColumnGroupBy(normalized, snap.rows);
+        if (multi) {
+          return {
+            text: JSON.stringify({
+              handle,
+              version: snap.version,
+              expr: normalized,
+              columns: multi.columns,
+              value: multi.value,
+              total_groups: multi.totalGroups,
+              total_rows: snap.rows.length,
+              verified: "not checked: group-by-multi",
+              ...partialFields,
+            }),
+            verified: false,
+          };
+        }
+      }
+    }
+    if (!res.ok && res.error && /tie/i.test(res.error)) {
+      const tie = resolveGroupByTie(normalizeQueryExpr(expr), res.error, snap.rows);
+      if (tie) {
+        return {
+          text: JSON.stringify({
+            handle,
+            version: snap.version,
+            expr,
+            value: tie.groups.map((g) => g.group),
+            leaders: tie.leaders,
+            tied: true,
+            tied_at_position: tie.tied_at_position,
+            cutoff_score: tie.cutoff_score,
+            tied_at_cutoff: tie.tied_at_cutoff,
+            tied_at_cutoff_count: tie.tied_at_cutoff_count,
+            groups: tie.groups,
+            ...(tie.truncated ? { truncated: true } : {}),
+            total_rows: snap.rows.length,
+            verified: "not checked: group-by-tie",
+            ...partialFields,
+          }),
+          verified: false,
+        };
+      }
+    }
+    // Recover gracefully when an aggregate hits dirty non-numeric string values (e.g. "N/A")
+    if (!res.ok && res.error && /non-numeric/i.test(res.error)) {
+      const am = /^(?:avg|sum|min|max|median)\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)(?:\s+where\s+(.+))?$/i.exec(expr);
+      if (am) {
+        const col = am[1];
+        const whereClause = am[2];
+        let skippedTable = 0;
+        const cleanedRows = snap.rows.filter((r) => {
+          const v = col.includes(".") ? getDotPath(r, col) : r[col];
+          if (v === null || v === undefined) return true; // runCompute already ignores null/missing
+          if (typeof v === "number" && Number.isFinite(v)) return true;
+          skippedTable++;
+          return false;
+        });
+        if (skippedTable > 0 && cleanedRows.length > 0) {
+          const cleanRes = runCompute(expr, cleanedRows, { withRefs: true });
+          if (cleanRes.ok) {
+            let skippedNonNumeric = skippedTable;
+            if (whereClause) {
+              const allMatched = runCompute(`count where ${whereClause}`, snap.rows);
+              const cleanMatched = runCompute(`count where ${whereClause}`, cleanedRows);
+              if (allMatched.ok && cleanMatched.ok && typeof allMatched.value === "number" && typeof cleanMatched.value === "number") {
+                skippedNonNumeric = Math.max(0, allMatched.value - cleanMatched.value);
+              }
+            }
+            const verification = wantVerify ? verifyResult(expr, cleanedRows, cleanRes.value) : "skipped";
+            return {
+              text: JSON.stringify({
+                handle,
+                version: snap.version,
+                expr,
+                value: cleanRes.value,
+                matched_rows: cleanRes.matched_rows ?? cleanedRows.length,
+                skipped_non_numeric: skippedNonNumeric,
+                total_rows: snap.rows.length,
+                verified: verification,
+                ...partialFields,
+              }),
+              verified: verification === "passed",
+            };
+          }
+        }
+      }
+    }
+    if (!res.ok) {
+      return { isError: true, text: `jdogo_query error on ${handle} (v${snap.version}): ${res.error ?? "evaluation failed"}` };
+    }
+    const verification = wantVerify ? verifyResult(expr, snap.rows, res.value) : "skipped";
+    const matchedRows = res.matched_rows ?? snap.rows.length;
+    const zeroHints = (matchedRows === 0 || res.value === 0) ? zeroMatchValueHints(expr, snap.rows) : undefined;
+    const payload = {
+      handle,
+      version: snap.version,
+      expr,
+      value: res.value,
+      matched_rows: matchedRows,
+      total_rows: snap.rows.length,
+      verified: verification,
+      ...partialFields,
+      ...(zeroHints ? { hint: zeroHints } : {}),
+      ...(res.row_refs ? { row_refs: res.row_refs.slice(0, 20), row_refs_total: res.row_refs.length } : {}),
+    };
+    return { text: JSON.stringify(payload), verified: verification === "passed" };
+  }
+
+  if (name === "jdogo_slice") {
+    const offset = typeof args.offset === "number" && Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+    const rawLimit = typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit >= 1 ? args.limit : 20;
+    const limit = Math.min(rawLimit, 200);
+    const fields = Array.isArray(args.fields) ? args.fields.filter((f): f is string => typeof f === "string") : undefined;
+
+    let page = snap.rows.slice(offset, offset + limit);
+    if (fields && fields.length > 0) {
+      page = page.map((r) => {
+        const projected: Record<string, unknown> = {};
+        for (const f of fields) {
+          const val = f.includes(".") ? getDotPath(r, f) : r[f];
+          if (val !== undefined) projected[f] = val;
+        }
+        return projected;
+      });
+    }
+    let encoded: string;
+    try {
+      encoded = page.length > 0 ? (mode === "compact" ? encode(page) : encodeVerbatim(page)) : "[]";
+    } catch {
+      encoded = JSON.stringify(page);
+    }
+    const end = Math.min(offset + page.length, snap.rows.length);
+    const header = `${handle} (v${snap.version}) slice: rows ${offset + 1}..${end} of ${snap.rows.length}` +
+      (end < snap.rows.length ? ` (next offset: ${end})` : " (end of dataset)");
+    return { text: `${header}\n${encoded}` };
+  }
+
+  if (name === "jdogo_lookup") {
+    const field = typeof args.field === "string" ? args.field.trim() : "";
+    if (!field) return { isError: true, text: `Missing required parameter "field" for jdogo_lookup.` };
+    const target = args.value;
+    const rawLimit = typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit >= 1 ? args.limit : 20;
+    const limit = Math.min(rawLimit, 100);
+
+    const matches: Record<string, unknown>[] = [];
+    let totalMatches = 0;
+    for (const r of snap.rows) {
+      const val = field.includes(".") ? getDotPath(r, field) : r[field];
+      if (val === target || (typeof val === "number" && typeof target === "string" && String(val) === target)) {
+        totalMatches++;
+        if (matches.length < limit) matches.push(r);
+      }
+    }
+    if (matches.length === 0) {
+      return { text: `${handle} (v${snap.version}) lookup ${field}=${JSON.stringify(target)}: 0 matches.` };
+    }
+    let encoded: string;
+    try {
+      encoded = mode === "compact" ? encode(matches) : encodeVerbatim(matches);
+    } catch {
+      encoded = JSON.stringify(matches);
+    }
+    return {
+      text: `${handle} (v${snap.version}) lookup ${field}=${JSON.stringify(target)}: showing ${matches.length} of ${totalMatches} match(es)\n${encoded}`,
+    };
+  }
+
+  return { isError: true, text: `Unknown JDogo virtual tool: ${name}` };
+}

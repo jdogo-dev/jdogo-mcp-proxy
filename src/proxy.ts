@@ -5,6 +5,12 @@ import { instructionFor, encodeVerbatim } from "jdogo/prompt";
 import { Json, JsonObject, get, has, isNumber, isObject, parseJson, portable, sameValue } from "./json";
 import { countTokens } from "./tokens";
 import { pythonToJson } from "./python";
+import {
+  ContextStore, DEFAULT_LAZY_MIN_ROWS, DEFAULT_PRICE_PER_MILLION_TOKENS,
+  DELTA_SESSION_NOTE, LAZY_SESSION_NOTE, RouteDecision, RouteMetrics,
+  VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows,
+  formatDeltaSync, formatLazyHandle, sha256,
+} from "./context";
 
 export const DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 // Smaller results (schemas, a few rows) save few tokens, and models read them best as they came (agent benchmark, run 4)
@@ -30,6 +36,16 @@ export interface ProxyConfig {
   endMark: boolean;
   /** Rule 3.12: the longest text sent for one block, in characters; a longer table is cut to its first rows (0, the default: no limit). */
   maxResultChars: number;
+  /** JDogo 4.0: offload tabular results >= this many JSON tokens to a Lazy Context Handle (0, the default: off). */
+  lazyThresholdTokens: number;
+  /** JDogo 4.0: minimum row count required before offloading to a Lazy Context Handle (default: 20). */
+  lazyMinRows: number;
+  /** JDogo 4.0: enable cross-turn stateful Delta Sync (UNCHANGED / typed row patches) for repeated tool calls (default: false). */
+  deltaSync: boolean;
+  /** JDogo 4.0 RC: optional directory for persisting context handles across proxy restarts. */
+  contextDir?: string;
+  /** JDogo 4.0 Insights: USD per 1M input tokens used for estimated cost savings (default: 3.0). */
+  pricePerMillionTokens: number;
 }
 
 /**
@@ -47,7 +63,8 @@ export function defaultConfig(over: Partial<ProxyConfig> = {}): ProxyConfig {
   return {
     minChars: DEFAULT_MIN_CHARS, exclude: new Set(), dryRun: false, maxFrameBytes: DEFAULT_MAX_FRAME_BYTES,
     maxBlockChars: DEFAULT_MAX_BLOCK_CHARS, maxPendingCalls: DEFAULT_MAX_PENDING_CALLS,
-    pendingTtlMillis: DEFAULT_PENDING_TTL_MILLIS, tokenizer: "o200k_base", mode: "readable", sessionNote: true, endMark: false, maxResultChars: 0, ...over,
+    pendingTtlMillis: DEFAULT_PENDING_TTL_MILLIS, tokenizer: "o200k_base", mode: "readable", sessionNote: true, endMark: false, maxResultChars: 0,
+    lazyThresholdTokens: 0, lazyMinRows: DEFAULT_LAZY_MIN_ROWS, deltaSync: false, pricePerMillionTokens: DEFAULT_PRICE_PER_MILLION_TOKENS, ...over,
   };
 }
 
@@ -61,19 +78,38 @@ export interface ToolStats {
 
 /** Calls waiting for a response and the session counters. The clock is in milliseconds. */
 export class ProxyState {
-  readonly pending = new Map<string, { tool: string; started: number }>();
+  readonly pending = new Map<string, { tool: string; argsKey: string; pagedArgs?: string; started: number }>();
   readonly tools = new Map<string, ToolStats>();
   /** The ids of initialize requests waiting for their response (rule 5.1); a session has one, so at most 8 are held. */
   readonly initIds = new Set<string>();
+  /** The ids of tools/list requests waiting for their response so virtual JDogo 4.0 tools can be injected. */
+  readonly listIds = new Set<string>();
+  /** Upstream tools that declared a strict MCP outputSchema (never rewritten into lazy handles/deltas). */
+  readonly schemaProtectedTools = new Set<string>();
+  readonly context: ContextStore;
+  readonly routes: RouteMetrics = {
+    json: 0, jdogo: 0, lazy_handle: 0, delta_unchanged: 0, delta_patch: 0,
+    schemaProtectedPassthrough: 0, virtualToolCalls: 0, virtualQueryVerified: 0,
+  };
   droppedCalls = 0;
   expiredCalls = 0;
   cancelledCalls = 0;
   oversizedFrames = 0;
   oversizedBlocks = 0;
 
-  constructor(readonly config: ProxyConfig, readonly clock: () => number = () => Date.now()) {}
+  constructor(readonly config: ProxyConfig, readonly clock: () => number = () => Date.now()) {
+    this.context = new ContextStore({ persistDir: config.contextDir, clock });
+  }
 
-  addPending(id: string, tool: string): void {
+  get adaptiveEnabled(): boolean {
+    return this.config.lazyThresholdTokens > 0 || this.config.deltaSync;
+  }
+
+  get lazyEnabled(): boolean {
+    return this.config.lazyThresholdTokens > 0;
+  }
+
+  addPending(id: string, tool: string, argsKey = "", pagedArgs?: string): void {
     const now = this.clock();
     for (const [k, v] of this.pending) { // oldest first: drop the expired ones
       if (now - v.started <= this.config.pendingTtlMillis) break;
@@ -81,14 +117,14 @@ export class ProxyState {
       this.expiredCalls++;
     }
     this.pending.delete(id); // a reused id counts as the newest request
-    this.pending.set(id, { tool, started: now });
+    this.pending.set(id, { tool, argsKey, pagedArgs, started: now });
     while (this.pending.size > this.config.maxPendingCalls) {
       this.pending.delete(this.pending.keys().next().value as string);
       this.droppedCalls++;
     }
   }
 
-  takePending(id: string): string | null {
+  takePendingInfo(id: string): { tool: string; argsKey: string; pagedArgs?: string } | null {
     const info = this.pending.get(id);
     if (!info) return null;
     this.pending.delete(id);
@@ -96,7 +132,12 @@ export class ProxyState {
       this.expiredCalls++;
       return null;
     }
-    return info.tool;
+    return { tool: info.tool, argsKey: info.argsKey, pagedArgs: info.pagedArgs };
+  }
+
+  takePending(id: string): string | null {
+    const info = this.takePendingInfo(id);
+    return info ? info.tool : null;
   }
 
   cancelPending(id: string): void {
@@ -169,10 +210,27 @@ function asBoolean(v: Json | undefined): boolean {
 
 // ------------------------------------------------------------------ client side
 
+const PAGINATION_KEYS = new Set([
+  "limit", "offset", "page", "page_size", "pagesize", "per_page", "perpage",
+  "cursor", "after", "before", "top", "first", "last", "max_results", "maxresults",
+]);
+
+function detectPagedArgs(argsNode: Json): string | undefined {
+  if (!isObject(argsNode)) return undefined;
+  const found: string[] = [];
+  for (const [k, v] of argsNode.members) {
+    if (PAGINATION_KEYS.has(k.toLowerCase()) && v !== null && v !== undefined) {
+      found.push(`${k}=${compact(v)}`);
+    }
+  }
+  return found.length > 0 ? found.join(", ") : undefined;
+}
+
 export function trackClientLine(st: ProxyState, line: string): void {
   if (!line) return;
   const call = line.includes('"tools/call"');
-  if (!call && !line.includes('"notifications/cancelled"') && !line.includes('"initialize"')) return;
+  const list = st.adaptiveEnabled && line.includes('"tools/list"');
+  if (!call && !list && !line.includes('"notifications/cancelled"') && !line.includes('"initialize"')) return;
   let node: Json;
   try {
     node = parseJson(line);
@@ -192,12 +250,62 @@ export function trackClientLine(st: ProxyState, line: string): void {
     if (init !== null && st.initIds.size < 8) st.initIds.add(init);
     return;
   }
+  if (method === "tools/list" && st.adaptiveEnabled) {
+    const lid = idKey(get(node, "id"));
+    if (lid !== null && st.listIds.size < 32) st.listIds.add(lid);
+    return;
+  }
   if (method !== "tools/call") return;
   const id = idKey(get(node, "id"));
   if (id === null) return;
   const params = get(node, "params");
   const tool = isObject(params) && has(params, "name") ? asText(get(params, "name")) : "";
-  st.addPending(id, tool);
+  let argsKey = "";
+  let pagedArgs: string | undefined;
+  if (st.adaptiveEnabled && isObject(params)) {
+    const argsNode = get(params, "arguments");
+    if (argsNode !== undefined) {
+      argsKey = sha256(compact(argsNode));
+      if (st.lazyEnabled) pagedArgs = detectPagedArgs(argsNode);
+    }
+  }
+  st.addPending(id, tool, argsKey, pagedArgs);
+}
+
+/**
+ * JDogo 4.0: intercepts client calls to virtual deterministic tools (jdogo_query, jdogo_slice, jdogo_lookup)
+ * and evaluates them directly against ProxyState.context without forwarding to the upstream MCP server.
+ * Returns the JSON-RPC 2.0 response line (without trailing newline), or null if the message should be forwarded.
+ */
+export function interceptClientLine(st: ProxyState, line: string): string | null {
+  if (!st.adaptiveEnabled || st.config.dryRun || !line || !line.includes('"tools/call"')) return null;
+  if (!line.includes('"jdogo_')) return null;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(line) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || parsed.method !== "tools/call") return null;
+  const params = parsed.params as Record<string, unknown> | undefined;
+  const name = typeof params?.name === "string" ? params.name : "";
+  if (!VIRTUAL_TOOL_NAMES.has(name)) return null;
+  const rawArgs = params?.arguments;
+  const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+    ? (rawArgs as Record<string, unknown>)
+    : {};
+  st.routes.virtualToolCalls++;
+  const res = executeVirtualTool(st.context, name, args, st.config.mode);
+  if (res.verified) st.routes.virtualQueryVerified++;
+  const reply: Record<string, unknown> = {
+    jsonrpc: typeof parsed.jsonrpc === "string" ? parsed.jsonrpc : "2.0",
+    id: parsed.id ?? null,
+    result: {
+      content: [{ type: "text", text: res.text }],
+      ...(res.isError ? { isError: true } : {}),
+    },
+  };
+  return JSON.stringify(reply);
 }
 
 // ------------------------------------------------------------------ server side
@@ -224,10 +332,49 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       if (!isObject(result)) return line;
       const old = get(result, "instructions");
       if (old !== undefined && typeof old !== "string") return line;
-      return spliceNote(line, old === undefined ? SESSION_NOTE : old + "\n\n" + SESSION_NOTE, old !== undefined, result.members.length === 0) ?? line;
+      const note = SESSION_NOTE
+        + (st.config.lazyThresholdTokens > 0 ? LAZY_SESSION_NOTE : "")
+        + (st.config.deltaSync ? DELTA_SESSION_NOTE : "");
+      return spliceNote(line, old === undefined ? note : old + "\n\n" + note, old !== undefined, result.members.length === 0) ?? line;
     }
-    const tool = st.takePending(id);
-    if (tool === null) return line;
+    if (st.listIds.delete(id)) {
+      // JDogo 4.0 RC: record tools with strict MCP outputSchema and inject virtual tools on the final page only
+      if (!st.adaptiveEnabled || st.config.dryRun) return line;
+      try {
+        const obj = JSON.parse(line) as {
+          result?: { tools?: Array<{ name?: string; outputSchema?: unknown }>; nextCursor?: string };
+        };
+        if (obj?.result && Array.isArray(obj.result.tools)) {
+          const existing = new Set<string>();
+          for (const t of obj.result.tools) {
+            if (typeof t?.name === "string") {
+              existing.add(t.name);
+              if (t.outputSchema !== undefined && t.outputSchema !== null) {
+                st.schemaProtectedTools.add(t.name);
+              }
+            }
+          }
+          // Only inject virtual tools when lazy handles are enabled (prevents invented-handle errors when lazy is off)
+          // and only on the last page (no nextCursor) to avoid duplicates during pagination.
+          if (st.lazyEnabled && !obj.result.nextCursor) {
+            let added = false;
+            for (const vt of VIRTUAL_TOOLS) {
+              if (!existing.has(vt.name)) {
+                obj.result.tools.push(vt as unknown as { name?: string });
+                added = true;
+              }
+            }
+            if (added) return JSON.stringify(obj);
+          }
+        }
+      } catch {
+        // leave unchanged
+      }
+      return line;
+    }
+    const pendingInfo = st.takePendingInfo(id);
+    if (pendingInfo === null) return line;
+    const { tool, argsKey, pagedArgs } = pendingInfo;
     const stats = st.stats(tool);
     stats.calls++;
 
@@ -296,10 +443,59 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
         }
       }
       const jsonTokens = countTokens(original); // throws on special-token text: the message passes unchanged
-      const sentTokens = countTokens(replacement);
-      if (sentTokens >= jsonTokens) continue;
-      const jdogoTokens = countTokens(jdogo);
-      const instructionTokens = sentTokens - jdogoTokens;
+      let sentTokens = countTokens(replacement);
+      let route: RouteDecision = "jdogo";
+      let contextHandle: string | undefined;
+
+      // JDogo 4.0 Adaptive Router: Delta Sync (unchanged/patch) -> Lazy Context Handle -> JDogo -> JSON passthrough
+      // Never convert tools that declared a strict MCP outputSchema into lazy handles/deltas.
+      if (st.adaptiveEnabled && cand.source !== "part") {
+        if (st.schemaProtectedTools.has(tool)) {
+          st.routes.schemaProtectedPassthrough++;
+        } else {
+        const extracted = extractRows(value);
+        if (extracted) {
+          const { entry, delta } = st.context.put(
+            tool, argsKey, value, extracted.rows, extracted.wrapperKey, original, jsonTokens, pagedArgs,
+          );
+          let chosen = false;
+          if (st.config.deltaSync && delta) {
+            const deltaText = cand.kept + formatDeltaSync(delta, tool, st.config.mode) + (cand.tail ? "\n" + cand.tail : "");
+            const deltaTokens = countTokens(deltaText);
+            if (deltaTokens < Math.min(jsonTokens, sentTokens)) {
+              replacement = deltaText;
+              sentTokens = deltaTokens;
+              route = delta.kind === "unchanged" ? "delta_unchanged" : "delta_patch";
+              contextHandle = entry.handle;
+              chosen = true;
+            }
+          }
+          if (
+            !chosen &&
+            st.config.lazyThresholdTokens > 0 &&
+            jsonTokens >= st.config.lazyThresholdTokens &&
+            extracted.rows.length >= st.config.lazyMinRows
+          ) {
+            const lazyText = cand.kept + formatLazyHandle(entry, st.config.mode, pagedArgs) + (cand.tail ? "\n" + cand.tail : "");
+            const lazyTokens = countTokens(lazyText);
+            if (lazyTokens < Math.min(jsonTokens, sentTokens)) {
+              replacement = lazyText;
+              sentTokens = lazyTokens;
+              route = "lazy_handle";
+              contextHandle = entry.handle;
+            }
+          }
+        }
+        }
+      }
+
+      if (sentTokens >= jsonTokens) {
+        st.routes.json++;
+        continue;
+      }
+      st.routes[route]++;
+      const jdogoTokens = route === "jdogo" ? countTokens(jdogo) : sentTokens;
+      const instructionTokens = route === "jdogo" ? sentTokens - jdogoTokens : 0;
       const savedTokens = jsonTokens - sentTokens;
       stats.rewrittenBlocks++;
       stats.jsonTokens += jsonTokens;
@@ -307,9 +503,12 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       stats.savedTokens += savedTokens;
       rewrittenAny = true;
       if (!st.config.dryRun) {
+        const extraMeta = st.adaptiveEnabled
+          ? `,"route":${JSON.stringify(route)}${contextHandle ? `,"handle":${JSON.stringify(contextHandle)}` : ""}`
+          : "";
         edits.push({
           index: i, text: replacement, original,
-          meta: `{"jsonTokens":${jsonTokens},"jdogoTokens":${jdogoTokens},"instructionTokens":${instructionTokens},"savedTokens":${savedTokens},"tokenizer":${JSON.stringify(st.config.tokenizer)}${cand.source ? `,"source":${JSON.stringify(cand.source)}` : ""}${cutTo ? `,"rows":${(value as unknown[]).length},"sentRows":${cutTo}` : ""}}`,
+          meta: `{"jsonTokens":${jsonTokens},"jdogoTokens":${jdogoTokens},"instructionTokens":${instructionTokens},"savedTokens":${savedTokens},"tokenizer":${JSON.stringify(st.config.tokenizer)}${cand.source ? `,"source":${JSON.stringify(cand.source)}` : ""}${cutTo ? `,"rows":${(value as unknown[]).length},"sentRows":${cutTo}` : ""}${extraMeta}}`,
         });
       }
     }
@@ -760,6 +959,7 @@ export function rewriteServerMessage(st: ProxyState, message: Uint8Array): Uint8
 }
 
 const TOOLS_CALL = enc.encode("tools/call");
+const TOOLS_LIST = enc.encode("tools/list");
 const CANCELLED = enc.encode("notifications/cancelled");
 const INITIALIZE = enc.encode("initialize");
 
@@ -773,9 +973,35 @@ function contains(hay: Uint8Array, needle: Uint8Array): boolean {
 
 /** Notes a client message; the message itself is always forwarded as received. */
 export function trackClientMessage(st: ProxyState, message: Uint8Array): void {
-  if (!contains(message, TOOLS_CALL) && !contains(message, CANCELLED) && !contains(message, INITIALIZE)) return;
+  if (
+    !contains(message, TOOLS_CALL) &&
+    !(st.adaptiveEnabled && contains(message, TOOLS_LIST)) &&
+    !contains(message, CANCELLED) &&
+    !contains(message, INITIALIZE)
+  ) return;
   const text = strictText(message, message.length - terminatorLength(message));
   if (text !== null) trackClientLine(st, text);
 }
 
+/**
+ * JDogo 4.0: intercepts virtual tool calls at the byte-frame level, preserving line terminator.
+ * Returns response bytes if handled directly by the proxy, or null to forward to upstream server.
+ */
+export function interceptClientMessage(st: ProxyState, message: Uint8Array): Uint8Array | null {
+  if (!st.adaptiveEnabled || st.config.dryRun || !contains(message, TOOLS_CALL)) return null;
+  const term = terminatorLength(message);
+  const text = strictText(message, message.length - term);
+  if (text === null) return null;
+  const reply = interceptClientLine(st, text);
+  if (reply === null) return null;
+  const body = enc.encode(reply);
+  const termBytes = term > 0 ? message.subarray(message.length - term) : enc.encode("\n");
+  const out = new Uint8Array(body.length + termBytes.length);
+  out.set(body);
+  out.set(termBytes, body.length);
+  return out;
+}
+
 export type { JsonObject };
+export { VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES } from "./context";
+export type { ContextEntry, DeltaDiff, RouteDecision, RouteMetrics } from "./context";

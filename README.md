@@ -97,6 +97,38 @@ Percentages are for the results the proxy rewrote; everything else passed throug
 
 ---
 
+## 4.0 release candidate: adaptive mode (preview)
+
+`4.0.0-rc.1` adds an opt-in adaptive mode. Without these flags the proxy behaves exactly as 3.2.0.
+
+```bash
+npx -y @jdogo/mcp-proxy@next --adaptive --context-dir ~/.cache/jdogo-ctx -- <your MCP server command>
+```
+
+- **Lazy context handles:** a tabular result of at least 4,000 tokens and 20 rows is kept by the proxy, and the
+  model gets a short handle (`ctx_…`) with the schema and a sample instead of the whole table.
+- **`jdogo_ctx`:** one virtual tool the model calls to work on a handle, with exact results computed by the proxy:
+  `query` (count, `count distinct(col)`, sum, avg, min, max, median, `where`, `group by`, `top N`), `lookup`,
+  `slice`, `diff`, `describe`, `snapshot` and `release`. Ties in a `group by` are returned as ties; non-numeric
+  values are skipped by numeric aggregates and counted in `skipped_non_numeric`.
+- **Delta sync:** when a tool is called again, the model gets `UNCHANGED` or a patch of added, changed and removed
+  rows, and earlier versions stay available to `diff`.
+- **`--context-dir`** keeps handles on disk, so they survive a proxy restart.
+
+| Option | Default | Description |
+|---|---|---|
+| `--adaptive` | off | Lazy handles (4,000 tokens, 20 rows) plus delta sync |
+| `--lazy-threshold <N>` | `0` (off) | Offload tabular results of at least N JSON tokens to a handle |
+| `--lazy-min-rows <N>` | `20` | Fewest rows for a handle |
+| `--delta-sync` | off | Delta sync on its own |
+| `--context-dir <path>` | none | Persist handles on disk |
+| `--insights-json <path>` | none | Write a JSON summary of what the session saved on exit |
+| `--price-per-m <N>` | `3.00` | USD per million input tokens for that summary |
+
+This is a release candidate: the handle format and `jdogo_ctx` may still change before 4.0.0.
+
+---
+
 ## Safety guarantees
 
 - **Strictly cheaper only:** Rewrites a `tools/call` block only when JDogo + its one-line instruction uses fewer tokens than the original payload.

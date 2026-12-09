@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // npx @jdogo/mcp-proxy [options] -- <server command> [args...]
 // Same options, rules and report as the Java proxy (java -jar jdogo-cli.jar mcp proxy).
+import { writeFileSync } from "fs";
 import { spawnServer } from "./spawn";
 import {
   DEFAULT_MAX_BLOCK_CHARS, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_PENDING_CALLS, DEFAULT_PENDING_TTL_MILLIS,
-  ProxyConfig, ProxyState, defaultConfig, rewriteServerMessage, trackClientMessage,
+  ProxyConfig, ProxyState, defaultConfig, interceptClientMessage, rewriteServerMessage, trackClientMessage,
 } from "./proxy";
+import { DEFAULT_ADAPTIVE_LAZY_THRESHOLD_TOKENS, DEFAULT_LAZY_MIN_ROWS } from "./context";
 import { setEncoding } from "./tokens";
 
 const HELP = `JDogo MCP Optimization Proxy
@@ -27,13 +29,20 @@ Options:
   --max-block-chars <N>          Text blocks longer than this are never rewritten (default: ${DEFAULT_MAX_BLOCK_CHARS})
   --max-pending <N>              Most tool calls awaiting a response (default: ${DEFAULT_MAX_PENDING_CALLS})
   --pending-ttl-seconds <N>      Responses later than this pass through unchanged (default: ${DEFAULT_PENDING_TTL_MILLIS / 1000})
+  --adaptive                     Enable JDogo 4.0 Adaptive Engine (lazy handles >= ${DEFAULT_ADAPTIVE_LAZY_THRESHOLD_TOKENS} tokens + delta sync)
+  --lazy-threshold <N>           Offload tabular results >= N JSON tokens to a Lazy Context Handle (default: 0, off)
+  --lazy-min-rows <N>            Minimum rows required for a Lazy Context Handle (default: ${DEFAULT_LAZY_MIN_ROWS})
+  --delta-sync                   Enable cross-turn Delta Sync (UNCHANGED / typed row patches)
+  --context-dir <path>           Persist context handles on disk across proxy restarts
+  --price-per-m <N>              USD per 1M input tokens for Insights savings report (default: 3.00)
+  --insights-json <path>         Write structured JDogo Insights JSON telemetry to file on exit
   --                             Command separator (required; child command follows)
 
 Token counts use OpenAI's tokenizers. For other models (Claude, Gemini, ...) they are estimates:
 the savings are real, the exact numbers differ.
 `;
 
-export interface Parsed { config: ProxyConfig; report: boolean; command: string[] }
+export interface Parsed { config: ProxyConfig; report: boolean; insightsJson?: string; command: string[] }
 
 /** Parses the options; prints help or an error to stderr and returns null when the proxy should not start. */
 export function parseArgs(args: string[], err: (s: string) => void = (s) => process.stderr.write(s)): Parsed | null {
@@ -45,6 +54,7 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
   }
   const cfg = defaultConfig();
   let report = false;
+  let insightsJson: string | undefined;
   const value = (i: number, name: string): [string, number] | null => {
     const a = args[i];
     if (a.includes("=")) return [a.slice(a.indexOf("=") + 1), i];
@@ -87,10 +97,34 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
     else if (a === "--dry-run") cfg.dryRun = true;
     else if (a === "--no-session-note") cfg.sessionNote = false;
     else if (a === "--end-mark") cfg.endMark = true;
-    else if (a === "-h" || a === "--help" || a === "help") { err(HELP); return null; }
+    else if (a === "--adaptive") {
+      if (cfg.lazyThresholdTokens === 0) cfg.lazyThresholdTokens = DEFAULT_ADAPTIVE_LAZY_THRESHOLD_TOKENS;
+      cfg.deltaSync = true;
+    } else if (a === "--delta-sync") cfg.deltaSync = true;
+    else if (name === "--lazy-threshold") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      if (!/^\d+$/.test(v[0])) { err(`Error: Invalid number for --lazy-threshold: ${v[0]}\n`); return null; }
+      cfg.lazyThresholdTokens = Number(v[0]);
+    } else if (name === "--lazy-min-rows") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      const n = /^\d+$/.test(v[0]) ? Number(v[0]) : -1;
+      if (n <= 0) { err(`Error: --lazy-min-rows needs a positive whole number: ${v[0]}\n`); return null; }
+      cfg.lazyMinRows = n;
+    } else if (name === "--price-per-m") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      const n = Number(v[0]);
+      if (!Number.isFinite(n) || n < 0) { err(`Error: Invalid number for --price-per-m: ${v[0]}\n`); return null; }
+      cfg.pricePerMillionTokens = n;
+    } else if (name === "--insights-json") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      insightsJson = v[0];
+    } else if (name === "--context-dir") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      cfg.contextDir = v[0];
+    } else if (a === "-h" || a === "--help" || a === "help") { err(HELP); return null; }
     else { err(`Error: Unknown proxy option: ${a}\n${HELP}`); return null; }
   }
-  return { config: cfg, report, command: args.slice(sep + 1) };
+  return { config: cfg, report, insightsJson, command: args.slice(sep + 1) };
 }
 
 /**
@@ -143,7 +177,32 @@ export class Framer {
 const n0 = (x: number) => x.toLocaleString("en-US");
 const pad = (s: string, w: number, left = false) => (left ? s.padEnd(w) : s.padStart(w));
 
-/** The savings report, in the same format as the Java proxy's. */
+/** Structured JDogo 4.0 Insights telemetry snapshot. */
+export function insightsSummary(st: ProxyState): Record<string, unknown> {
+  let calls = 0, rewrittenBlocks = 0, jsonTokens = 0, sentTokens = 0, savedTokens = 0;
+  const tools: Record<string, unknown> = {};
+  for (const [name, t] of st.tools.entries()) {
+    tools[name] = { ...t, savedPct: t.jsonTokens > 0 ? Number(((t.savedTokens / t.jsonTokens) * 100).toFixed(2)) : 0 };
+    calls += t.calls; rewrittenBlocks += t.rewrittenBlocks; jsonTokens += t.jsonTokens;
+    sentTokens += t.jdogoTokensWithInstruction; savedTokens += t.savedTokens;
+  }
+  const savedUsd = Number(((savedTokens / 1_000_000) * st.config.pricePerMillionTokens).toFixed(6));
+  return {
+    engine: st.adaptiveEnabled ? "jdogo-4.0-adaptive" : "jdogo-3.2-spec-2.4",
+    tokenizer: st.config.tokenizer,
+    pricePerMillionTokens: st.config.pricePerMillionTokens,
+    totals: {
+      calls, rewrittenBlocks, jsonTokens, sentTokens, savedTokens,
+      savedPct: jsonTokens > 0 ? Number(((savedTokens / jsonTokens) * 100).toFixed(2)) : 0,
+      estimatedUsdSaved: savedUsd,
+    },
+    routes: { ...st.routes },
+    cachedDatasets: st.context.size,
+    tools,
+  };
+}
+
+/** The savings report, in the same format as the Java proxy's, plus JDogo 4.0 Adaptive Insights when enabled. */
 export function report(st: ProxyState): string {
   const line = "-----------------------+----------+------------+--------------+-----------------+--------------+---------";
   const row = (tool: string, c: number, r: number, j: number, d: number, s: number) =>
@@ -156,6 +215,13 @@ export function report(st: ProxyState): string {
     c += t.calls; r += t.rewrittenBlocks; j += t.jsonTokens; d += t.jdogoTokensWithInstruction; s += t.savedTokens;
   }
   out.push(line, row("Total", c, r, j, d, s));
+  if (st.adaptiveEnabled) {
+    const usd = ((s / 1_000_000) * st.config.pricePerMillionTokens).toFixed(4);
+    out.push(
+      `Adaptive routes: jdogo=${st.routes.jdogo}, lazy_handle=${st.routes.lazy_handle}, delta_unchanged=${st.routes.delta_unchanged}, delta_patch=${st.routes.delta_patch}, json_passthrough=${st.routes.json}`,
+      `Deterministic offload: ${st.routes.virtualToolCalls} virtual tool calls (${st.routes.virtualQueryVerified} independently verified) | cached datasets: ${st.context.size} | est. saved: $${usd} (@ $${st.config.pricePerMillionTokens.toFixed(2)}/1M tokens)`,
+    );
+  }
   if (st.oversizedFrames + st.oversizedBlocks + st.expiredCalls + st.droppedCalls + st.cancelledCalls > 0) {
     out.push(`Passed through unchanged: ${st.oversizedFrames} oversized messages, ${st.oversizedBlocks} oversized blocks, ${st.expiredCalls} late responses, ${st.droppedCalls} dropped and ${st.cancelledCalls} cancelled calls`);
   }
@@ -172,9 +238,25 @@ export function main(args: string[]): void {
   const child = spawnServer(cmd, cmdArgs);
   child.on("error", (e) => { process.stderr.write(`McpProxy execution failed: ${e.message}\n`); process.exit(1); });
 
-  // client -> server: forwarded as received; tools/call requests are tracked
+  // Backpressure: when the client reads slower than the server writes, stop reading the server until the
+  // client has taken what is buffered, so output never piles up in memory.
+  function toClient(b: Uint8Array | string): void {
+    if (!process.stdout.write(b) && !child.stdout!.isPaused()) {
+      child.stdout!.pause();
+      process.stdout.once("drain", () => child.stdout!.resume());
+    }
+  }
+
+  // client -> server: virtual JDogo 4.0 tools are answered directly; all other messages are forwarded as received
   const fromClient = new Framer(parsed.config.maxFrameBytes, (m, partial) => {
-    if (!partial) trackClientMessage(st, m);
+    if (!partial) {
+      const virtualReply = interceptClientMessage(st, m);
+      if (virtualReply !== null) {
+        toClient(virtualReply);
+        return;
+      }
+      trackClientMessage(st, m);
+    }
     // Backpressure the other way: a server that reads slowly pauses the client's input.
     if (!child.stdin!.write(m) && !process.stdin.isPaused()) {
       process.stdin.pause();
@@ -197,20 +279,15 @@ export function main(args: string[]): void {
     inOversized = false;
     toClient(rewriteServerMessage(st, m));
   });
-  // Backpressure: when the client reads slower than the server writes, stop reading the server until the
-  // client has taken what is buffered, so output never piles up in memory.
-  function toClient(b: Uint8Array | string): void {
-    if (!process.stdout.write(b) && !child.stdout!.isPaused()) {
-      child.stdout!.pause();
-      process.stdout.once("drain", () => child.stdout!.resume());
-    }
-  }
   child.stdout!.on("data", (b: Buffer) => fromServer.push(b));
   child.stdout!.on("end", () => fromServer.end());
 
   for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => child.kill(sig));
   child.on("close", (code, signal) => {
     if (parsed.report) process.stderr.write(report(st));
+    if (parsed.insightsJson) {
+      try { writeFileSync(parsed.insightsJson, JSON.stringify(insightsSummary(st), null, 2) + "\n", "utf8"); } catch { /* ignore */ }
+    }
     process.exitCode = code ?? (signal ? 1 : 0);
   });
 }
