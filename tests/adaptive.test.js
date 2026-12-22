@@ -429,4 +429,64 @@ function respMsg(id, text) {
   assert.strictEqual(noLazyList.result.tools.length, 1, "jdogo_ctx must not be injected when lazy handles are off");
 }
 
+// 9. Group-by results list the leading groups with exact values and a real check
+{
+  const st = new ProxyState(defaultConfig({ lazyThresholdTokens: 10, lazyMinRows: 1, deltaSync: true, minChars: 10 }));
+  const orders = makeOrders(120);
+  const raw = JSON.stringify(orders);
+  const { entry } = st.context.put("list_orders", "k", orders, orders, undefined, raw, countTokens(raw));
+  const q = (id, expr) => {
+    const res = JSON.parse(interceptClientLine(st, callMsg(id, "jdogo_ctx", { op: "query", handle: entry.handle, expr })));
+    assert.ok(!res.result.isError, res.result.content[0].text);
+    return JSON.parse(res.result.content[0].text);
+  };
+  const expected = (where) => {
+    const sums = new Map();
+    for (const o of orders) if (where(o)) sums.set(o.region, (sums.get(o.region) || 0) + o.amount);
+    return [...sums.entries()].sort((a, b) => b[1] - a[1]);
+  };
+
+  // 9a. Winner plus every group's exact sum, best first, verified by the independent recount
+  const want = expected((o) => o.status === "paid");
+  const top = q(91, 'group by region with sum(amount) where status = "paid"');
+  assert.strictEqual(top.value, want[0][0]);
+  assert.deepStrictEqual(top.groups.map((g) => [g.group, g.value]), want);
+  assert.strictEqual(top.total_groups, want.length);
+  assert.strictEqual(top.verified, "passed");
+
+  // 9b. bottom and top N keep their own order; rank lists all groups
+  const bottom = q(92, "bottom group by region with sum(amount)");
+  assert.strictEqual(bottom.verified, "passed");
+  assert.ok(bottom.groups.every((g, i, a) => i === 0 || a[i - 1].value <= g.value), "bottom must list smallest first");
+  assert.strictEqual(bottom.value, bottom.groups[0].group);
+  const top2 = q(93, "top 2 group by region with sum(amount)");
+  assert.deepStrictEqual(top2.value, top2.groups.slice(0, 2).map((g) => g.group));
+  assert.strictEqual(top2.verified, "passed");
+  const rank = q(94, "rank group by status with avg(amount)");
+  assert.strictEqual(rank.groups.length, 3);
+  assert.deepStrictEqual(rank.value, rank.groups.map((g) => g.group));
+
+  // 9c. Small table with many groups: all recounted, 10 listed
+  const small = q(95, "group by id with sum(amount)");
+  assert.strictEqual(small.groups.length, 10);
+  assert.strictEqual(small.total_groups, 120);
+  assert.strictEqual(small.verified, "passed");
+
+  // 9d. Groups × rows over the recount budget: recount only the 10 listed and never claim "passed"
+  const bigRows = makeOrders(800, (rows) => rows.map((r, i) => ({ ...r, amount: i + 1 })));
+  const bigRaw = JSON.stringify(bigRows);
+  const big = st.context.put("list_orders", "k2", bigRows, bigRows, undefined, bigRaw, countTokens(bigRaw)).entry;
+  const many = JSON.parse(JSON.parse(interceptClientLine(st, callMsg(97, "jdogo_ctx", { op: "query", handle: big.handle, expr: "group by id with sum(amount)" }))).result.content[0].text);
+  assert.strictEqual(many.groups.length, 10);
+  assert.strictEqual(many.total_groups, 800);
+  assert.strictEqual(many.verified, "not checked: group-by (800 groups; the 10 listed were recounted)");
+  assert.strictEqual(many.value, "ORD-0800");
+  assert.strictEqual(many.value, many.groups[0].group);
+
+  // 9e. Plain aggregates are unchanged (no groups field)
+  const plain = q(96, 'sum(amount) where status = "paid"');
+  assert.strictEqual(plain.groups, undefined);
+  assert.strictEqual(plain.verified, "passed");
+}
+
 console.log("✓ JDogo 4.0 RC: opaque handles, unified jdogo_ctx + 7 ops, versioned snapshots, disk persistence, session isolation, MCP outputSchema & pagination guards, and round-2 query/tie/sku fixes all passed");
