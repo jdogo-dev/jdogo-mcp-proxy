@@ -2,6 +2,12 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## 4.0.2 - 2026-12-22
+
+Without `--adaptive` the proxy works exactly as 4.0.1.
+
+- **The handle's schema line reads every row.** It was built from the first row only, so a column that is null there was shown as always `null`, and a key missing there was left out. On the official SQLite server, `paid_at` is set in 120 of 150 orders and the handle said `paid_at:null`. Now each column gets the types seen in any row: `str?` for a column null or missing in some rows, `num|str` for mixed types, `null` only when it is never set.
+
 ## 4.0.1 - 2026-12-22
 
 The first release from this repository. Without `--adaptive` the proxy works exactly as 4.0.0.
