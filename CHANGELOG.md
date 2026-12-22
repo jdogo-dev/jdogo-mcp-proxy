@@ -1,0 +1,43 @@
+# Changelog
+
+Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
+
+## Unreleased
+
+- **Group-by results list the group values.** A `group by` query on a handle now returns `groups` (up to 10 leading groups with their exact values, in the asked order) and `total_groups`, next to the answer. Before, it returned only the winning group's name, and in the agent benchmark Codex then fetched the whole 1,500-row table as JSON on every run to check it (about 94,000 tokens per run on one task).
+- **Group-by answers are checked.** Each listed value is recounted by the independent checker. When groups × rows is at most 500,000, every group is recounted and the answer reads `verified: "passed"` only if the recounted leaders are exactly the reported ones; on bigger tables it stays `not checked` and says how many groups were recounted. Before, every group-by answer was `not checked`.
+
+## 4.0.0 - 2026-12-22
+
+The first 4.0 release, published under the npm tag `latest`. The code is 4.0.0-rc.2 unchanged; only the version, the README and the `init` fallback spec (`^4.0.0`) differ. Without the new flags the proxy works exactly as 3.2.0. Adaptive mode, `jdogo_ctx`, delta sync, `--context-dir` / `--session-id` / `--context-max-mb` and `init` / `unwrap` are described under 4.0.0-rc.1 and 4.0.0-rc.2 below.
+
+Benchmarked on three local agent CLIs (Codex, Claude Haiku, Gemini), 20 tasks, three repeats per arm: adaptive mode cost 40% to 90% less per correct task than sending the same data as TOON or raw JSON, and tied or beat a JSON version of the same handles and deltas. On Codex and Gemini its only misses were one ambiguously worded task; on Haiku it answered 37 of 40 against 15 to 32 for the other arms.
+
+## 4.0.0-rc.2 - 2026-12-22
+
+A second release candidate, published under the npm tag `next`; `latest` stays 3.2.0. The adaptive engine is the same as rc.1 apart from the `maxRows` schema entry.
+
+
+- **`init` / `unwrap`**: wrap or restore the stdio servers in a Claude Desktop, Cursor or Codex config. Reads Codex TOML exactly (multi-line arrays, comments, `#` inside strings, quoted table names, literal strings and escapes, CRLF), skips with a reason what it cannot read, checks the edited file before writing, writes it atomically through symlinks with the same permissions, and keeps a backup. The wrapped command pins `@jdogo/mcp-proxy@^<this version>`, never the bare `latest` tag.
+- **Fix: `--context-dir` could not reload a handle after a restart** (each process had a new random session). New **`--session-id <id>`**: give the same id to reload persisted handles.
+- **Persisted handles are private** (folder 0700, files 0600), written atomically, limited by **`--context-max-mb`** (default 128): the least recently written files go first, never the one just written, and an entry larger than the limit stays in memory only. Temp files of another proxy sharing the folder are no longer deleted (only ones older than 10 minutes).
+- `jdogo_ctx` lists the `maxRows` argument of `snapshot`.
+
+## 4.0.0-rc.1 - 2026-12-09
+
+A release candidate, published under the npm tag `next`; `latest` stays 3.2.0. Without the new flags the proxy works exactly as 3.2.0.
+
+- **Adaptive mode** (`--adaptive`, or `--lazy-threshold` / `--lazy-min-rows` / `--delta-sync` on their own): large tabular results become lazy context handles, and repeated calls return `UNCHANGED` or a row patch with earlier versions kept.
+- **`jdogo_ctx`**, one virtual tool for exact operations on a handle: query, lookup, slice, diff, describe, snapshot, release. The query language accepts `count distinct(col)`, aggregate-first and `<agg> by <col>` forms, `group by … where … with …`, multi-column `group by`, returns ties as ties (leaders above a `top N` cut-off kept, never marked verified), and skips non-numeric values in numeric aggregates (`skipped_non_numeric`).
+- **`--context-dir`** writes handles to disk (reloading them after a restart did not work; fixed in rc.2); **`--insights-json`** and **`--price-per-m`** write a savings summary.
+- Row keys prefer `sku` / `id` / `code` / `key` columns over `name`.
+
+## 3.2.0 - 2026-12-08
+
+- **Spec 2.4 rules 3.9 to 3.12 and 5.1** (74 recorded sessions, byte for byte with the Java proxy): rewrites the copy of a block in `structuredContent` with it (3.9); turns a part of a JSON array (a `head` or a page) into a table that says it is a part (3.10); `--end-mark` (3.11) and `--max-result-chars` (3.12), both off by default; and a session note in the `initialize` response (5.1, `--no-session-note`).
+- **`--min-chars` now defaults to 2,000** (was 400).
+- The readable instruction wording above.
+
+## 3.1.0 - 2026-12-06
+
+- **`@jdogo/mcp-proxy` 3.1.0** (spec 2.4.1): reads blocks that are the `str()` of Python values (rule 3.7) and keeps up to three lines of text before JSON (rule 3.8); both then follow the same exactness and token rules, and `_meta.jdogo` adds `source`. 47 of 47 shared sessions byte for byte with the Java proxy. On five official MCP servers it saves 33.2% of all tool output instead of 15.7% (SQLite 0% to 53.5%, fetch 0% to 28.9%), every rewrite exact.

@@ -12,7 +12,7 @@
   <a href="https://www.npmjs.com/package/@jdogo/mcp-proxy"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/npm-mcp.svg" alt="npm v3.2.0"></a>
   <a href="https://nodejs.org"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/node-ver.svg" alt="Node 18+"></a>
   <a href="https://github.com/jdogo-dev/jdogo-spec/blob/main/SPEC_2.4.md"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/spec-24.svg" alt="MCP Spec 2.4"></a>
-  <a href="https://github.com/jdogo-dev/jdogo-js/blob/main/LICENSE"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/license.svg" alt="Apache-2.0"></a>
+  <a href="https://github.com/jdogo-dev/jdogo-mcp-proxy/blob/main/LICENSE"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/license.svg" alt="Apache-2.0"></a>
   <a href="https://youtu.be/r4_eN3yPzdk"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/youtube.svg" alt="Watch Official Film"></a>
 </p>
 
@@ -177,9 +177,7 @@ not know `--adaptive`, is never picked.
 <summary><strong>Development & testing</strong></summary>
 
 ```bash
-# Build the root jdogo package first, then test mcp-proxy
-npm ci && npm run build
-cd mcp-proxy && npm ci && npm run build && npm test
+npm ci && npm run build && npm test
 ```
 
 Check byte-for-byte parity with the Java proxy:
@@ -191,4 +189,4 @@ JDOGO_JAVA_CLI=path/to/jdogo-cli-3.0.1.jar npm test
 
 ## License
 
-[Apache-2.0](https://github.com/jdogo-dev/jdogo-js/blob/main/LICENSE)
+[Apache-2.0](https://github.com/jdogo-dev/jdogo-mcp-proxy/blob/main/LICENSE)

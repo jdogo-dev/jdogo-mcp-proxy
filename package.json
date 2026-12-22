@@ -6,8 +6,7 @@
   "homepage": "https://jdogo.dev/docs/mcp",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jdogo-dev/jdogo-js.git",
-    "directory": "mcp-proxy"
+    "url": "git+https://github.com/jdogo-dev/jdogo-mcp-proxy.git"
   },
   "type": "commonjs",
   "main": "dist/proxy.js",
@@ -29,11 +28,14 @@
   },
   "dependencies": {
     "base64-js": "^1.5.1",
-    "jdogo": "file:.."
+    "jdogo": "^3.0.2"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",
     "js-tiktoken": "1.0.21",
     "typescript": "^7.0.2"
+  },
+  "bugs": {
+    "url": "https://github.com/jdogo-dev/jdogo-mcp-proxy/issues"
   }
 }

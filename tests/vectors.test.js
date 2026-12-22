@@ -1,11 +1,12 @@
-// Replays every session in spec/fixtures/mcp_proxy_vectors.json (spec 2.4): each server message must come out
+// Replays every session in tests/fixtures/mcp_proxy_vectors.json (a copy of jdogo-spec fixtures/mcp_proxy_vectors.json
+// at spec commit 89e5317, spec 2.4): each server message must come out
 // byte for byte as the Java reference wrote it, and the counters must match at the end.
 const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
 const P = require("../dist/proxy.js");
 
-const file = path.join(__dirname, "..", "..", "spec", "fixtures", "mcp_proxy_vectors.json");
+const file = path.join(__dirname, "fixtures", "mcp_proxy_vectors.json");
 const V = JSON.parse(fs.readFileSync(file, "utf8"));
 const bytes = (step, name) => (step[name] !== undefined ? Buffer.from(step[name], "utf8") : Buffer.from(step[name + "Base64"], "base64"));
 

@@ -1,0 +1,8 @@
+title = "jdogo-mcp-proxy secret scanning policy"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Build output, dependencies and the copied spec fixtures (test data, no credentials)"
+paths = ['''(^|/)(dist|node_modules|coverage)/''', '''^tests/fixtures/''']
