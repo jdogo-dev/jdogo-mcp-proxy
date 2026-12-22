@@ -31,7 +31,7 @@
     "jdogo": "^3.0.2"
   },
   "devDependencies": {
-    "@types/node": "^20.19.43",
+    "@types/node": "^26.6.12",
     "js-tiktoken": "1.0.21",
     "typescript": "^7.0.2"
   },
