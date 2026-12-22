@@ -65,16 +65,16 @@ export function defaultConfigPath(client: SupportedClient): string {
 }
 
 /**
- * The package spec `init` writes by default: this proxy's own major version and up, e.g. `@jdogo/mcp-proxy@^4.0.0-rc.2`.
- * A bare `@jdogo/mcp-proxy` would resolve to the npm `latest` tag, which may be an older major that rejects
- * `--adaptive` (3.2.0 exits with "Unknown proxy option").
+ * The package spec `init` writes by default: this proxy's own major version and up, e.g. `@jdogo/mcp-proxy@^4.0.0`.
+ * A bare `@jdogo/mcp-proxy` could resolve to an older cached major that rejects `--adaptive`
+ * (3.2.0 exits with "Unknown proxy option").
  */
 export function defaultPkgSpec(): string {
   try {
     const version = (JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf8")) as { version?: string }).version;
     if (version && /^\d+\.\d+\.\d+/.test(version)) return `@jdogo/mcp-proxy@^${version}`;
   } catch { /* fall through */ }
-  return "@jdogo/mcp-proxy@^4.0.0-rc.2";
+  return "@jdogo/mcp-proxy@^4.0.0";
 }
 
 const PROXY_MARK = /@jdogo\/mcp-proxy|jdogo-mcp-proxy/;

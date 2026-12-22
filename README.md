@@ -97,12 +97,12 @@ Percentages are for the results the proxy rewrote; everything else passed throug
 
 ---
 
-## 4.0 release candidate: adaptive mode (preview)
+## Adaptive mode (4.0)
 
-`4.0.0-rc.2` adds an opt-in adaptive mode (the `init` / `unwrap` installer and `--session-id` are new in rc.2). Without these flags the proxy behaves exactly as 3.2.0.
+4.0.0 adds an opt-in adaptive mode and the `init` / `unwrap` installer. Without these flags the proxy behaves exactly as 3.2.0.
 
 ```bash
-npx -y @jdogo/mcp-proxy@next --adaptive -- <your MCP server command>
+npx -y @jdogo/mcp-proxy --adaptive -- <your MCP server command>
 ```
 
 - **Lazy context handles:** a tabular result of at least 4,000 tokens and 20 rows is kept by the proxy, and the
@@ -121,16 +121,16 @@ npx -y @jdogo/mcp-proxy@next --adaptive -- <your MCP server command>
 ### Wrap the servers in a client's config: `init` and `unwrap`
 
 ```bash
-npx -y @jdogo/mcp-proxy@next init --client codex --dry-run   # show what would change
-npx -y @jdogo/mcp-proxy@next init --client codex             # wrap every stdio server
-npx -y @jdogo/mcp-proxy@next unwrap --client codex           # put the original commands back
+npx -y @jdogo/mcp-proxy init --client codex --dry-run   # show what would change
+npx -y @jdogo/mcp-proxy init --client codex             # wrap every stdio server
+npx -y @jdogo/mcp-proxy unwrap --client codex           # put the original commands back
 ```
 
 `--client` is `claude-desktop`, `cursor` or `codex`; `--file <path>` picks a file directly. `init` saves a
 timestamped backup next to the file, replaces the file in one step, keeps comments and every other setting, and
 skips (saying why) any server it cannot read exactly, such as an inline table. Running it twice changes nothing.
-The wrapped command pins this major version (`@jdogo/mcp-proxy@^4…`), because the `latest` tag may still be 3.2.0,
-which does not know `--adaptive`.
+The wrapped command pins this major version (`@jdogo/mcp-proxy@^4…`), so a cached or older 3.x install, which does
+not know `--adaptive`, is never picked.
 
 | Option | Default | Description |
 |---|---|---|
@@ -143,8 +143,6 @@ which does not know `--adaptive`.
 | `--context-max-mb <N>` | `128` | Most disk space for handles in `--context-dir` |
 | `--insights-json <path>` | none | Write a JSON summary of what the session saved on exit |
 | `--price-per-m <N>` | `3.00` | USD per million input tokens for that summary |
-
-This is a release candidate: the handle format and `jdogo_ctx` may still change before 4.0.0.
 
 ---
 
