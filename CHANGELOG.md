@@ -2,7 +2,9 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
-## Unreleased
+## 4.0.1 - 2026-12-22
+
+The first release from this repository. Without `--adaptive` the proxy works exactly as 4.0.0.
 
 - **Group-by results list the group values.** A `group by` query on a handle now returns `groups` (up to 10 leading groups with their exact values, in the asked order) and `total_groups`, next to the answer. Before, it returned only the winning group's name, and in the agent benchmark Codex then fetched the whole 1,500-row table as JSON on every run to check it (about 94,000 tokens per run on one task).
 - **Group-by answers are checked.** Each listed value is recounted by the independent checker. When groups × rows is at most 500,000, every group is recounted and the answer reads `verified: "passed"` only if the recounted leaders are exactly the reported ones; on bigger tables it stays `not checked` and says how many groups were recounted. Before, every group-by answer was `not checked`.
