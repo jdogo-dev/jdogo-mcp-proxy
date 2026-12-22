@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@jdogo/mcp-proxy"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/npm-mcp.svg" alt="npm v3.2.0"></a>
+  <a href="https://www.npmjs.com/package/@jdogo/mcp-proxy"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/npm-mcp.svg" alt="npm"></a>
   <a href="https://nodejs.org"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/node-ver.svg" alt="Node 18+"></a>
   <a href="https://github.com/jdogo-dev/jdogo-spec/blob/main/SPEC_2.4.md"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/spec-24.svg" alt="MCP Spec 2.4"></a>
   <a href="https://github.com/jdogo-dev/jdogo-mcp-proxy/blob/main/LICENSE"><img src="https://raw.githubusercontent.com/jdogo-dev/jdogo/main/docs/images/readme/badges/license.svg" alt="Apache-2.0"></a>
@@ -101,6 +101,16 @@ Percentages are for the results the proxy rewrote; everything else passed throug
 
 4.0.0 adds an opt-in adaptive mode and the `init` / `unwrap` installer. Without these flags the proxy behaves exactly as 3.2.0.
 
+Measured in three coding agents on real MCP tools that return large tables (20 tasks, three repeats; cost per correct answer, runs 2 and 3):
+
+| Agent (model) | Adaptive mode | Whole table as TOON | Whole table as JSON |
+|---|---|---|---|
+| Codex (`gpt-6.1-terra`) | $0.037, 38/40 correct | $0.061, 40/40 | $0.068, 38/40 |
+| Claude Code (`claude-haiku-4-5`) | $0.052, 37/40 | $0.391, 17/40 | $0.506, 15/40 |
+| Antigravity (`gemini-4-hydrogen-medium`) | $0.259, 38/40 | $0.685, 39/40 | $0.966, 37/40 |
+
+On Codex and Gemini every miss of adaptive mode was one ambiguously worded question. Method and all runs: [jdogo.dev/docs/benchmarks](https://jdogo.dev/docs/benchmarks#mcp-proxy-adaptive-mode-in-agent-clis-december-2026).
+
 ```bash
 npx -y @jdogo/mcp-proxy --adaptive -- <your MCP server command>
 ```
@@ -109,7 +119,7 @@ npx -y @jdogo/mcp-proxy --adaptive -- <your MCP server command>
   model gets a short handle (`ctx_…`) with the schema and a sample instead of the whole table.
 - **`jdogo_ctx`:** one virtual tool the model calls to work on a handle, with exact results computed by the proxy:
   `query` (count, `count distinct(col)`, sum, avg, min, max, median, `where`, `group by`, `top N`), `lookup`,
-  `slice`, `diff`, `describe`, `snapshot` and `release`. Ties in a `group by` are returned as ties; non-numeric
+  `slice`, `diff`, `describe`, `snapshot` and `release`. A `group by` answer lists the leading groups with their values (`groups`, `total_groups`) and is recounted by an independent check (4.0.1). Ties in a `group by` are returned as ties; non-numeric
   values are skipped by numeric aggregates and counted in `skipped_non_numeric`.
 - **Delta sync:** when a tool is called again, the model gets `UNCHANGED` or a patch of added, changed and removed
   rows, and earlier versions stay available to `diff`.
