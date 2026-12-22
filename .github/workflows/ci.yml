@@ -34,7 +34,7 @@ jobs:
         # --help exits 1 (like a missing child command), so check the text instead of the exit code
         run: |
           out="$(node dist/cli.js --help 2>&1 || true)"
-          grep -q '^Usage: ' <<<"$out" || { echo "$out"; exit 1; }
+          grep -q '^Usage:' <<<"$out" || { echo "$out"; exit 1; }
       - name: Package contents
         run: npm pack --dry-run
       - name: Publishable (depends on a released jdogo)
