@@ -16,6 +16,10 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    # The package supports Node 18 and up: types for a newer Node would allow APIs that Node 18 lacks.
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       npm:
         patterns: ["*"]
