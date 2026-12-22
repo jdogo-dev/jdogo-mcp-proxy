@@ -584,13 +584,28 @@ export function diffKeyedRows(
   return { added, changed, removed };
 }
 
-function compactFieldTypes(rows: Record<string, unknown>[]): string {
-  const first = rows[0] ?? {};
-  return Object.keys(first)
-    .map((k) => {
-      const v = first[k];
-      const t = v === null ? "null" : Array.isArray(v) ? "arr" : typeof v === "number" ? "num" : typeof v === "boolean" ? "bool" : typeof v === "object" ? "obj" : "str";
-      return `${k}:${t}`;
+/**
+ * One `field:type` per column, read from every row: a column first seen later, or null in the first row,
+ * still gets its real type. `?` marks a column that is null or missing in some rows; `null` one that is
+ * never set; `a|b` one with several types.
+ */
+export function compactFieldTypes(rows: Record<string, unknown>[]): string {
+  const cols = new Map<string, { types: string[]; seen: number; nulls: number }>();
+  for (const row of rows) {
+    for (const k of Object.keys(row)) {
+      let c = cols.get(k);
+      if (!c) cols.set(k, (c = { types: [], seen: 0, nulls: 0 }));
+      c.seen++;
+      const v = row[k];
+      if (v === null || v === undefined) { c.nulls++; continue; }
+      const t = Array.isArray(v) ? "arr" : typeof v === "number" ? "num" : typeof v === "boolean" ? "bool" : typeof v === "object" ? "obj" : "str";
+      if (!c.types.includes(t)) c.types.push(t);
+    }
+  }
+  return [...cols]
+    .map(([k, c]) => {
+      if (!c.types.length) return `${k}:null`;
+      return `${k}:${c.types.join("|")}${c.nulls || c.seen < rows.length ? "?" : ""}`;
     })
     .join(",");
 }

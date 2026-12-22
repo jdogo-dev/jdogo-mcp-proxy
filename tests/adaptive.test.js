@@ -18,7 +18,7 @@ const {
   rewriteServerLine,
   VIRTUAL_TOOL_NAMES,
 } = require("../dist/proxy");
-const { ContextStore, detectIdField, normalizeQueryExpr } = require("../dist/context");
+const { ContextStore, compactFieldTypes, detectIdField, normalizeQueryExpr } = require("../dist/context");
 const { parseArgs, report, insightsSummary } = require("../dist/cli");
 const { countTokens } = require("../dist/tokens");
 
@@ -487,6 +487,18 @@ function respMsg(id, text) {
   const plain = q(96, 'sum(amount) where status = "paid"');
   assert.strictEqual(plain.groups, undefined);
   assert.strictEqual(plain.verified, "passed");
+}
+
+// 10. The handle's schema line reads every row: real servers return nullable columns and sparse keys
+{
+  const rows = [
+    { id: "A", paid_at: null, total: 5, tags: null },
+    { id: "B", paid_at: "2026-11-02", total: 7, note: "x", tags: null },
+    { id: "C", paid_at: "2026-11-03", total: "n/a", tags: null },
+  ];
+  assert.strictEqual(compactFieldTypes(rows), "id:str,paid_at:str?,total:num|str,tags:null,note:str?");
+  assert.strictEqual(compactFieldTypes([{ a: 1 }, { a: 2 }]), "a:num");
+  assert.strictEqual(compactFieldTypes([]), "");
 }
 
 console.log("✓ JDogo 4.0 RC: opaque handles, unified jdogo_ctx + 7 ops, versioned snapshots, disk persistence, session isolation, MCP outputSchema & pagination guards, and round-2 query/tie/sku fixes all passed");
