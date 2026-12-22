@@ -74,7 +74,7 @@ export function defaultPkgSpec(): string {
     const version = (JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf8")) as { version?: string }).version;
     if (version && /^\d+\.\d+\.\d+/.test(version)) return `@jdogo/mcp-proxy@^${version}`;
   } catch { /* fall through */ }
-  return "@jdogo/mcp-proxy@^4.0.0-rc.1";
+  return "@jdogo/mcp-proxy@^4.0.0-rc.2";
 }
 
 const PROXY_MARK = /@jdogo\/mcp-proxy|jdogo-mcp-proxy/;

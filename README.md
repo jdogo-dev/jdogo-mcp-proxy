@@ -99,7 +99,7 @@ Percentages are for the results the proxy rewrote; everything else passed throug
 
 ## 4.0 release candidate: adaptive mode (preview)
 
-`4.0.0-rc.1` adds an opt-in adaptive mode. Without these flags the proxy behaves exactly as 3.2.0.
+`4.0.0-rc.2` adds an opt-in adaptive mode (the `init` / `unwrap` installer and `--session-id` are new in rc.2). Without these flags the proxy behaves exactly as 3.2.0.
 
 ```bash
 npx -y @jdogo/mcp-proxy@next --adaptive -- <your MCP server command>
