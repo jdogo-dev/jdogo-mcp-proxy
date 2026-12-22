@@ -7,11 +7,15 @@ import {
   DEFAULT_MAX_BLOCK_CHARS, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_PENDING_CALLS, DEFAULT_PENDING_TTL_MILLIS,
   ProxyConfig, ProxyState, defaultConfig, interceptClientMessage, rewriteServerMessage, trackClientMessage,
 } from "./proxy";
-import { DEFAULT_ADAPTIVE_LAZY_THRESHOLD_TOKENS, DEFAULT_LAZY_MIN_ROWS } from "./context";
+import { DEFAULT_ADAPTIVE_LAZY_THRESHOLD_TOKENS, DEFAULT_LAZY_MIN_ROWS, SESSION_ID_RE } from "./context";
+import { runInitCli } from "./init";
 import { setEncoding } from "./tokens";
 
 const HELP = `JDogo MCP Optimization Proxy
-Usage: npx @jdogo/mcp-proxy [options] -- <server command> [args...]
+Usage:
+  npx @jdogo/mcp-proxy [options] -- <server command> [args...]
+  npx @jdogo/mcp-proxy init --client <claude-desktop|cursor|codex> [options]
+  npx @jdogo/mcp-proxy unwrap --client <claude-desktop|cursor|codex> [options]
 
 Options:
   --min-chars <N>                Smallest JSON text to consider (default: 2000)
@@ -33,7 +37,10 @@ Options:
   --lazy-threshold <N>           Offload tabular results >= N JSON tokens to a Lazy Context Handle (default: 0, off)
   --lazy-min-rows <N>            Minimum rows required for a Lazy Context Handle (default: ${DEFAULT_LAZY_MIN_ROWS})
   --delta-sync                   Enable cross-turn Delta Sync (UNCHANGED / typed row patches)
-  --context-dir <path>           Persist context handles on disk across proxy restarts
+  --context-dir <path>           Keep context handles on disk (files 0600, oldest evicted past --context-max-mb)
+  --session-id <id>              Session for context handles; give the same id with --context-dir to reload
+                                 handles after a restart (default: a new random id per process)
+  --context-max-mb <N>           Most disk space for persisted handles in MiB (default: 128)
   --price-per-m <N>              USD per 1M input tokens for Insights savings report (default: 3.00)
   --insights-json <path>         Write structured JDogo Insights JSON telemetry to file on exit
   --                             Command separator (required; child command follows)
@@ -121,6 +128,15 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
     } else if (name === "--context-dir") {
       const v = value(i, name); if (!v) return null; i = v[1];
       cfg.contextDir = v[0];
+    } else if (name === "--session-id") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      if (!SESSION_ID_RE.test(v[0])) { err(`Error: --session-id must be 1-64 letters, digits, '.', '_' or '-': ${v[0]}\n`); return null; }
+      cfg.sessionId = v[0];
+    } else if (name === "--context-max-mb") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      const n = Number(v[0]);
+      if (!Number.isFinite(n) || n <= 0) { err(`Error: --context-max-mb needs a positive number: ${v[0]}\n`); return null; }
+      cfg.contextMaxDiskBytes = Math.floor(n * 1024 * 1024);
     } else if (a === "-h" || a === "--help" || a === "help") { err(HELP); return null; }
     else { err(`Error: Unknown proxy option: ${a}\n${HELP}`); return null; }
   }
@@ -230,6 +246,10 @@ export function report(st: ProxyState): string {
 }
 
 export function main(args: string[]): void {
+  if (args[0] === "init" || args[0] === "unwrap") {
+    process.exitCode = runInitCli(args[0], args.slice(1));
+    return;
+  }
   const parsed = parseArgs(args);
   if (!parsed) { process.exitCode = 1; return; }
   setEncoding(parsed.config.tokenizer);

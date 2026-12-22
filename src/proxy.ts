@@ -42,8 +42,15 @@ export interface ProxyConfig {
   lazyMinRows: number;
   /** JDogo 4.0: enable cross-turn stateful Delta Sync (UNCHANGED / typed row patches) for repeated tool calls (default: false). */
   deltaSync: boolean;
-  /** JDogo 4.0 RC: optional directory for persisting context handles across proxy restarts. */
+  /** JDogo 4.0 RC: optional directory for persisting context handles on disk. */
   contextDir?: string;
+  /**
+   * Session id for context handles. Handles are scoped to one session; by default each proxy process gets a new
+   * random one, so persisted handles can only be reloaded after a restart when the same id is given again.
+   */
+  sessionId?: string;
+  /** Most bytes of persisted handles kept in contextDir (default: 128 MiB). */
+  contextMaxDiskBytes?: number;
   /** JDogo 4.0 Insights: USD per 1M input tokens used for estimated cost savings (default: 3.0). */
   pricePerMillionTokens: number;
 }
@@ -98,7 +105,9 @@ export class ProxyState {
   oversizedBlocks = 0;
 
   constructor(readonly config: ProxyConfig, readonly clock: () => number = () => Date.now()) {
-    this.context = new ContextStore({ persistDir: config.contextDir, clock });
+    this.context = new ContextStore({
+      persistDir: config.contextDir, sessionId: config.sessionId, maxDiskBytes: config.contextMaxDiskBytes, clock,
+    });
   }
 
   get adaptiveEnabled(): boolean {

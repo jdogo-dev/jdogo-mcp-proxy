@@ -24,7 +24,7 @@
   },
   "scripts": {
     "build": "tsc && node scripts/vendor-tokenizer.js",
-    "test": "node tests/vectors.test.js && node tests/python.test.js && node tests/process.test.js && node tests/spawn.test.js && node tests/backpressure.test.js && node tests/adaptive.test.js",
+    "test": "node tests/vectors.test.js && node tests/python.test.js && node tests/process.test.js && node tests/spawn.test.js && node tests/backpressure.test.js && node tests/adaptive.test.js && node tests/init.test.js",
     "prepublishOnly": "node scripts/check-publishable.js"
   },
   "dependencies": {

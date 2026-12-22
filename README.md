@@ -102,7 +102,7 @@ Percentages are for the results the proxy rewrote; everything else passed throug
 `4.0.0-rc.1` adds an opt-in adaptive mode. Without these flags the proxy behaves exactly as 3.2.0.
 
 ```bash
-npx -y @jdogo/mcp-proxy@next --adaptive --context-dir ~/.cache/jdogo-ctx -- <your MCP server command>
+npx -y @jdogo/mcp-proxy@next --adaptive -- <your MCP server command>
 ```
 
 - **Lazy context handles:** a tabular result of at least 4,000 tokens and 20 rows is kept by the proxy, and the
@@ -113,7 +113,24 @@ npx -y @jdogo/mcp-proxy@next --adaptive --context-dir ~/.cache/jdogo-ctx -- <you
   values are skipped by numeric aggregates and counted in `skipped_non_numeric`.
 - **Delta sync:** when a tool is called again, the model gets `UNCHANGED` or a patch of added, changed and removed
   rows, and earlier versions stay available to `diff`.
-- **`--context-dir`** keeps handles on disk, so they survive a proxy restart.
+- **`--context-dir`** keeps handles on disk (files readable only by you; the oldest are removed past
+  `--context-max-mb`). Handles belong to one session, and each proxy process starts a new one, so to use a handle
+  again after a restart, give the same `--session-id` as well. Every client that uses that id can then read those
+  handles; give each client its own id.
+
+### Wrap the servers in a client's config: `init` and `unwrap`
+
+```bash
+npx -y @jdogo/mcp-proxy@next init --client codex --dry-run   # show what would change
+npx -y @jdogo/mcp-proxy@next init --client codex             # wrap every stdio server
+npx -y @jdogo/mcp-proxy@next unwrap --client codex           # put the original commands back
+```
+
+`--client` is `claude-desktop`, `cursor` or `codex`; `--file <path>` picks a file directly. `init` saves a
+timestamped backup next to the file, replaces the file in one step, keeps comments and every other setting, and
+skips (saying why) any server it cannot read exactly, such as an inline table. Running it twice changes nothing.
+The wrapped command pins this major version (`@jdogo/mcp-proxy@^4…`), because the `latest` tag may still be 3.2.0,
+which does not know `--adaptive`.
 
 | Option | Default | Description |
 |---|---|---|
@@ -121,7 +138,9 @@ npx -y @jdogo/mcp-proxy@next --adaptive --context-dir ~/.cache/jdogo-ctx -- <you
 | `--lazy-threshold <N>` | `0` (off) | Offload tabular results of at least N JSON tokens to a handle |
 | `--lazy-min-rows <N>` | `20` | Fewest rows for a handle |
 | `--delta-sync` | off | Delta sync on its own |
-| `--context-dir <path>` | none | Persist handles on disk |
+| `--context-dir <path>` | none | Keep handles on disk |
+| `--session-id <id>` | random per process | Session for handles; repeat it to reload handles after a restart |
+| `--context-max-mb <N>` | `128` | Most disk space for handles in `--context-dir` |
 | `--insights-json <path>` | none | Write a JSON summary of what the session saved on exit |
 | `--price-per-m <N>` | `3.00` | USD per million input tokens for that summary |
 
