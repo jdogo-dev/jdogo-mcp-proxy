@@ -52,33 +52,84 @@ export function parseDelimited(text: string, delim: string): string[][] {
 }
 
 const NUM = /^-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?$/;
+const NUM_AT = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][-+]?\d+)?/y;
+
+/**
+ * Significant digits of a decimal literal. A double holds any value of up to 15 significant digits exactly as
+ * written; a longer one (a 16-digit id such as 9007199254740993, a high-precision amount) can change when parsed.
+ */
+export function significantDigits(lit: string): number {
+  const mant = lit.replace(/[eE].*$/, "").replace(/[-.]/g, "").replace(/^0+/, "").replace(/0+$/, "");
+  return mant.length;
+}
+const EXACT_DIGITS = 15;
+
+/**
+ * JSON text in which every number with more than 15 significant digits is turned into a string, so JSON.parse keeps
+ * it exactly as written instead of rounding it. Strings are skipped; `count` is the number of values changed.
+ */
+export function quoteLongNumbers(text: string): { text: string; count: number } {
+  if (!/\d[\d.]{15,}/.test(text)) return { text, count: 0 };
+  const out: string[] = [];
+  let last = 0, count = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 34) { // a string: skip to its closing quote
+      for (i++; i < text.length; i++) {
+        const d = text.charCodeAt(i);
+        if (d === 92) i++; else if (d === 34) break;
+      }
+    } else if (c === 45 || (c >= 48 && c <= 57)) {
+      NUM_AT.lastIndex = i;
+      const m = NUM_AT.exec(text);
+      if (!m) continue;
+      if (significantDigits(m[0]) > EXACT_DIGITS) {
+        out.push(text.slice(last, i), `"${m[0]}"`);
+        last = i + m[0].length;
+        count++;
+      }
+      i += m[0].length - 1;
+    }
+  }
+  if (!count) return { text, count: 0 };
+  out.push(text.slice(last));
+  return { text: out.join(""), count };
+}
 
 /**
  * Rows from a header line and data lines. A column becomes numbers only when every non-empty cell is a plain number
  * (no leading zeros, so ids like 00123 stay text), booleans only when every non-empty cell is true or false; an
  * empty cell is null. Everything else stays the text it was.
  */
-export function typedRows(table: string[][]): { rows: Record<string, unknown>[]; columns: string[]; ragged: number } {
-  if (!table.length) return { rows: [], columns: [], ragged: 0 };
+export function typedRows(table: string[][]): { rows: Record<string, unknown>[]; columns: string[]; ragged: number; asText: string[] } {
+  if (!table.length) return { rows: [], columns: [], ragged: 0, asText: [] };
   const header = table[0].map((h, k) => h.trim() || `column_${k + 1}`);
-  const seen = new Map<string, number>();
+  // a repeated header gets the first free "<name>_<n>"; names that appear in the header are never reused, so a,a,a_2
+  // becomes a,a_3,a_2 and no column overwrites another
+  const used = new Set(header);
+  const firstSeen = new Set<string>();
   const columns = header.map((h) => {
-    const n = (seen.get(h) ?? 0) + 1;
-    seen.set(h, n);
-    return n > 1 ? `${h}_${n}` : h;
+    if (!firstSeen.has(h)) { firstSeen.add(h); return h; }
+    let n = 2;
+    while (used.has(`${h}_${n}`)) n++;
+    used.add(`${h}_${n}`);
+    return `${h}_${n}`;
   });
   const data = table.slice(1);
   let ragged = 0;
-  const kinds = columns.map((_, k) => {
-    let num = true, bool = true, any = false;
+  const asText: string[] = [];
+  const kinds = columns.map((c, k) => {
+    let num = true, bool = true, any = false, long = false;
     for (const r of data) {
       const v = r[k];
       if (v === undefined || v === "") continue;
       any = true;
       if (num && !NUM.test(v)) num = false;
+      if (num && significantDigits(v) > EXACT_DIGITS) { num = false; long = true; }
       if (bool && v !== "true" && v !== "false") bool = false;
       if (!num && !bool) break;
     }
+    if (long && !bool) asText.push(c);
     return !any ? "text" : num ? "num" : bool ? "bool" : "text";
   });
   const rows = data.map((r) => {
@@ -90,31 +141,64 @@ export function typedRows(table: string[][]): { rows: Record<string, unknown>[];
     });
     return o;
   });
-  return { rows, columns, ragged };
+  return { rows, columns, ragged, asText };
+}
+
+const longNote = (n: number) =>
+  `${n} numbers with more than ${EXACT_DIGITS} significant digits are kept as text so they stay exact`;
+
+/**
+ * An estimate of the memory the parsed rows take (V8 objects, not file bytes): an object header per row, a slot per
+ * field, and each string's characters. Parsed rows are often several times the file size.
+ */
+export function estimateRowBytes(rows: Record<string, unknown>[]): number {
+  let n = 0;
+  for (const r of rows) {
+    n += 56;
+    for (const k in r) {
+      const v = r[k];
+      n += 16;
+      if (typeof v === "string") n += 24 + v.length * 2;
+      else if (v !== null && typeof v === "object") n += 24 + JSON.stringify(v).length * 2;
+    }
+  }
+  return n;
 }
 
 export function rowsFromFile(path: string, text: string): { rows: Record<string, unknown>[]; note: string } {
   const ext = extname(path).toLowerCase();
   if (ext === ".csv" || ext === ".tsv") {
-    const { rows, ragged } = typedRows(parseDelimited(text, ext === ".tsv" ? "\t" : ","));
-    return { rows, note: ragged ? `${ragged} rows had a different number of fields than the header (missing fields are null)` : "" };
+    const { rows, ragged, asText } = typedRows(parseDelimited(text, ext === ".tsv" ? "\t" : ","));
+    const notes = [];
+    if (ragged) notes.push(`${ragged} rows had a different number of fields than the header (missing fields are null)`);
+    if (asText.length) notes.push(`kept as text to stay exact (numbers with more than ${EXACT_DIGITS} significant digits): ${asText.join(", ")}`);
+    return { rows, note: notes.join("; ") };
   }
   if (ext === ".jsonl" || ext === ".ndjson") {
     const rows: Record<string, unknown>[] = [];
-    let bad = 0;
+    let bad = 0, long = 0;
     for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) continue;
       try {
-        const v = JSON.parse(line);
+        const q = quoteLongNumbers(line);
+        long += q.count;
+        const v = JSON.parse(q.text);
         if (v && typeof v === "object" && !Array.isArray(v)) rows.push(v); else bad++;
       } catch { bad++; }
     }
-    return { rows, note: bad ? `${bad} lines were not JSON objects and were skipped` : "" };
+    const notes = [];
+    if (bad) notes.push(`${bad} lines were not JSON objects and were skipped`);
+    if (long) notes.push(longNote(long));
+    return { rows, note: notes.join("; ") };
   }
   if (ext === ".json") {
-    const got = extractRows(JSON.parse(text));
+    const q = quoteLongNumbers(text);
+    const got = extractRows(JSON.parse(q.text));
     if (!got) throw new Error("the JSON is not an array of objects (or an object holding one)");
-    return { rows: got.rows, note: got.wrapperKey ? `rows are the "${got.wrapperKey}" array` : "" };
+    const notes = [];
+    if (got.wrapperKey) notes.push(`rows are the "${got.wrapperKey}" array`);
+    if (q.count) notes.push(longNote(q.count));
+    return { rows: got.rows, note: notes.join("; ") };
   }
   throw new Error(`unsupported file type ${ext || "(none)"}; supported: ${LENS_EXTENSIONS.join(", ")}`);
 }
@@ -207,6 +291,9 @@ export class Lens {
     if (size > this.cfg.maxFileBytes) {
       return { isError: true, text: `File is ${size} bytes, above the limit of ${this.cfg.maxFileBytes} (--max-file-mb).` };
     }
+    if (size > this.cfg.maxMemoryBytes) {
+      return { isError: true, text: `File is ${size} bytes, more than the memory for open files (${this.cfg.maxMemoryBytes} bytes, --max-memory-mb).` };
+    }
     let parsed;
     const text = readFileSync(r.path, "utf8");
     try {
@@ -215,11 +302,19 @@ export class Lens {
       return { isError: true, text: `Cannot read ${p} as a table: ${(e as Error).message}` };
     }
     if (!parsed.rows.length) return { isError: true, text: `${p} has no rows.` };
+    const memBytes = Math.max(size, estimateRowBytes(parsed.rows));
+    if (memBytes > this.cfg.maxMemoryBytes) {
+      return { isError: true, text: `${p} needs about ${memBytes} bytes once parsed, more than the memory for open files (${this.cfg.maxMemoryBytes} bytes, --max-memory-mb).` };
+    }
     // counting tokens of a large file is slow; past 2 MB an estimate (4 characters per token) is enough for the report
     const tokens = text.length <= 2_000_000 ? countTokens(text) : Math.round(text.length / 4);
     const shown = relative(this.cfg.roots.find((root) => !relative(root, r.path).startsWith("..")) ?? "", r.path).split(sep).join("/");
     const key = createHash("sha256").update(r.path).digest("hex").slice(0, 16);
-    const { entry } = this.store.put(`lens_open ${shown}`, key, parsed.rows, parsed.rows, undefined, text, tokens);
+    const { entry } = this.store.put(`lens_open ${shown}`, key, parsed.rows, parsed.rows, undefined, text, tokens, undefined, memBytes);
+    // never hand out a handle that cannot answer: the store may have had to drop it to stay within its budget
+    if (!this.store.get(entry.handle)) {
+      return { isError: true, text: `${p} could not be kept open within --max-memory-mb; raise it or open a smaller file.` };
+    }
     const lines = [formatLazyHandle(entry, "readable")];
     if (parsed.note) lines.push(`Note: ${parsed.note}.`);
     return { text: lines.join("\n") };
