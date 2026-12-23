@@ -7,7 +7,7 @@
 //     jdogo_describe, jdogo_query, jdogo_slice, jdogo_lookup, jdogo_snapshot, jdogo_diff, jdogo_release
 // - Cross-Turn Stateful Delta Sync (UNCHANGED / typed +added/~changed/-removed patches)
 import { createHash, randomBytes } from "crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { join } from "path";
 import { encode } from "jdogo";
 import { encodeVerbatim } from "jdogo/prompt";
@@ -241,6 +241,10 @@ export class ContextStore {
   private readonly entries = new Map<string, ContextEntry>();
   private readonly byCallKey = new Map<string, string>(); // `${sessionId}\0${tool}\0${argsKey}` -> handle
   private totalBytes = 0;
+  /** Handle files this store wrote or loaded: the disk quota evicts only these, never another client's handles. */
+  private readonly ownFiles = new Set<string>();
+  /** When each own file's modification time was last moved forward on a read (see touchPersisted). */
+  private readonly touchedAt = new Map<string, number>();
   readonly maxEntries: number;
   readonly maxBytes: number;
   readonly maxDiskBytes: number;
@@ -263,6 +267,11 @@ export class ContextStore {
       try {
         // Persisted handles hold tool results: keep the folder and its files private to the user (0700 / 0600).
         mkdirSync(this.persistDir, { recursive: true, mode: 0o700 });
+        // An existing folder keeps its mode on mkdir: narrow it, so other users cannot list the handles either.
+        const st = statSync(this.persistDir);
+        if ((st.mode & 0o077) !== 0 && typeof process.getuid === "function" && st.uid === process.getuid()) {
+          chmodSync(this.persistDir, 0o700);
+        }
         this.prunePersistDir();
       } catch { /* ignore */ }
     }
@@ -286,7 +295,7 @@ export class ContextStore {
     if (!this.persistDir || !existsSync(this.persistDir)) return;
     try {
       const now = this.clock();
-      const kept: Array<{ path: string; size: number; mtimeMs: number }> = [];
+      const kept: Array<{ path: string; size: number; mtimeMs: number }> = []; // this store's own files
       let diskBytes = 0;
       for (const name of readdirSync(this.persistDir)) {
         const full = join(this.persistDir, name);
@@ -299,10 +308,13 @@ export class ContextStore {
         if (!/^ctx_[a-f0-9]{16}\.json$/.test(name)) continue;
         try {
           const st = statSync(full);
+          // mtime is the last write or read (touchPersisted), so a handle still in use is not expired
           if (now - st.mtimeMs > this.ttlMillis) {
             unlinkSync(full);
+            this.ownFiles.delete(full);
             continue;
           }
+          if (!this.ownFiles.has(full)) continue; // another client's handle: its own proxy enforces its quota
           kept.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
           diskBytes += st.size;
         } catch { /* ignore */ }
@@ -314,6 +326,7 @@ export class ContextStore {
           if (f.path === keep) continue;
           try {
             unlinkSync(f.path);
+            this.ownFiles.delete(f.path);
             diskBytes -= f.size;
           } catch { /* ignore */ }
         }
@@ -338,6 +351,10 @@ export class ContextStore {
       }
       writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
       renameSync(tmp, p);
+      this.ownFiles.add(p);
+      const t = this.clock() / 1000;
+      utimesSync(p, t, t);
+      this.touchedAt.set(p, this.clock());
       this.prunePersistDir(p);
     } catch {
       try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ }
@@ -352,11 +369,14 @@ export class ContextStore {
         versions: Array<[number, VersionSnapshot]>;
       };
       if (raw.sessionId !== this.sessionId) return undefined;
-      if (this.clock() - raw.lastAccessedAt > this.ttlMillis) {
+      // the file's mtime moves on every read (touchPersisted); lastAccessedAt inside it only on writes
+      const lastUse = Math.max(raw.lastAccessedAt, statSync(p).mtimeMs);
+      if (this.clock() - lastUse > this.ttlMillis) {
         try { unlinkSync(p); } catch { /* ignore */ }
         return undefined;
       }
-      const entry: ContextEntry = { ...raw, versions: new Map(raw.versions) };
+      const entry: ContextEntry = { ...raw, lastAccessedAt: lastUse, versions: new Map(raw.versions) };
+      this.ownFiles.add(p);
       this.entries.set(handle, entry);
       this.totalBytes += entry.rawBytes;
       this.byCallKey.set(`${entry.sessionId}\0${entry.tool}\0${entry.argsKey}`, handle);
@@ -407,7 +427,23 @@ export class ContextStore {
     e.lastAccessedAt = this.clock();
     this.entries.delete(handle);
     this.entries.set(handle, e);
+    this.touchPersisted(handle);
     return e;
+  }
+
+  /**
+   * Moves a handle file's mtime to now when the handle is read, at most every tenth of the TTL: expiry on disk
+   * (prunePersistDir, possibly run by another proxy sharing the folder) then follows use, not only writes.
+   */
+  private touchPersisted(handle: string): void {
+    const p = this.persistPath(handle);
+    if (!p) return;
+    const now = this.clock();
+    if (now - (this.touchedAt.get(p) ?? 0) < this.ttlMillis / 10) return;
+    try {
+      utimesSync(p, now / 1000, now / 1000);
+      this.touchedAt.set(p, now);
+    } catch { /* not on disk (too big, or pruned): memory still has it */ }
   }
 
   getVersion(handle: string, version?: number): { entry: ContextEntry; snap: VersionSnapshot } | undefined {
