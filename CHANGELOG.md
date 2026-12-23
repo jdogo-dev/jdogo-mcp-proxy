@@ -2,7 +2,7 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
-## Unreleased (4.1.0)
+## 4.1.0 - 2026-12-23
 
 Without the `lens` subcommand the proxy works exactly as 4.0.3.
 
