@@ -2,6 +2,14 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## Unreleased (4.1.1)
+
+Fixes in `lens`; the proxy itself is unchanged.
+
+- **Numbers stay exact.** A number with more than 15 significant digits (such as the id `9007199254740993`) was rounded on import (to `9007199254740992`) in CSV, JSON and JSONL files. Such values are now kept as text, exactly as written, and the handle card says which columns or how many values.
+- **Repeated column names no longer overwrite a column.** Headers `a,a,a_2` became `a,a_2` and lost the second value; a repeated name now gets the first free `<name>_<n>` that is not already a header (`a,a_3,a_2`).
+- **No handle that cannot answer.** A file bigger than `--max-memory-mb` returned a handle that was already gone. Such a file is now refused with a message, memory is charged by an estimate of the parsed rows (often several times the file size) rather than the file size, and a handle is returned only after it is confirmed available.
+
 ## 4.1.0 - 2026-12-23
 
 Without the `lens` subcommand the proxy works exactly as 4.0.3.

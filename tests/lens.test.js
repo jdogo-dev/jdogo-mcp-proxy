@@ -5,7 +5,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawnSync } = require("child_process");
-const { Lens, parseLensArgs, parseDelimited, typedRows, rowsFromFile, resolveInRoots } = require("../dist/lens");
+const { Lens, parseLensArgs, parseDelimited, typedRows, rowsFromFile, resolveInRoots, quoteLongNumbers, significantDigits } = require("../dist/lens");
 
 // 1. CSV: quotes, doubled quotes, newlines in fields, CRLF, BOM, trailing newline
 assert.deepStrictEqual(parseDelimited('﻿a,b\r\n"x,1","say ""hi"""\n"two\nlines",\n', ","),
@@ -74,3 +74,53 @@ try {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 console.log("✓ lens: CSV/TSV/JSON/JSONL parsing and typing, folder boundary (.., absolute, symlinks), limits, MCP stdio session");
+
+// ---- 4.1.1 regressions
+{
+  // duplicate headers never overwrite a column: a,a,a_2 keeps all three values
+  const d = typedRows([["a", "a", "a_2"], ["1", "2", "3"]]);
+  assert.deepStrictEqual(d.columns, ["a", "a_3", "a_2"]);
+  assert.deepStrictEqual(d.rows[0], { a: 1, a_3: 2, a_2: 3 });
+  const e = typedRows([["x", "x", "x", "x_2"], ["1", "2", "3", "4"]]);
+  assert.strictEqual(new Set(e.columns).size, 4);
+  assert.deepStrictEqual(Object.values(e.rows[0]).sort(), [1, 2, 3, 4]);
+
+  // numbers longer than a double holds exactly stay text, as written
+  assert.strictEqual(significantDigits("9007199254740993"), 16);
+  assert.strictEqual(significantDigits("-0.000123400"), 4);
+  assert.strictEqual(significantDigits("62003.94"), 7);
+  const c = rowsFromFile("x.csv", "id,v,amt\n9007199254740993,1,12345678901234.56\n12,2,1.5\n");
+  assert.deepStrictEqual(c.rows[0], { id: "9007199254740993", v: 1, amt: "12345678901234.56" });
+  assert.strictEqual(c.rows[1].id, "12");
+  assert.ok(/kept as text.*id, amt/.test(c.note), c.note);
+  const safe = rowsFromFile("x.csv", "id\n900719925474099\n");
+  assert.strictEqual(safe.rows[0].id, 900719925474099);
+  const j = rowsFromFile("x.json", '{"rows":[{"id":9007199254740993,"s":"9007199254740993 in text","n":1.25,"e":1e400}]}');
+  assert.strictEqual(j.rows[0].id, "9007199254740993");
+  assert.strictEqual(j.rows[0].s, "9007199254740993 in text");
+  assert.strictEqual(j.rows[0].n, 1.25);
+  assert.ok(/1 numbers/.test(j.note), j.note);
+  const l = rowsFromFile("x.jsonl", '{"id":12345678901234567890}\n{"id":"a\\"9999999999999999"}\n');
+  assert.strictEqual(l.rows[0].id, "12345678901234567890");
+  assert.strictEqual(l.rows[1].id, 'a"9999999999999999');
+  assert.deepStrictEqual(quoteLongNumbers('{"a":"x\\\\",  "b":12345678901234567}'), { text: '{"a":"x\\\\",  "b":"12345678901234567"}', count: 1 });
+
+  // a returned handle always answers; a file too big for --max-memory-mb is refused instead
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-mem-")));
+  try {
+    fs.writeFileSync(path.join(dir, "big.csv"), "k,v\n" + Array.from({ length: 6000 }, (_, i) => `${i},${"x".repeat(200)}`).join("\n"));
+    fs.writeFileSync(path.join(dir, "wide.csv"), "a,b,c,d,e,f,g,h\n" + Array.from({ length: 20000 }, (_, i) => `${i % 10},1,2,3,4,5,6,7`).join("\n"));
+    fs.writeFileSync(path.join(dir, "ok.csv"), "k,v\n1,2\n3,4\n");
+    const small = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 1024 * 1024 });
+    const big = small.call("lens_open", { path: "big.csv" });
+    assert.ok(big.isError && /--max-memory-mb/.test(big.text), big.text);
+    const wide = small.call("lens_open", { path: "wide.csv" }); // 340 KB on disk, more than 1 MB parsed
+    assert.ok(wide.isError && /once parsed/.test(wide.text), wide.text);
+    const ok = small.call("lens_open", { path: "ok.csv" });
+    const h = ok.text.match(/ctx_[0-9a-f]+/)[0];
+    assert.ok(small.call("jdogo_ctx", { op: "query", handle: h, expr: "sum(v)" }).text.includes("6"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log("✓ lens 4.1.1: unique column names, numbers over 15 digits kept exact, no handle that cannot answer");

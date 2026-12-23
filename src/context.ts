@@ -471,10 +471,11 @@ export class ContextStore {
     rawText: string,
     jsonTokens: number,
     pagedArgs?: string,
+    memBytes?: number, // bytes to charge against maxBytes, when the caller knows better than the raw text's size
   ): { entry: ContextEntry; delta: DeltaDiff | null } {
     this.evictExpired();
     const now = this.clock();
-    const rawBytes = Buffer.byteLength(rawText, "utf8");
+    const rawBytes = memBytes ?? Buffer.byteLength(rawText, "utf8");
     const fingerprint = sha256(rawText);
     const idField = detectIdField(rows);
     const prev = this.getByCall(tool, argsKey);
