@@ -9,12 +9,14 @@ import {
 } from "./proxy";
 import { DEFAULT_ADAPTIVE_LAZY_THRESHOLD_TOKENS, DEFAULT_LAZY_MIN_ROWS, SESSION_ID_RE } from "./context";
 import { runInitCli } from "./init";
+import { runLens } from "./lens";
 import { setEncoding } from "./tokens";
 
 const HELP = `JDogo MCP Optimization Proxy
 Usage:
   npx @jdogo/mcp-proxy [options] -- <server command> [args...]
   npx @jdogo/mcp-proxy init --client <claude-desktop|cursor|codex> [options]
+  npx @jdogo/mcp-proxy lens --root <folder> [options]   (an MCP server over CSV/TSV/JSON/JSONL files; lens --help)
   npx @jdogo/mcp-proxy unwrap --client <claude-desktop|cursor|codex> [options]
 
 Options:
@@ -246,6 +248,10 @@ export function report(st: ProxyState): string {
 }
 
 export function main(args: string[]): void {
+  if (args[0] === "lens") {
+    process.exitCode = runLens(args.slice(1));
+    return;
+  }
   if (args[0] === "init" || args[0] === "unwrap") {
     process.exitCode = runInitCli(args[0], args.slice(1));
     return;
