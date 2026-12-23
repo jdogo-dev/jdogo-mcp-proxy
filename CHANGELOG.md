@@ -2,6 +2,16 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## 4.0.3 - 2026-12-23
+
+Fixes for a context folder (`--context-dir`) shared by several proxies. Without `--context-dir` the proxy works exactly as 4.0.2.
+
+- **Handles in use stay on disk.** A handle that was read but not rewritten for the TTL (30 minutes) was deleted by another proxy pruning the folder, so restarting with the same `--session-id` could not recover it. Reads now keep the file alive.
+- **`--context-max-mb` is per proxy.** A proxy over its quota evicted any client's handles; it now evicts only its own. Expired handles are still removed for everyone.
+- **An existing folder is made private.** A folder that already existed with a looser mode (such as 0755) is narrowed to 0700; handle files were already 0600.
+
+Measured with the agent benchmark on 4.0.2 (round 13): delta sync stays on by default in `--adaptive` (Codex $0.185 per correct answer with it, 9 of 9, against $0.294 and 6 of 9 without; Claude Haiku the same 6 of 9 either way).
+
 ## 4.0.2 - 2026-12-22
 
 Without `--adaptive` the proxy works exactly as 4.0.1.
