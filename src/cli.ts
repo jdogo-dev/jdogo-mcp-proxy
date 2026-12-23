@@ -40,7 +40,7 @@ Options:
   --context-dir <path>           Keep context handles on disk (files 0600, oldest evicted past --context-max-mb)
   --session-id <id>              Session for context handles; give the same id with --context-dir to reload
                                  handles after a restart (default: a new random id per process)
-  --context-max-mb <N>           Most disk space for persisted handles in MiB (default: 128)
+  --context-max-mb <N>           Most disk space for this proxy's own persisted handles in MiB (default: 128)
   --price-per-m <N>              USD per 1M input tokens for Insights savings report (default: 3.00)
   --insights-json <path>         Write structured JDogo Insights JSON telemetry to file on exit
   --                             Command separator (required; child command follows)
