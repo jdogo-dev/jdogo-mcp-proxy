@@ -2,6 +2,13 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## Unreleased (4.1.0)
+
+Without the `lens` subcommand the proxy works exactly as 4.0.3.
+
+- **`lens`: data files as handles.** `npx @jdogo/mcp-proxy lens --root <folder>` is a read-only MCP server that opens CSV, TSV, JSON and JSONL files as handles (`lens_list`, `lens_open`, `jdogo_ctx`). CSV follows RFC 4180 (quoted fields, doubled quotes, line breaks inside quotes, CRLF, a BOM); a column becomes numbers only when every non-empty cell is a plain number, so codes like `00123` stay text, and empty cells are null. Only files under `--root` open; `..`, outside absolute paths and symlinks that lead out are refused. Limits: `--max-file-mb` (256) and `--max-memory-mb` (512).
+- Measured against each agent's own file tools on eight questions (round 14): Claude Code with Haiku 4.5 24/24 at $0.0404 per correct answer against 23/24 at $0.0836; Codex 24/24 at $0.0094 against 24/24 at $0.0124.
+
 ## 4.0.3 - 2026-12-23
 
 Fixes for a context folder (`--context-dir`) shared by several proxies. Without `--context-dir` the proxy works exactly as 4.0.2.

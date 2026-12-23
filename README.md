@@ -154,6 +154,43 @@ not know `--adaptive`, is never picked.
 | `--insights-json <path>` | none | Write a JSON summary of what the session saved on exit |
 | `--price-per-m <N>` | `3.00` | USD per million input tokens for that summary |
 
+## Data files as handles: `lens` (4.1)
+
+`lens` is an MCP server of its own, for CSV, TSV, JSON and JSONL files on disk. Instead of reading a file into the
+conversation, the agent opens it as a handle (columns with their types, the row count and one sample row, about 150
+tokens) and asks exact questions with `jdogo_ctx` (filter, count, sum, group by, top rows).
+
+```bash
+npx @jdogo/mcp-proxy lens --root ./exports
+```
+
+```json
+{ "mcpServers": { "files": { "command": "npx", "args": ["-y", "@jdogo/mcp-proxy", "lens", "--root", "/path/to/exports"] } } }
+```
+
+Tools: `lens_list` (the table files under the roots), `lens_open {path}` and `jdogo_ctx`. It is read-only and opens
+only files under the `--root` folders (no `..`, no absolute paths outside them, no symlinks that lead out).
+
+| Option | Default | What it does |
+|---|---|---|
+| `--root <folder>` | required | A folder the agent may read from (repeatable) |
+| `--max-file-mb <N>` | `256` | Largest file to open |
+| `--max-memory-mb <N>` | `512` | Memory for open files; the least recently used close first |
+| `--context-dir <path>` | none | Keep handles on disk; with `--session-id <id>` they survive a restart |
+
+Measured on eight questions over four exported files (44,000 to 171,000 tokens each), 3 repeats per arm, against the
+agent's own tools on the same files:
+
+| Agent | Own tools: correct, cost per correct answer | `lens`: correct, cost per correct answer |
+|---|---|---|
+| Claude Code (Haiku 4.5): Read, Grep, Glob, read-only Bash | 23/24, $0.0836 | 24/24, $0.0404 (−52%) |
+| Codex: its own shell | 24/24, $0.0124 | 24/24, $0.0094 (−24%) |
+
+`lens` saves most when the agent would otherwise print a file into the conversation; when it writes a good `awk` or
+`python` one-liner, its own shell is about as cheap. Codex 0.160 sometimes does not offer a local MCP server's tools to
+the model (7 of 24 first attempts in this test); counting those attempts the Codex gain is 13%. Evidence:
+[round 14](https://github.com/jdogo-dev/jdogo/tree/main/scripts/bench/jdogo_4_0_live/results/rounds).
+
 ---
 
 ## Safety guarantees
