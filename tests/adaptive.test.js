@@ -134,7 +134,9 @@ function respMsg(id, text) {
     expr: 'sum(amount) where status = "paid"',
   }))).result.content[0].text);
   assert.strictEqual(qPayload.value, expectedPaidSum);
-  assert.strictEqual(qPayload.verified, "passed");
+  // this call was paged (page=1): the sum is right for the page, but never an unqualified "passed" (4.1.2)
+  assert.strictEqual(qPayload.verified, "incomplete: computed over a paged subset (page=1)");
+  assert.strictEqual(qPayload.complete, false);
 
   // 3c. jdogo_slice + jdogo_lookup
   const sReply = JSON.parse(interceptClientLine(st, callMsg(13, "jdogo_slice", { handle, offset: 10, limit: 3, fields: ["id", "amount"] })));
