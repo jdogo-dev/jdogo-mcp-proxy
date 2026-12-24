@@ -11,6 +11,7 @@ import {
   VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows,
   formatDeltaSync, formatLazyHandle, sha256,
 } from "./context";
+import { CallEvent, Recorder, verificationOf } from "./record";
 
 export const DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 // Smaller results (schemas, a few rows) save few tokens, and models read them best as they came (agent benchmark, run 4)
@@ -103,6 +104,10 @@ export class ProxyState {
   cancelledCalls = 0;
   oversizedFrames = 0;
   oversizedBlocks = 0;
+  /** 4.3: the opt-in usage record (--record); undefined when off. */
+  recorder?: Recorder;
+  /** Handle -> the tool whose result it holds, so a recorded jdogo_ctx call can be charged to that tool (at most 4,096). */
+  readonly handleTools = new Map<string, string>();
 
   constructor(readonly config: ProxyConfig, readonly clock: () => number = () => Date.now()) {
     this.context = new ContextStore({
@@ -306,6 +311,16 @@ export function interceptClientLine(st: ProxyState, line: string): string | null
   st.routes.virtualToolCalls++;
   const res = executeVirtualTool(st.context, name, args, st.config.mode);
   if (res.verified) st.routes.virtualQueryVerified++;
+  if (st.recorder) {
+    const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.replace(/^jdogo_/, "");
+    const handle = typeof args.handle === "string" ? args.handle.trim() : "";
+    const tool = st.handleTools.get(handle);
+    st.recorder.write({
+      t: "ctx", op: op.slice(0, 32) || "unknown", ...(tool !== undefined ? { tool } : {}),
+      verified: verificationOf(res.text, res.isError),
+      argTokens: countTokensSafe(JSON.stringify(rawArgs ?? {})), replyTokens: countTokensSafe(res.text),
+    });
+  }
   const reply: Record<string, unknown> = {
     jsonrpc: typeof parsed.jsonrpc === "string" ? parsed.jsonrpc : "2.0",
     id: parsed.id ?? null,
@@ -324,6 +339,7 @@ interface BlockEdit { index: number; text: string; meta: string; original: strin
 /** Rewrites one server-to-client message (text without its terminator); returns the same string when nothing changes. */
 export function rewriteServerLine(st: ProxyState, line: string): string {
   if (!line || !line.includes('"id"')) return line;
+  let rec: CallEvent | null = null; // 4.3: what --record writes for this call
   try {
     let root: Json;
     try {
@@ -386,12 +402,18 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
     const { tool, argsKey, pagedArgs } = pendingInfo;
     const stats = st.stats(tool);
     stats.calls++;
+    if (st.recorder) {
+      rec = {
+        t: "call", tool, blocks: 0, chars: 0, measured: 0, jsonTokens: 0, sentTokens: 0, plainTokens: 0,
+        routes: {}, notExact: 0, maxTokens: 0, maxRows: 0,
+      };
+    }
 
     const error = get(root, "error");
-    if (error !== undefined && error !== null) return line;
+    if (error !== undefined && error !== null) { if (rec) rec.error = true; return line; }
     const result = get(root, "result");
     if (!isObject(result)) return line;
-    if (asBoolean(get(result, "isError"))) return line;
+    if (asBoolean(get(result, "isError"))) { if (rec) rec.error = true; return line; }
     if (st.config.exclude.has(tool)) return line;
     const content = get(result, "content");
     if (!Array.isArray(content)) return line;
@@ -407,6 +429,7 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       const textNode = get(block, "text");
       if (typeof textNode !== "string") continue;
       const original = textNode;
+      if (rec) { rec.blocks++; rec.chars += original.length; }
       if (original.length < st.config.minChars) continue;
       if (original.length > st.config.maxBlockChars) {
         st.oversizedBlocks++;
@@ -428,8 +451,9 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       }
       if (!jdogo) continue;
       try {
-        if (!sameValue(value, decode(jdogo))) continue;
+        if (!sameValue(value, decode(jdogo))) { if (rec) rec.notExact++; continue; }
       } catch {
+        if (rec) rec.notExact++;
         continue;
       }
       let instruction: string | undefined = instructionFor(jdogo);
@@ -453,8 +477,10 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       }
       const jsonTokens = countTokens(original); // throws on special-token text: the message passes unchanged
       let sentTokens = countTokens(replacement);
+      const plainTokens = Math.min(jsonTokens, sentTokens); // what the proxy without adaptive mode sends
       let route: RouteDecision = "jdogo";
       let contextHandle: string | undefined;
+      let tableRows = -1;
 
       // JDogo 4.0 Adaptive Router: Delta Sync (unchanged/patch) -> Lazy Context Handle -> JDogo -> JSON passthrough
       // Never convert tools that declared a strict MCP outputSchema into lazy handles/deltas.
@@ -463,6 +489,7 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
           st.routes.schemaProtectedPassthrough++;
         } else {
         const extracted = extractRows(value);
+        tableRows = extracted ? extracted.rows.length : 0;
         if (extracted) {
           const { entry, delta } = st.context.put(
             tool, argsKey, value, extracted.rows, extracted.wrapperKey, original, jsonTokens, pagedArgs,
@@ -498,6 +525,21 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
         }
       }
 
+      if (rec) {
+        if (tableRows < 0) tableRows = jsonTokens >= 1000 ? extractRows(value)?.rows.length ?? 0 : 0;
+        const r: RouteDecision = sentTokens >= jsonTokens ? "json" : route;
+        rec.measured++;
+        rec.jsonTokens += jsonTokens;
+        rec.sentTokens += Math.min(jsonTokens, sentTokens);
+        rec.plainTokens += plainTokens;
+        rec.routes[r] = (rec.routes[r] ?? 0) + 1;
+        if (jsonTokens > rec.maxTokens) { rec.maxTokens = jsonTokens; rec.maxRows = tableRows; }
+      }
+      if (contextHandle && sentTokens < jsonTokens) {
+        st.handleTools.delete(contextHandle);
+        st.handleTools.set(contextHandle, tool);
+        if (st.handleTools.size > 4096) st.handleTools.delete(st.handleTools.keys().next().value as string);
+      }
       if (sentTokens >= jsonTokens) {
         st.routes.json++;
         continue;
@@ -540,7 +582,13 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
     return line;
   } catch {
     return line;
+  } finally {
+    if (rec && st.recorder) st.recorder.write(rec);
   }
+}
+
+function countTokensSafe(s: string): number {
+  try { return countTokens(s); } catch { return Math.ceil(s.length / 4); }
 }
 
 // ------------------------------------------------------------------ what a block holds (rules 3.1, 3.7, 3.8)

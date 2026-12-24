@@ -10,6 +10,9 @@ import {
 import { DEFAULT_ADAPTIVE_LAZY_THRESHOLD_TOKENS, DEFAULT_LAZY_MIN_ROWS, SESSION_ID_RE } from "./context";
 import { runInitCli } from "./init";
 import { runLens } from "./lens";
+import { EndEvent, Recorder, SessionEvent, defaultRecordPath, proxyVersion, serverNameFromCommand } from "./record";
+import { runReport } from "./report";
+import { runDoctor } from "./doctor";
 import { setEncoding } from "./tokens";
 
 const HELP = `JDogo MCP Optimization Proxy
@@ -18,6 +21,8 @@ Usage:
   npx @jdogo/mcp-proxy init --client <claude-desktop|cursor|codex> [options]
   npx @jdogo/mcp-proxy lens --root <folder> [options]   (an MCP server over CSV/TSV/JSON/JSONL files; lens --help)
   npx @jdogo/mcp-proxy unwrap --client <claude-desktop|cursor|codex> [options]
+  npx @jdogo/mcp-proxy report [options]   (what the proxy did, from the usage record; report --help)
+  npx @jdogo/mcp-proxy doctor [options]   (checks the setup and advises from the record; doctor --help)
 
 Options:
   --min-chars <N>                Smallest JSON text to consider (default: 2000)
@@ -45,13 +50,17 @@ Options:
   --context-max-mb <N>           Most disk space for this proxy's own persisted handles in MiB (default: 128)
   --price-per-m <N>              USD per 1M input tokens for Insights savings report (default: 3.00)
   --insights-json <path>         Write structured JDogo Insights JSON telemetry to file on exit
+  --record [path]                Append one line per tool call to a local usage record for \`report\` and
+                                 \`doctor\`: tool names, token counts, routes, check outcomes, no payloads
+                                 (default path: ${defaultRecordPath()})
+  --name <label>                 The server's name in the record (default: taken from the command)
   --                             Command separator (required; child command follows)
 
 Token counts use OpenAI's tokenizers. For other models (Claude, Gemini, ...) they are estimates:
 the savings are real, the exact numbers differ.
 `;
 
-export interface Parsed { config: ProxyConfig; report: boolean; insightsJson?: string; command: string[] }
+export interface Parsed { config: ProxyConfig; report: boolean; insightsJson?: string; record?: string; name?: string; command: string[] }
 
 /** Parses the options; prints help or an error to stderr and returns null when the proxy should not start. */
 export function parseArgs(args: string[], err: (s: string) => void = (s) => process.stderr.write(s)): Parsed | null {
@@ -64,6 +73,8 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
   const cfg = defaultConfig();
   let report = false;
   let insightsJson: string | undefined;
+  let record: string | undefined;
+  let nameOpt: string | undefined;
   const value = (i: number, name: string): [string, number] | null => {
     const a = args[i];
     if (a.includes("=")) return [a.slice(a.indexOf("=") + 1), i];
@@ -127,6 +138,16 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
     } else if (name === "--insights-json") {
       const v = value(i, name); if (!v) return null; i = v[1];
       insightsJson = v[0];
+    } else if (name === "--record") {
+      // the path is optional: a bare --record (followed by another option or by --) uses the default file
+      if (a.includes("=")) record = a.slice(a.indexOf("=") + 1);
+      else if (i + 1 < sep && !args[i + 1].startsWith("--")) record = args[++i];
+      else record = defaultRecordPath();
+      if (!record) { err("Error: Missing value for --record\n"); return null; }
+    } else if (name === "--name") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      if (!/^[\w.@/:+-]{1,80}$/.test(v[0])) { err(`Error: --name must be 1-80 letters, digits or . _ @ / : + -: ${v[0]}\n`); return null; }
+      nameOpt = v[0];
     } else if (name === "--context-dir") {
       const v = value(i, name); if (!v) return null; i = v[1];
       cfg.contextDir = v[0];
@@ -142,7 +163,7 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
     } else if (a === "-h" || a === "--help" || a === "help") { err(HELP); return null; }
     else { err(`Error: Unknown proxy option: ${a}\n${HELP}`); return null; }
   }
-  return { config: cfg, report, insightsJson, command: args.slice(sep + 1) };
+  return { config: cfg, report, insightsJson, record, name: nameOpt, command: args.slice(sep + 1) };
 }
 
 /**
@@ -247,9 +268,37 @@ export function report(st: ProxyState): string {
   return out.join("\n") + "\n";
 }
 
+/** The first line a session writes to the usage record: how the proxy was set up (no command line, no paths). */
+export function startEvent(st: ProxyState): SessionEvent {
+  const c = st.config;
+  return {
+    t: "start", proxy: proxyVersion(), node: process.version, platform: `${process.platform} ${process.arch}`,
+    adaptive: st.adaptiveEnabled, lazyThreshold: c.lazyThresholdTokens, deltaSync: c.deltaSync, dryRun: c.dryRun,
+    mode: c.mode, tokenizer: c.tokenizer, minChars: c.minChars,
+  };
+}
+
+export function endEvent(st: ProxyState): EndEvent {
+  return {
+    t: "end", oversizedFrames: st.oversizedFrames, oversizedBlocks: st.oversizedBlocks, expiredCalls: st.expiredCalls,
+    droppedCalls: st.droppedCalls, cancelledCalls: st.cancelledCalls,
+  };
+}
+
 export function main(args: string[]): void {
   if (args[0] === "lens") {
     process.exitCode = runLens(args.slice(1));
+    return;
+  }
+  if (args[0] === "report") {
+    process.exitCode = runReport(args.slice(1));
+    return;
+  }
+  if (args[0] === "doctor") {
+    runDoctor(args.slice(1)).then((code) => { process.exitCode = code; }, (e) => {
+      process.stderr.write(`doctor failed: ${(e as Error).message}\n`);
+      process.exitCode = 1;
+    });
     return;
   }
   if (args[0] === "init" || args[0] === "unwrap") {
@@ -260,6 +309,10 @@ export function main(args: string[]): void {
   if (!parsed) { process.exitCode = 1; return; }
   setEncoding(parsed.config.tokenizer);
   const st = new ProxyState(parsed.config);
+  if (parsed.record) {
+    st.recorder = new Recorder(parsed.record, st.context.sessionId, parsed.name ?? serverNameFromCommand(parsed.command));
+    st.recorder.write(startEvent(st));
+  }
   const [cmd, ...cmdArgs] = parsed.command;
   const child = spawnServer(cmd, cmdArgs);
   child.on("error", (e) => { process.stderr.write(`McpProxy execution failed: ${e.message}\n`); process.exit(1); });
@@ -310,6 +363,7 @@ export function main(args: string[]): void {
 
   for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => child.kill(sig));
   child.on("close", (code, signal) => {
+    if (st.recorder) st.recorder.write(endEvent(st));
     if (parsed.report) process.stderr.write(report(st));
     if (parsed.insightsJson) {
       try { writeFileSync(parsed.insightsJson, JSON.stringify(insightsSummary(st), null, 2) + "\n", "utf8"); } catch { /* ignore */ }

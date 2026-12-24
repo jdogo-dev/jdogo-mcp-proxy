@@ -8,6 +8,7 @@ import { constants, copyFileSync, existsSync, readFileSync, realpathSync, rename
 import { randomBytes } from "crypto";
 import { homedir } from "os";
 import { dirname, join } from "path";
+import { defaultRecordPath } from "./record";
 
 export type SupportedClient = "claude-desktop" | "cursor" | "codex";
 
@@ -20,6 +21,8 @@ export interface InitOptions {
   report: boolean;
   pkgSpec: string;
   dryRun: boolean;
+  /** 4.3: add --record <path> --name <server key> to each wrapped server, so `report` and `doctor` can tell them apart. */
+  record?: string;
 }
 
 export interface InitResult {
@@ -42,6 +45,8 @@ Options:
   --server <a,b>                          Only wrap/unwrap named server(s) (default: all stdio servers)
   --no-adaptive                           Wrap in 3.2.0 format-only mode (without --adaptive)
   --report                                Include --report in the wrapped proxy arguments
+  --record [path]                         Include --record [path] --name <server> (a local usage record for
+                                          \`report\` and \`doctor\`; default path ${defaultRecordPath()})
   --pkg <spec>                            Package spec for npx (default: this version and up, e.g. @jdogo/mcp-proxy@^4.0.0)
   --dry-run                               Show what would change without writing to disk
 `;
@@ -90,11 +95,17 @@ export function isWrappedEntry(command: string, args: string[], pkgSpec?: string
 export function wrapCommand(
   command: string,
   args: string[],
-  opts: Pick<InitOptions, "adaptive" | "report" | "pkgSpec">,
+  opts: Pick<InitOptions, "adaptive" | "report" | "pkgSpec" | "record">,
+  serverName?: string,
 ): { command: string; args: string[] } {
   const proxyArgs: string[] = ["-y", opts.pkgSpec];
   if (opts.adaptive) proxyArgs.push("--adaptive");
   if (opts.report) proxyArgs.push("--report");
+  if (opts.record) {
+    proxyArgs.push("--record", opts.record);
+    const name = serverName?.replace(/[^\w.@/:+-]/g, "_").slice(0, 80);
+    if (name) proxyArgs.push("--name", name);
+  }
   proxyArgs.push("--", command, ...args);
   return { command: "npx", args: proxyArgs };
 }
@@ -134,7 +145,7 @@ export function transformJsonConfig(
         skipped.push(`${name} (already wrapped)`);
         continue;
       }
-      const wrapped = wrapCommand(cmd, args, opts);
+      const wrapped = wrapCommand(cmd, args, opts, name);
       entry.command = wrapped.command;
       entry.args = wrapped.args;
       changed.push(name);
@@ -402,7 +413,7 @@ export function transformCodexToml(
     const cmd = sec.command.value;
     const args = sec.args ? sec.args.value : [];
     const next = opts.action === "init"
-      ? (isWrappedEntry(cmd, args, opts.pkgSpec) ? null : wrapCommand(cmd, args, opts))
+      ? (isWrappedEntry(cmd, args, opts.pkgSpec) ? null : wrapCommand(cmd, args, opts, sec.name))
       : unwrapCommand(cmd, args, opts.pkgSpec);
     if (!next) { skipped.push(`${sec.name} (${opts.action === "init" ? "already wrapped" : "not wrapped"})`); continue; }
     const commandLine = withComment(`command = ${tomlString(next.command)}`, sec.command.comment);
@@ -500,6 +511,10 @@ export function runInitCli(
       opts.adaptive = false;
     } else if (a === "--report") {
       opts.report = true;
+    } else if (a === "--record" || a.startsWith("--record=")) {
+      if (action !== "init") { err(`Error: --record is an init option\n`); return 1; }
+      opts.record = a.includes("=") ? a.slice(a.indexOf("=") + 1) : i + 1 < args.length && !args[i + 1].startsWith("--") ? args[++i] : defaultRecordPath();
+      if (!opts.record) { err("Error: Missing value for --record\n"); return 1; }
     } else if (a === "--dry-run") {
       opts.dryRun = true;
     } else {

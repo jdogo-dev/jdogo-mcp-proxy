@@ -136,7 +136,8 @@ npx -y @jdogo/mcp-proxy init --client codex             # wrap every stdio serve
 npx -y @jdogo/mcp-proxy unwrap --client codex           # put the original commands back
 ```
 
-`--client` is `claude-desktop`, `cursor` or `codex`; `--file <path>` picks a file directly. `init` saves a
+`--client` is `claude-desktop`, `cursor` or `codex`; `--file <path>` picks a file directly; `--record` also turns on
+the usage record for every wrapped server (see `report` and `doctor` below). `init` saves a
 timestamped backup next to the file, replaces the file in one step, keeps comments and every other setting, and
 skips (saying why) any server it cannot read exactly, such as an inline table. Running it twice changes nothing.
 The wrapped command pins this major version (`@jdogo/mcp-proxy@^4…`), so a cached or older 3.x install, which does
@@ -212,6 +213,82 @@ agent's own tools on the same files:
 the model (7 of 24 first attempts in this test); counting those attempts the Codex gain is 13%. Evidence:
 [round 14](https://github.com/jdogo-dev/jdogo/tree/main/scripts/bench/jdogo_4_0_live/results/rounds).
 
+## Does it help you? `report` and `doctor` (unreleased, planned for 4.3)
+
+Whether the proxy pays off depends on the servers. Format-only JDogo is never more expensive (it rewrites a result
+only when that is cheaper), but adaptive mode can be: on tools that return whole tables it saves a lot, while on
+SQL-style servers, which already return just the rows asked for, the handle plus the model's `jdogo_ctx` questions
+cost about 20% more in our SQLite runs. `report` and `doctor` tell you which case you are in, from your own traffic.
+
+**1. Record.** Recording is off by default. Turn it on per server with `--record`, or for every server at once:
+
+```bash
+npx -y @jdogo/mcp-proxy init --client codex --record   # adds --record and --name <server> to each wrapped server
+npx -y @jdogo/mcp-proxy --adaptive --record --name sqlite -- uvx mcp-server-sqlite --db-path shop.db
+```
+
+The record is one JSON line per tool call in `~/.jdogo/mcp-proxy-record.jsonl` (or `--record <path>`, or
+`$JDOGO_PROXY_RECORD`), a private file (0600, folder 0700) that several proxies can share. It holds the server's
+`--name`, tool names, token counts, the route each result took, `jdogo_ctx` operation names and check outcomes, and
+how the proxy was set up. It never holds arguments, results, query text, handle ids or the server command, and it is
+never sent anywhere. Past 64 MiB the file is moved to `<file>.1` and a new one is started.
+
+**2. Report.** `report` adds the record up per server and per tool:
+
+```bash
+npx -y @jdogo/mcp-proxy report --since 7d            # or --session last, --server sqlite, --json
+```
+
+```text
+Server sqlite: adaptive on, 4 sessions, proxy 4.3.0
+  Tool        Calls  Rewritten  JSON tokens  Sent tokens  Saved  Not exact  jdogo_ctx
+  read_query    240    230/236    1,212,000       71,000  94.1%          0        612
+  list_tables    12      0/0              0            0   0.0%          0          0
+  Total         252    230/236    1,212,000       71,000  94.1%          0        612
+  jdogo_ctx answers: 548 passed, 0 mismatch, 6 incomplete, 41 not checked, 17 without a check
+  With jdogo_ctx calls and answers counted (611,300 tokens): 682,300 tokens sent for 1,212,000 as JSON (43.7% saved)
+  Adaptive: 230 handles, 0 deltas, 612 jdogo_ctx calls (2.7 per handle)
+    682,300 tokens with adaptive mode against 578,000 with format-only JDogo (+18.0%) over 864 calls: adaptive mode cost more
+```
+
+(Numbers for illustration.) *Rewritten* counts the JSON results JDogo made smaller out of those the proxy measured
+(text of at least `--min-chars`); every rewritten result reads back to exactly the original values. *Not exact* counts
+the JSON results left unchanged because they would not have. The `jdogo_ctx` outcomes are those of each answer's
+independent check: `passed`, `mismatch` (the recount disagreed), `incomplete` (the input was a page or had unreadable
+rows), `not checked`.
+
+The adaptive line compares what adaptive mode sent (handles, deltas, and every `jdogo_ctx` call and answer) with what
+format-only JDogo would have sent for the same results. It is judged after 20 calls and 10,000 tokens; within ±5% it
+counts as even. What the proxy cannot see is the model's side: each `jdogo_ctx` question is also a model turn that
+re-reads the conversation, so the real cost of adaptive mode is somewhat higher than this line shows.
+
+**3. Doctor.** `doctor` checks the setup and turns the report into advice:
+
+```bash
+npx -y @jdogo/mcp-proxy doctor                  # every Claude Desktop, Cursor and Codex config it finds
+npx -y @jdogo/mcp-proxy doctor --client codex --start   # also start each server and list its tools
+```
+
+```text
+Advice from recorded traffic
+  warn   Turn adaptive mode off for sqlite: it cost 18.0% more tokens than format-only JDogo over 864 calls (230 handles, 612 jdogo_ctx calls).
+         -> Remove --adaptive from sqlite's proxy options (or raise --lazy-threshold so only bigger tables become handles).
+  info   Try --adaptive for memory: 31 results were tables of at least 4,000 tokens (largest 22,410). ...
+  info   The proxy changed nothing on git over 88 calls: its results are plain text or shorter than --min-chars (2,000 characters).
+```
+
+| Check | What it looks at |
+|---|---|
+| Node | 18 or newer (18 warns: past its end of life) |
+| Configs | Which stdio servers run through the proxy; a missing or older-major version pin (`@jdogo/mcp-proxy@^4…`); `--session-id` without `--context-dir`; recorded servers that share a name |
+| Memory | `lens --max-memory-mb` against Node's heap limit and the machine's memory |
+| Context folders | `--context-dir` exists, is a folder and is private |
+| Servers (`--start`) | Each server starts, answers `initialize` and `tools/list` (time, name, tool count), and is stopped again; `doctor --start -- <command>` checks one command |
+| Record | Present, private, how recent; then the advice: adaptive on or off per server, servers the proxy does nothing for, `jdogo_ctx` mismatches (an error: please report them), incomplete answers, results over `--max-block-chars`, late or dropped calls, dry runs |
+
+`doctor` reads local files only and starts servers only with `--start`; environment values from a config are never
+printed. Both commands take `--json`. `doctor` exits with 1 when a check finds an error.
+
 ---
 
 ## Safety guarantees
@@ -238,6 +315,8 @@ the model (7 of 24 first attempts in this test); counting those attempts the Cod
 | `--no-session-note` | off | Skip adding the one-line JDogo note to server `instructions` |
 | `--max-frame-bytes <N>` | `8388608` | Pass larger JSON-RPC frames through unparsed |
 | `--max-block-chars <N>` | `1000000` | Skip rewriting larger text blocks |
+| `--record [path]` | off | Append one line per tool call to a local usage record for `report` and `doctor` (counts only, no payloads; default `~/.jdogo/mcp-proxy-record.jsonl`) |
+| `--name <label>` | from the command | The server's name in the record |
 
 ---
 
