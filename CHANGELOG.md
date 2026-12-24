@@ -2,7 +2,7 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
-## Unreleased
+## 4.2.0 - 2026-12-24
 
 Query results never call an incomplete or wrong answer verified, and `lens` opens files bigger than memory. Needs `jdogo` 3.0.3 (exact sums); the dependency is now `^3.0.3`.
 
