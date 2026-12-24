@@ -4,8 +4,9 @@
 // (scripts/vendor-tokenizer.js), so an install fetches about 3.4 MB instead of the whole 22 MB package.
 import type { Tiktoken as TiktokenType, TiktokenBPE } from "js-tiktoken/lite";
 const { Tiktoken } = require("./vendor/js-tiktoken/lite.cjs") as { Tiktoken: typeof TiktokenType };
-const o200k_base = require("./vendor/js-tiktoken/o200k_base.cjs") as TiktokenBPE;
-const cl100k_base = require("./vendor/js-tiktoken/cl100k_base.cjs") as TiktokenBPE;
+// the encodings (about 13 MB in memory) load on first use: a lens over files streamed from disk never needs them
+const ranks = (encoding: string): TiktokenBPE =>
+  require(encoding === "cl100k_base" ? "./vendor/js-tiktoken/cl100k_base.cjs" : "./vendor/js-tiktoken/o200k_base.cjs") as TiktokenBPE;
 
 let name = "o200k_base";
 let enc: TiktokenType | undefined;
@@ -19,6 +20,6 @@ export function setEncoding(encoding: string): void {
 
 export function countTokens(text: string): number {
   if (!text) return 0;
-  enc ??= new Tiktoken(name === "cl100k_base" ? cl100k_base : o200k_base);
+  enc ??= new Tiktoken(ranks(name));
   return enc.encode(text).length;
 }

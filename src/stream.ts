@@ -4,8 +4,9 @@
 import { closeSync, fstatSync, openSync, readSync, statSync } from "fs";
 import { encode } from "jdogo";
 import { runCompute, verifyResult } from "jdogo/compute";
+import { DistinctAccumulator, ExactTotal, GroupAccumulator, GroupSpec, UngroupableError, computeRows, groupSpec, parses, pickGroups } from "./aggregate";
 import { encodeVerbatim } from "jdogo/prompt";
-import { VirtualToolResult, WHOLE_TEXT, exactInteger, incompleteReasons, normalizeQueryExpr, qualifyVerification, queryRows } from "./context";
+import { VirtualToolResult, incompleteReasons, normalizeQueryExpr, qualifyVerification, queryRows } from "./context";
 import { ColumnKind, ColumnKinds, estimateOneRowBytes, longNote, parseDelimited, quoteLongNumbers, typeRow, uniqueColumns, EXACT_DIGITS } from "./table";
 
 export type StreamKind = "csv" | "tsv" | "jsonl";
@@ -280,7 +281,7 @@ export function indexTable(path: string, kind: StreamKind, opts: IndexOptions): 
 }
 
 /** Rows from..to (exclusive), read from the file. Throws if the file changed since it was indexed. */
-export function readRows(t: StreamedTable, from: number, to: number): Record<string, unknown>[] {
+export function readRows(t: StreamedTable, from: number, to: number, cols?: string[]): Record<string, unknown>[] {
   from = Math.max(0, from);
   to = Math.min(t.rowCount, to);
   if (to <= from) return [];
@@ -308,23 +309,41 @@ export function readRows(t: StreamedTable, from: number, to: number): Record<str
     for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const r = parseJsonLine(line).row;
-      if (r) rows.push(r);
+      if (!r) continue;
+      if (cols) {
+        const o: Record<string, unknown> = {};
+        for (const k of cols) if (k in r) o[k] = r[k];
+        rows.push(o);
+      } else rows.push(r);
     }
   } else {
-    rows = parseDelimited(text, t.kind === "tsv" ? "\t" : ",").map((r) => typeRow(t.columns, t.kinds!, r));
+    const table = parseDelimited(text, t.kind === "tsv" ? "\t" : ",");
+    if (cols) {
+      // only the columns asked for, typed as the whole file's columns are
+      const ks = cols.map((c) => t.columns.indexOf(c)).filter((k) => k >= 0);
+      const kinds = t.kinds!;
+      rows = table.map((r) => {
+        const o: Record<string, unknown> = {};
+        for (const k of ks) {
+          const v = r[k];
+          o[t.columns[k]] = v === undefined || v === "" ? null : kinds[k] === "num" ? Number(v) : kinds[k] === "bool" ? v === "true" : v;
+        }
+        return o;
+      });
+    } else rows = table.map((r) => typeRow(t.columns, t.kinds!, r));
   }
   if (rows.length !== to - from) throw new Error(`${t.path} changed since it was opened; open it again with lens_open`);
   return rows;
 }
 
 /** Rows from..to in runs of at most about maxBytes of file each (a single longer row is one run). */
-export function* rowBatches(t: StreamedTable, from: number, to: number, maxBytes: number): Generator<{ start: number; rows: Record<string, unknown>[] }> {
+export function* rowBatches(t: StreamedTable, from: number, to: number, maxBytes: number, cols?: string[]): Generator<{ start: number; rows: Record<string, unknown>[] }> {
   to = Math.min(t.rowCount, to);
   let j = Math.max(0, from);
   while (j < to) {
     let k = j + 1;
     while (k < to && t.offsets[k + 1] - t.offsets[j] <= maxBytes) k++;
-    yield { start: j, rows: readRows(t, j, k) };
+    yield { start: j, rows: readRows(t, j, k, cols) };
     j = k;
   }
 }
@@ -402,65 +421,114 @@ function simpleAggregate(expr: string): { agg: string; col?: string; where?: str
   return { agg, col: m[2], where: m[3] };
 }
 
+/**
+ * Most rows in one part of a streamed query. Small parts die young: measured on 500,000 rows, 10,000-row parts were
+ * faster than 50,000-row ones and kept the process about 35 MB smaller (less garbage reaches the old generation).
+ */
+const PART_ROWS = 10_000;
+/** Groups a part sends through runCompute one by one (each checked); past this a part is added up in one pass. */
+const GROUPS_CHECKED = 1000;
+
+/** The rows of a streamed table in parts of at most PART_ROWS rows and about a quarter of the work memory. */
+function* parts(t: StreamedTable, c: StreamOpContext, cols: string[] | null): Generator<{ start: number; rows: Record<string, unknown>[] }> {
+  const budget = Math.max(64 * 1024, Math.floor(c.workBytes / 4));
+  let chunk: Record<string, unknown>[] = [];
+  let bytes = 0, start = 0, idx = 0;
+  for (const b of rowBatches(t, 0, t.rowCount, c.readBytes, cols ?? undefined)) {
+    for (const r of b.rows) {
+      const pb = estimateOneRowBytes(r);
+      if (chunk.length && (bytes + pb > budget || chunk.length >= PART_ROWS)) {
+        yield { start, rows: chunk };
+        chunk = [];
+        bytes = 0;
+        start = idx;
+      }
+      chunk.push(r);
+      bytes += pb;
+      idx++;
+    }
+  }
+  if (chunk.length) yield { start, rows: chunk };
+}
+
 function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string, unknown>): VirtualToolResult {
   const rawExpr = typeof args.expr === "string" ? args.expr.trim() : "";
   if (!rawExpr) return { isError: true, text: `Missing required parameter "expr" for jdogo_query.` };
   const normalized = normalizeQueryExpr(rawExpr);
   const cols = referencedColumns(t.columns, `${rawExpr} ${normalized}`);
   const all = cols.length === t.columns.length;
+  const expr = parses(rawExpr) || !parses(normalized) ? rawExpr : normalized;
+
+  // 1. count / sum / avg / min / max, count distinct and group by: one pass over the file in parts, at any size
+  try {
+    const simple = simpleAggregate(expr);
+    if (simple) return streamedAggregate(t, c, expr, simple, all ? null : cols);
+    if (DistinctAccumulator.matches(expr)) return streamedDistinct(t, c, expr, all ? null : cols);
+    const spec = groupSpec(expr);
+    if (spec) {
+      const r = streamedGroupBy(t, c, expr, spec, all ? null : cols);
+      if (r) return r;
+    }
+  } catch (e) {
+    return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${(e as Error).message}` };
+  }
+
+  // 2. anything else (median, ratio, group by several columns): the columns the query names, for every row, when they
+  //    fit in the work memory: the same answer as an in-memory handle
   const project = (r: Record<string, unknown>) => {
     const o: Record<string, unknown> = {};
     for (const k of all ? Object.keys(r) : cols) if (k in r) o[k] = detach(r[k]);
     return o;
   };
-
-  // 1. the columns the query names, for every row, when they fit: the same answer as an in-memory handle
-  let projectedBytes = 0;
+  const budget = c.workBytes;
   if (t.rowCount <= COMPUTE_MAX_ROWS) {
     const rows: Record<string, unknown>[] = [];
-    let fits = true;
-    outer: for (const b of rowBatches(t, 0, t.rowCount, c.readBytes)) {
+    let fits = true, projectedBytes = 0;
+    outer: for (const b of rowBatches(t, 0, t.rowCount, c.readBytes, all ? undefined : cols)) {
       for (const r of b.rows) {
         const p = project(r);
         projectedBytes += estimateOneRowBytes(p);
-        if (projectedBytes > c.workBytes) { fits = false; break outer; }
+        if (projectedBytes > budget) { fits = false; break outer; }
         rows.push(p);
       }
     }
     if (fits) return queryRows({ handle: c.handle, version: 1, tool: c.tool, incomplete: t.incomplete }, rows, args);
   }
-
-  // 2. count / sum / avg / min / max [where ...]: computed over runs of rows that fit, then combined
-  const simple = simpleAggregate(rawExpr) ?? simpleAggregate(normalized);
-  if (!simple) {
-    const sample = readRows(t, 0, Math.min(t.rowCount, 200)).map(project);
-    const probe = runCompute(normalized, sample);
-    if (!probe.ok && probe.error && !/tie|non-numeric/i.test(probe.error)) {
-      return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${probe.error}` };
-    }
-    const why = t.rowCount > COMPUTE_MAX_ROWS
-      ? `the file has ${t.rowCount} rows, more than the ${COMPUTE_MAX_ROWS} one query can hold at once`
-      : `the columns it uses (${cols.join(", ") || "none"}) need more than ${c.workBytes} bytes in memory, half of --max-memory-mb`;
-    return {
-      isError: true,
-      text: `jdogo_query on ${c.handle}: "${rawExpr}" needs all its rows in memory at once, and ${why}. ` +
-        `This file is streamed from disk: count, sum, avg, min and max (with where) work at any size; ` +
-        `group by, count distinct and median need a larger --max-memory-mb.`,
-    };
+  const sample = readRows(t, 0, Math.min(t.rowCount, 200)).map(project);
+  const probe = computeRows(normalized, sample);
+  if (!probe.ok && probe.error && !/tie|non-numeric/i.test(probe.error)) {
+    return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${probe.error}` };
   }
-  const expr = simpleAggregate(rawExpr) ? rawExpr : normalized;
+  const why = t.rowCount > COMPUTE_MAX_ROWS
+    ? `the file has ${t.rowCount} rows, more than the ${COMPUTE_MAX_ROWS} one query can hold at once`
+    : `the columns it uses (${cols.join(", ") || "none"}) need more than ${budget} bytes in memory, half of --max-memory-mb`;
+  return {
+    isError: true,
+    text: `jdogo_query on ${c.handle}: "${rawExpr}" needs all its rows in memory at once, and ${why}. ` +
+      `This file is streamed from disk: count, sum, avg, min, max, count distinct and group by (one column, with ` +
+      `count, sum or avg), each with where, work at any size; median, ratio and group by several columns need a larger --max-memory-mb.`,
+  };
+}
+
+/** The end of every streamed answer: incomplete input never "passed". */
+function finish(t: StreamedTable, verified: string, extra: string[], payload: Record<string, unknown>, chunks: number): VirtualToolResult {
+  const reasons = incompleteReasons({ incomplete: t.incomplete });
+  reasons.push(...extra);
+  verified = qualifyVerification(verified, reasons);
+  const out = { ...payload, total_rows: t.rowCount, complete: reasons.length === 0, verified, streamed: `read from disk in ${chunks} part${chunks === 1 ? "" : "s"}` };
+  return { text: JSON.stringify(out), verified: verified === "passed" };
+}
+
+function streamedAggregate(
+  t: StreamedTable, c: StreamOpContext, expr: string, simple: { agg: string; col?: string; where?: string }, cols: string[] | null,
+): VirtualToolResult {
   const { agg, col, where } = simple;
   const withWhere = (head: string, extra?: string) => {
     const cond = [where && extra ? `(${where})` : where, extra].filter(Boolean).join(" and ");
     return cond ? `${head} where ${cond}` : head;
   };
-  // whole-number part totals add exactly (BigInt); once a part is fractional the rest adds as floats
-  let total = 0, exact = 0n, n = 0, matched = 0, chunks = 0, skipped = 0, integral = true;
-  const addPart = (v: unknown) => {
-    if (typeof v === "string" && WHOLE_TEXT.test(v)) exact += BigInt(v);
-    else if (typeof v === "number" && Number.isSafeInteger(v)) exact += BigInt(v);
-    else { integral = false; total += Number(v); }
-  };
+  const total = new ExactTotal();
+  let n = 0, matched = 0, chunks = 0, skipped = 0;
   let best: number | string | null = null;
   let verified = "passed";
   const run = (e: string, rows: Record<string, unknown>[]) => {
@@ -487,18 +555,17 @@ function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string
     const r = runCompute(e, rows);
     return !r.ok && r.error && /non-numeric/i.test(r.error) ? numericOnly(rows) : rows;
   };
-  const flush = (rows: Record<string, unknown>[]) => {
-    if (!rows.length) return;
+  for (const { rows } of parts(t, c, cols)) {
     chunks++;
     if (agg === "count") {
       const r = run(withWhere("count"), rows);
-      addPart(r.value);
+      total.add(r.value as number);
       matched += r.value as number;
     } else if (agg === "sum" || agg === "avg") {
       const e = withWhere(`sum(${col})`);
       const rs = aggregate(e, rows);
       const r = run(e, rs);
-      addPart(r.value);
+      total.add(r.value as number | string);
       matched += r.matched_rows ?? 0;
       if (agg === "avg") n += run(withWhere("count", `${col} is not null`), rs).value as number;
     } else {
@@ -511,41 +578,60 @@ function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string
         if (best === null || (agg === "min" ? v < best : v > best)) best = v;
       }
     }
-  };
-  try {
-    let chunk: Record<string, unknown>[] = [];
-    let bytes = 0;
-    for (const b of rowBatches(t, 0, t.rowCount, c.readBytes)) {
-      for (const r of b.rows) {
-        const p = project(r);
-        const pb = estimateOneRowBytes(p);
-        if (chunk.length && (bytes + pb > c.workBytes || chunk.length >= COMPUTE_MAX_ROWS)) {
-          flush(chunk);
-          chunk = [];
-          bytes = 0;
-        }
-        chunk.push(p);
-        bytes += pb;
-      }
-    }
-    flush(chunk);
-  } catch (e) {
-    return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${(e as Error).message}` };
   }
-  const sum = integral ? exactInteger(exact) : total + Number(exact);
-  const value = agg === "count" || agg === "sum" ? sum : agg === "avg" ? (n ? Number(sum) / n : null) : best;
-  if (verified === "passed" && (agg === "sum" || agg === "avg") && !integral && chunks > 1) {
-    verified = `not checked: summed in ${chunks} parts (a total of fractions can differ in the last digit from one pass)`;
+  const value = agg === "count" || agg === "sum" ? total.sum() : agg === "avg" ? total.avg(n) : best;
+  if (verified === "passed" && (agg === "sum" || agg === "avg") && !total.exact && chunks > 1) {
+    verified = `not checked: summed in ${chunks} parts (a total of values below 1e-40 can differ in the last digit from one pass)`;
   }
-  // values left out, or lines skipped when the file was indexed, make the answer incomplete: never "passed"
-  const reasons = incompleteReasons({ incomplete: t.incomplete });
-  if (skipped) reasons.push(skipped === 1 ? "1 value is not a number and was left out" : `${skipped} values are not numbers and were left out`);
-  verified = qualifyVerification(verified, reasons);
-  const payload = {
+  const extra: string[] = [];
+  if (skipped) extra.push(skipped === 1 ? "1 value is not a number and was left out" : `${skipped} values are not numbers and were left out`);
+  return finish(t, verified, extra, {
     handle: c.handle, version: 1, expr, value, matched_rows: matched, ...(skipped ? { skipped_non_numeric: skipped } : {}),
-    total_rows: t.rowCount, complete: reasons.length === 0, verified, streamed: `read from disk in ${chunks} part${chunks === 1 ? "" : "s"}`,
-  };
-  return { text: JSON.stringify(payload), verified: verified === "passed" };
+  }, chunks);
+}
+
+function streamedDistinct(t: StreamedTable, c: StreamOpContext, expr: string, cols: string[] | null): VirtualToolResult {
+  // a distinct value costs about its text twice over plus a Set slot: at most half the work memory of them
+  const acc = new DistinctAccumulator(expr, Math.max(1000, Math.floor(c.workBytes / 2 / 96)));
+  let chunks = 0;
+  for (const { rows } of parts(t, c, cols)) {
+    chunks++;
+    acc.add(rows);
+  }
+  return finish(t, acc.verified, [], { handle: c.handle, version: 1, expr, value: acc.seen.size, matched_rows: acc.matched }, chunks);
+}
+
+/** A group-by over the file in parts; null when the rows cannot be split by group (a list in the group column). */
+function streamedGroupBy(t: StreamedTable, c: StreamOpContext, expr: string, spec: GroupSpec, cols: string[] | null): VirtualToolResult | null {
+  const acc = new GroupAccumulator(spec, Math.max(1000, Math.floor(c.workBytes / 2 / 256)), GROUPS_CHECKED, true);
+  const countExpr = spec.where ? `count where ${spec.where}` : "count";
+  let chunks = 0, matched = 0;
+  try {
+    for (const { start, rows } of parts(t, c, cols)) {
+      chunks++;
+      acc.add(rows, start, detach);
+      matched += spec.where ? (runCompute(countExpr, rows).value as number) : rows.length;
+    }
+  } catch (e) {
+    if (e instanceof UngroupableError) return null;
+    throw e;
+  }
+  const scores = acc.scores();
+  const picked = pickGroups(spec, scores);
+  const sign = spec.order === "bottom" && !spec.rankAll ? 1 : -1;
+  const listed = [...scores].sort((a, b) => (sign * a.value - sign * b.value) || (a.first - b.first)).slice(0, 10).map((s) => ({ group: s.group, value: s.value }));
+  if ("error" in picked) {
+    // as in memory: a tie where the answer cuts lists the leaders and the tied groups instead of picking one
+    return finish(t, "not checked: group-by-tie", [], {
+      handle: c.handle, version: 1, expr, value: [...picked.leaders, ...picked.tied], leaders: picked.leaders, tied: true,
+      tied_groups: picked.tied, tie: picked.error, groups: listed, total_groups: scores.length, matched_rows: matched,
+    }, chunks);
+  }
+  let verified = acc.verified;
+  if (verified === "passed" && !acc.exact() && chunks > 1) verified = `not checked: summed in ${chunks} parts`;
+  return finish(t, verified, [], {
+    handle: c.handle, version: 1, expr, value: picked.value, groups: listed, total_groups: scores.length, matched_rows: matched,
+  }, chunks);
 }
 
 /** jdogo_ctx (or a jdogo_<op> tool) on a streamed handle. Release is the caller's: it owns the store. */

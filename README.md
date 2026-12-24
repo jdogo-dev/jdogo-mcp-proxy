@@ -178,8 +178,9 @@ only files under the `--root` folders (no `..`, no absolute paths outside them, 
 | `--max-memory-mb <N>` | `512` | Memory for open files; the least recently used close first. A CSV, TSV or JSONL file that does not fit is read from disk (below) |
 | `--context-dir <path>` | none | Keep handles on disk; with `--session-id <id>` they survive a restart |
 
-**Files bigger than `--max-memory-mb` (unreleased, planned for 4.2).** A CSV, TSV or JSONL file that does not fit in
-memory (on disk, or once parsed) is opened as a streamed handle: one pass over the file records where each row starts
+**Files bigger than `--max-memory-mb` (since 4.2).** A CSV, TSV or JSONL file that does not fit in memory (on disk,
+or once parsed: its size plus five times the estimate of its rows, which is what an in-memory handle peaks at, judged
+from its first MiB before the file is read whole) is opened as a streamed handle: one pass over the file records where each row starts
 and the type of each column, and only that index stays in memory (8 bytes a row). The handle card says `streamed`.
 Every row reads back exactly as an in-memory handle has it: the same column types, long numbers kept as text, repeated
 headers renamed.
@@ -189,11 +190,12 @@ headers renamed.
 | `slice`, `snapshot` | Reads only the rows asked for |
 | `lookup` | One pass over the file, a run of rows at a time |
 | `describe` | From the index, no pass |
-| `query` | When the columns the expression names fit in half of `--max-memory-mb` (and the file has at most 1,000,000 rows), they are read in one pass and the query runs as in memory, group by included. Otherwise `count`, `sum`, `avg`, `min` and `max` (with `where`) run over runs of rows that fit and are added up; the other queries return an error naming the limit |
+| `query` | `count`, `sum`, `avg`, `min`, `max`, `count distinct` and `group by` one column (with `count`, `sum` or `avg`, `top`/`bottom`/`rank`/`having`), each with `where`, run in one pass over the file, 10,000 rows at a time, at any size: each part goes through the same evaluator and its independent recount, and the parts add up exactly. Other queries (`median`, `ratio`, group by several columns) run as in memory when the columns they name fit in half of `--max-memory-mb` and the file has at most 1,000,000 rows, and otherwise return an error naming the limit |
 | `diff` | Not available: it needs two versions of every row in memory |
 
-A sum or average of fractions added up in several runs can differ from a single pass in the last digit; the result
-then says `verified: "not checked: ..."`. A JSON file (one array) cannot be read row by row: one bigger than the memory
+Totals of parts are added as exact decimals, so a streamed `sum` or `avg` is the value one pass gives and is checked
+(`verified: "passed"`). A group-by with more than 1,000 groups in a part is added up in one pass instead of group by
+group and says `verified: "not checked: ..."`. A JSON file (one array) cannot be read row by row: one bigger than the memory
 limit is refused with a hint to save it as JSONL. A streamed handle is not written to `--context-dir`; open the file
 again after a restart, or after it changes (a handle whose file changed refuses to read it).
 

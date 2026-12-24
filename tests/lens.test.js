@@ -281,11 +281,27 @@ console.log("✓ lens 4.1.2: exact totals, values kept as text added exactly, ou
       assert.strictEqual(a.skipped_non_numeric, b.skipped_non_numeric, expr); // text cells skipped as in memory
       assert.strictEqual(a.total_rows, 30000);
       assert.ok(/read from disk in \d+ parts/.test(a.streamed) && a.streamed !== "read from disk in 1 part", a.streamed);
-      if (!/^(avg|sum)/.test(expr)) assert.strictEqual(a.verified, "passed", expr);
+      // sums and averages of decimals add up exactly across parts too, so every answer is checked (4.3)
+      if (!/\(note\)/.test(expr)) assert.strictEqual(a.verified, "passed", expr);
+      else assert.ok(/^incomplete: \d+ values are not numbers/.test(a.verified), `${expr}: ${a.verified} ${JSON.stringify(b)}`);
     }
-    // a query that needs all its rows at once and does not fit: an error that names the limit
-    const gb = streamed.call("jdogo_ctx", { handle: sh, op: "query", expr: "top group by region with count" });
-    assert.ok(gb.isError && /--max-memory-mb/.test(gb.text) && /group by/.test(gb.text), gb.text);
+    // group by and count distinct also stream (4.3): one pass in parts, each group of each part recounted
+    for (const expr of ['top group by region with sum(amount)', 'rank group by region with avg(price) where flag = true', "bottom 2 group by a_2 with sum(id)",
+      "group by region with sum(amount) having > 3000000", "count distinct(zip)", 'count distinct(region) where amount > 900', "sum(price) by region"]) {
+      const [a, b] = both({ op: "query", expr }).map((r) => { assert.ok(!r.isError, r.text); return JSON.parse(r.text); });
+      assert.deepStrictEqual(a.value, b.value, expr);
+      assert.strictEqual(a.verified, "passed", `${expr}: ${a.verified}`);
+      assert.strictEqual(b.verified, "passed", `${expr} (in memory): ${b.verified}`);
+      assert.ok(/read from disk in \d+ parts/.test(a.streamed) && a.streamed !== "read from disk in 1 part", a.streamed);
+      if (b.groups) assert.deepStrictEqual(a.groups, b.groups, expr);
+      if (b.total_groups !== undefined) assert.strictEqual(a.total_groups, b.total_groups, expr);
+      assert.strictEqual(a.matched_rows, b.matched_rows, expr);
+    }
+    // a tie where the answer cuts: both list the tied groups instead of picking one
+    const [gs, gm] = both({ op: "query", expr: "top group by region with count" }).map((r) => JSON.parse(r.text));
+    assert.strictEqual(gs.tied, true);
+    assert.strictEqual(gs.verified, "not checked: group-by-tie");
+    assert.deepStrictEqual(gs.value.map(String).sort(), gm.value.map(String).sort());
     const typo = streamed.call("jdogo_ctx", { handle: sh, op: "query", expr: "median(amount) whre x" });
     assert.ok(typo.isError && /jdogo_query error/.test(typo.text), typo.text);
     // diff cannot stream
@@ -313,7 +329,9 @@ console.log("✓ lens 4.1.2: exact totals, values kept as text added exactly, ou
       const a = streamed.call("jdogo_ctx", { handle: ws, op: "query", expr });
       const b = inMemory.call("jdogo_ctx", { handle: wm, op: "query", expr });
       assert.ok(!a.isError, a.text);
-      assert.strictEqual(strip(a.text), strip(b.text), expr);
+      // group by and count distinct stream in parts (4.3): the same answer, without the in-memory row_refs
+      const bare = (text) => { const o = JSON.parse(strip(text)); delete o.row_refs; delete o.row_refs_total; delete o.streamed; return o; };
+      assert.deepStrictEqual(bare(a.text), bare(b.text), expr);
     }
 
     // JSONL: blank and broken lines, CRLF, nested objects, keys missing from some rows, long numbers
@@ -363,8 +381,16 @@ console.log("✓ lens 4.1.2: exact totals, values kept as text added exactly, ou
     const sum = JSON.parse(roomy.call("jdogo_ctx", { handle: mh2, op: "query", expr: "sum(k)" }).text);
     assert.strictEqual(sum.value, 4.5 * 1_050_000);
     assert.strictEqual(sum.verified, "passed"); // whole numbers add up exactly in any order
-    const top = roomy.call("jdogo_ctx", { handle: mh2, op: "query", expr: "top group by k with count" });
-    assert.ok(top.isError && /1000000/.test(top.text), top.text);
+    // group by and count distinct over more rows than one query holds (4.3)
+    const top = JSON.parse(roomy.call("jdogo_ctx", { handle: mh2, op: "query", expr: "rank group by k with count where k != 4" }).text);
+    assert.deepStrictEqual(top.value, ["0", "1", "2", "3", "5", "6", "7", "8", "9"].map(Number));
+    assert.strictEqual(top.groups[0].value, 105000);
+    assert.strictEqual(top.verified, "passed");
+    const dist = JSON.parse(roomy.call("jdogo_ctx", { handle: mh2, op: "query", expr: "count distinct(k)" }).text);
+    assert.strictEqual(dist.value, 10);
+    assert.strictEqual(dist.verified, "passed");
+    const med = roomy.call("jdogo_ctx", { handle: mh2, op: "query", expr: "median(k)" });
+    assert.ok(med.isError && /1000000/.test(med.text) && /median/.test(med.text), med.text);
 
     // too many rows to index within the limit, a JSON file too big to stream: clear errors
     const tiny = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 64 * 1024 });
@@ -473,3 +499,79 @@ console.log("✓ lens 4.2: CSV/JSONL above --max-memory-mb streamed from disk, s
   }
 }
 console.log("✓ lens 4.2: a 50 MB file answered over stdio with a 40 MB JS heap and --max-memory-mb 8");
+
+// ---- 4.3: large files measured (scripts/benchmark-lens-large.js) and what that found
+{
+  const { queryRows } = require("../dist/context");
+  const { ExactTotal } = require("../dist/aggregate");
+  const { runCompute } = require("jdogo/compute");
+
+  // min and max over more rows than jdogo/compute can spread onto the stack (it overflowed at about 125,000 values)
+  const rows = Array.from({ length: 200000 }, (_, i) => ({ id: i + 1, v: (i * 7919) % 100003, t: i === 150000 ? "zz" : "a" }));
+  const q = (expr) => JSON.parse(queryRows({ handle: "ctx_x", version: 1, tool: "t" }, rows, { expr }).text);
+  const mx = q("max(v)");
+  assert.strictEqual(mx.value, 100002);
+  assert.strictEqual(mx.verified, "passed");
+  assert.strictEqual(mx.row_refs_total, 1000); // the rows the (absent) where clause matches, as in one call
+  assert.deepStrictEqual(mx.row_refs.slice(0, 3), [1, 2, 3]); // ids, not part offsets
+  const mn = q("min(v) where id > 150000");
+  assert.strictEqual(mn.value, Math.min(...rows.slice(150000, 160000).map((r) => r.v), ...rows.slice(160000).map((r) => r.v)));
+  assert.strictEqual(mn.matched_rows, 50000);
+  assert.deepStrictEqual(mn.row_refs.slice(0, 2), [150001, 150002]);
+  assert.strictEqual(q("max(t)").value, "zz");
+
+  // totals of parts add up to the one-pass total exactly (decimals and integers past 2^53 alike)
+  const vals = Array.from({ length: 30000 }, (_, i) => ((i * 37) % 1000) / 100 + 0.01);
+  const total = new ExactTotal();
+  for (let i = 0; i < vals.length; i += 7000) total.add(runCompute("sum(v)", vals.slice(i, i + 7000).map((v) => ({ v }))).value);
+  const one = runCompute("sum(v)", vals.map((v) => ({ v })));
+  assert.strictEqual(total.sum(), one.value);
+  assert.strictEqual(total.avg(vals.length), runCompute("avg(v)", vals.map((v) => ({ v }))).value);
+  const big = new ExactTotal();
+  big.add(9007199254740993n.toString());
+  big.add(1);
+  assert.strictEqual(big.sum(), 9007199254740994); // a double holds it: a number, as exactSum gives
+  big.add(1);
+  assert.strictEqual(big.sum(), "9007199254740995"); // it does not: the digits
+
+  const MB = 1024 * 1024;
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-43-")));
+  try {
+    // a file under --max-memory-mb whose rows would not fit once parsed goes to disk without being read whole
+    const lines = ["id,grp,amount,city"];
+    for (let i = 0; i < 120000; i++) lines.push(`${i},g${i % 3000},${(i % 977) / 4},c${i % 7}`);
+    fs.writeFileSync(path.join(dir, "mid.csv"), lines.join("\n") + "\n");
+    const size = fs.statSync(path.join(dir, "mid.csv")).size;
+    const lens = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: Math.ceil((size * 2) / MB) * MB });
+    const realRead = fs.readFileSync;
+    let readWhole = 0;
+    fs.readFileSync = function (p, ...rest) { if (String(p).endsWith("mid.csv")) readWhole++; return realRead.call(this, p, ...rest); };
+    let opened;
+    try { opened = lens.call("lens_open", { path: "mid.csv" }); } finally { fs.readFileSync = realRead; }
+    assert.ok(!opened.isError && /rows=120000 streamed/.test(opened.text) && /once parsed/.test(opened.text), opened.text);
+    assert.strictEqual(readWhole, 0, "the file was read whole before it was streamed");
+    const h = opened.text.match(/ctx_[0-9a-f]{16}/)[0];
+
+    // a group-by with more groups in a part than are recounted one by one: added up in one pass, the where clause still
+    // read by jdogo/compute, never "passed"; the answer is the in-memory one
+    const roomy = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 512 * MB });
+    const mh = roomy.call("lens_open", { path: "mid.csv" }).text.match(/ctx_[0-9a-f]{16}/)[0];
+    assert.ok(!roomy.isStreamed(mh));
+    for (const expr of ['top 5 group by grp with sum(amount) where city != "c3" and id >= 100', "bottom 3 group by grp with avg(id)", "rank group by city with count where amount > 100"]) {
+      const a = JSON.parse(lens.call("jdogo_ctx", { op: "query", handle: h, expr }).text);
+      const b = JSON.parse(roomy.call("jdogo_ctx", { op: "query", handle: mh, expr }).text);
+      assert.deepStrictEqual(a.value, b.value, expr);
+      assert.strictEqual(a.matched_rows, b.matched_rows, expr);
+      assert.strictEqual(a.total_groups, b.total_groups, expr);
+      if (/grp/.test(expr)) assert.ok(/^not checked: more than 1000 groups/.test(a.verified), a.verified);
+      else assert.strictEqual(a.verified, "passed", expr);
+      assert.ok(a.complete);
+    }
+    // a where clause that matches nothing: no groups, as in memory
+    const none = JSON.parse(lens.call("jdogo_ctx", { op: "query", handle: h, expr: 'rank group by city with count where city = "nowhere"' }).text);
+    assert.deepStrictEqual(none.value, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log("✓ lens 4.3: min/max past 125,000 rows, exact totals across parts, no whole read of a file that will not fit, many-group group-by");

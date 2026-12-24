@@ -474,14 +474,14 @@ function respMsg(id, text) {
   assert.strictEqual(small.total_groups, 120);
   assert.strictEqual(small.verified, "passed");
 
-  // 9d. Groups × rows over the recount budget: recount only the 10 listed and never claim "passed"
+  // 9d. 800 groups of 800 rows: one pass splits the rows by group, so every group is recounted (4.3)
   const bigRows = makeOrders(800, (rows) => rows.map((r, i) => ({ ...r, amount: i + 1 })));
   const bigRaw = JSON.stringify(bigRows);
   const big = st.context.put("list_orders", "k2", bigRows, bigRows, undefined, bigRaw, countTokens(bigRaw)).entry;
   const many = JSON.parse(JSON.parse(interceptClientLine(st, callMsg(97, "jdogo_ctx", { op: "query", handle: big.handle, expr: "group by id with sum(amount)" }))).result.content[0].text);
   assert.strictEqual(many.groups.length, 10);
   assert.strictEqual(many.total_groups, 800);
-  assert.strictEqual(many.verified, "not checked: group-by (800 groups; the 10 listed were recounted)");
+  assert.strictEqual(many.verified, "passed");
   assert.strictEqual(many.value, "ORD-0800");
   assert.strictEqual(many.value, many.groups[0].group);
 
