@@ -4,12 +4,14 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
 
 ## Unreleased
 
-Query results never call an incomplete or wrong answer verified. Needs `jdogo` 3.0.3 (exact sums); the dependency is now `^3.0.3`.
+Query results never call an incomplete or wrong answer verified, and `lens` opens files bigger than memory. Needs `jdogo` 3.0.3 (exact sums); the dependency is now `^3.0.3`.
 
 - **`complete` on every query result.** `jdogo_ctx` `query` results carry `complete: true|false`. When the input is not the whole source, a check that passed is reported as `verified: "incomplete: <why>"` instead of `"passed"`. That happens for a paged upstream call (`page=1`), for JSONL lines that could not be read on `lens_open`, and for values that are not numbers and were left out of an aggregate. Before, all three said `"passed"`.
 - **Long integers kept as text are added exactly.** A `sum` over a column that holds a number kept as text since 4.1.1 (such as `9007199254740993`) adds it exactly with BigInt instead of leaving it out (`added_exactly_from_text`). Other aggregates leave it out and say so.
 - **Exact totals.** Sums past 2^53 are exact and come back as a digit string (`"10999999999999989"`), from `jdogo`'s exact `sum`.
 - **`lens`: out-of-range numbers stay text.** `1e400` (which reads as Infinity) and `1e-400` (which reads as 0) are kept as written in CSV, JSON and JSONL, like numbers with more than 15 digits, so they cannot turn into a wrong total.
+- **Files bigger than `--max-memory-mb` open.** Since 4.1.1 a CSV, TSV or JSONL file that did not fit in memory (on disk or once parsed) was refused. It now opens as a streamed handle: one pass records where each row starts and each column's type, only that index stays in memory (8 bytes a row), and the rows are read from the file when an operation needs them. Rows read this way are the same values as in memory (types, long numbers kept as text, renamed repeated headers). `slice` and `snapshot` read only their rows; `lookup` scans the file; `describe` comes from the index; `query` runs as in memory when the columns it names fit in half of `--max-memory-mb` and the file has at most 1,000,000 rows, and otherwise answers `count`, `sum`, `avg`, `min` and `max` (with `where`) over runs of rows that fit. `diff`, and other queries that do not fit, return an error that names the limit. A JSON array file that does not fit is refused with a hint to save it as JSONL. A file that changes after it is opened is not read with the old index.
+- **CSV parsing is faster and lighter.** Fields are sliced from the text instead of built a character at a time: the same rows (checked against the old parser on 600,000 generated inputs), and a 54 MB file now indexes in about 0.7 s and answers a query in under a second.
 
 ## 4.1.1 - 2026-12-23
 
