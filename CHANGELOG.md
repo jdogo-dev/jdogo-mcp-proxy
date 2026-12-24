@@ -2,6 +2,15 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## Unreleased (4.3.0)
+
+Tells you, from your own traffic, whether the proxy helps and what to change. Without `--record` the proxy works exactly as 4.2.0.
+
+- **`--record [path]`: a local usage record, off by default.** One JSON line per tool call (and per `jdogo_ctx` call) in `~/.jdogo/mcp-proxy-record.jsonl`, `$JDOGO_PROXY_RECORD` or the given path: the server's name (`--name`, else taken from the command), tool names, token counts as JSON, as sent and as format-only JDogo would have sent them, routes, results left unchanged because they were not exact, `jdogo_ctx` operation names and check outcomes. No arguments, results, query text, handle ids or command lines; never sent anywhere. The file is 0600 in a 0700 folder, shared safely by several proxies (one append per line), and moved to `<file>.1` past 64 MiB. A write failure stops recording with one message and never affects the session.
+- **`report`.** Per server and per tool: calls, rewritten results, tokens before and after, savings, results that were not exact, `jdogo_ctx` answers by outcome (`passed`, `mismatch`, `incomplete`, `not checked`), and for adaptive mode the tokens it sent (handles, deltas, every `jdogo_ctx` call and answer) against format-only JDogo for the same results, judged after 20 calls (`saves`, `costs`, `even` within 5%). Filters: `--since`/`--until` (`24h`, `7d` or a date), `--session <id|last>`, `--server`. Text or `--json`.
+- **`doctor`.** Checks Node (18+), the Claude Desktop, Cursor and Codex configs (which servers run through the proxy, version pins, `--session-id` without `--context-dir`, recorded servers sharing a name), `lens --max-memory-mb` against Node's heap limit, `--context-dir` folders and the record; with `--start` it starts each server, checks `initialize` and `tools/list`, and stops it. Then it advises per server from the record, such as "Turn adaptive mode off for sqlite: it cost 18.0% more tokens than format-only JDogo over 864 calls", "Try --adaptive" for servers that return large tables, servers the proxy changes nothing for, and `jdogo_ctx` mismatches (reported as an error). Text or `--json`; exit code 1 on an error.
+- **`init --record [path]`** adds `--record` and `--name <server>` to every server it wraps.
+
 ## 4.2.0 - 2026-12-24
 
 Query results never call an incomplete or wrong answer verified, and `lens` opens files bigger than memory. Needs `jdogo` 3.0.3 (exact sums); the dependency is now `^3.0.3`.
