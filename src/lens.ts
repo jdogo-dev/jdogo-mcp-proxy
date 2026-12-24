@@ -64,12 +64,22 @@ export function significantDigits(lit: string): number {
 }
 const EXACT_DIGITS = 15;
 
+/** A number literal a 64-bit float cannot hold: it would read as Infinity, or as 0 although its digits are not 0. */
+export function outOfRange(lit: string): boolean {
+  const n = Number(lit);
+  if (!Number.isFinite(n)) return true;
+  return n === 0 && /[1-9]/.test(lit.replace(/[eE].*$/, ""));
+}
+
+/** Kept as text: too many digits to stay exact, or outside the range of a 64-bit float. */
+const keepAsText = (lit: string) => significantDigits(lit) > EXACT_DIGITS || outOfRange(lit);
+
 /**
  * JSON text in which every number with more than 15 significant digits is turned into a string, so JSON.parse keeps
  * it exactly as written instead of rounding it. Strings are skipped; `count` is the number of values changed.
  */
 export function quoteLongNumbers(text: string): { text: string; count: number } {
-  if (!/\d[\d.]{15,}/.test(text)) return { text, count: 0 };
+  if (!/\d[\d.]{15,}/.test(text) && !/\d[eE][+-]?\d{3}/.test(text)) return { text, count: 0 };
   const out: string[] = [];
   let last = 0, count = 0;
   for (let i = 0; i < text.length; i++) {
@@ -83,7 +93,7 @@ export function quoteLongNumbers(text: string): { text: string; count: number } 
       NUM_AT.lastIndex = i;
       const m = NUM_AT.exec(text);
       if (!m) continue;
-      if (significantDigits(m[0]) > EXACT_DIGITS) {
+      if (keepAsText(m[0])) {
         out.push(text.slice(last, i), `"${m[0]}"`);
         last = i + m[0].length;
         count++;
@@ -125,7 +135,7 @@ export function typedRows(table: string[][]): { rows: Record<string, unknown>[];
       if (v === undefined || v === "") continue;
       any = true;
       if (num && !NUM.test(v)) num = false;
-      if (num && significantDigits(v) > EXACT_DIGITS) { num = false; long = true; }
+      if (num && keepAsText(v)) { num = false; long = true; }
       if (bool && v !== "true" && v !== "false") bool = false;
       if (!num && !bool) break;
     }
@@ -145,7 +155,7 @@ export function typedRows(table: string[][]): { rows: Record<string, unknown>[];
 }
 
 const longNote = (n: number) =>
-  `${n} numbers with more than ${EXACT_DIGITS} significant digits are kept as text so they stay exact`;
+  `${n} numbers with more than ${EXACT_DIGITS} significant digits or outside the 64-bit range are kept as text so they stay exact`;
 
 /**
  * An estimate of the memory the parsed rows take (V8 objects, not file bytes): an object header per row, a slot per
@@ -165,13 +175,13 @@ export function estimateRowBytes(rows: Record<string, unknown>[]): number {
   return n;
 }
 
-export function rowsFromFile(path: string, text: string): { rows: Record<string, unknown>[]; note: string } {
+export function rowsFromFile(path: string, text: string): { rows: Record<string, unknown>[]; note: string; incomplete?: string } {
   const ext = extname(path).toLowerCase();
   if (ext === ".csv" || ext === ".tsv") {
     const { rows, ragged, asText } = typedRows(parseDelimited(text, ext === ".tsv" ? "\t" : ","));
     const notes = [];
     if (ragged) notes.push(`${ragged} rows had a different number of fields than the header (missing fields are null)`);
-    if (asText.length) notes.push(`kept as text to stay exact (numbers with more than ${EXACT_DIGITS} significant digits): ${asText.join(", ")}`);
+    if (asText.length) notes.push(`kept as text to stay exact (numbers with more than ${EXACT_DIGITS} significant digits or outside the 64-bit range): ${asText.join(", ")}`);
     return { rows, note: notes.join("; ") };
   }
   if (ext === ".jsonl" || ext === ".ndjson") {
@@ -187,9 +197,10 @@ export function rowsFromFile(path: string, text: string): { rows: Record<string,
       } catch { bad++; }
     }
     const notes = [];
-    if (bad) notes.push(`${bad} lines were not JSON objects and were skipped`);
+    const skipped = bad ? `${bad} line${bad === 1 ? " was" : "s were"} not JSON objects and ${bad === 1 ? "was" : "were"} skipped` : "";
+    if (skipped) notes.push(skipped);
     if (long) notes.push(longNote(long));
-    return { rows, note: notes.join("; ") };
+    return { rows, note: notes.join("; "), ...(skipped ? { incomplete: skipped } : {}) };
   }
   if (ext === ".json") {
     const q = quoteLongNumbers(text);
@@ -310,7 +321,7 @@ export class Lens {
     const tokens = text.length <= 2_000_000 ? countTokens(text) : Math.round(text.length / 4);
     const shown = relative(this.cfg.roots.find((root) => !relative(root, r.path).startsWith("..")) ?? "", r.path).split(sep).join("/");
     const key = createHash("sha256").update(r.path).digest("hex").slice(0, 16);
-    const { entry } = this.store.put(`lens_open ${shown}`, key, parsed.rows, parsed.rows, undefined, text, tokens, undefined, memBytes);
+    const { entry } = this.store.put(`lens_open ${shown}`, key, parsed.rows, parsed.rows, undefined, text, tokens, undefined, memBytes, parsed.incomplete);
     // never hand out a handle that cannot answer: the store may have had to drop it to stay within its budget
     if (!this.store.get(entry.handle)) {
       return { isError: true, text: `${p} could not be kept open within --max-memory-mb; raise it or open a smaller file.` };

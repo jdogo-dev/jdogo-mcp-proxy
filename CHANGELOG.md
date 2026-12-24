@@ -2,6 +2,15 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## Unreleased
+
+Query results never call an incomplete or wrong answer verified. Needs `jdogo` 3.0.3 (exact sums); the dependency is now `^3.0.3`.
+
+- **`complete` on every query result.** `jdogo_ctx` `query` results carry `complete: true|false`. When the input is not the whole source, a check that passed is reported as `verified: "incomplete: <why>"` instead of `"passed"`. That happens for a paged upstream call (`page=1`), for JSONL lines that could not be read on `lens_open`, and for values that are not numbers and were left out of an aggregate. Before, all three said `"passed"`.
+- **Long integers kept as text are added exactly.** A `sum` over a column that holds a number kept as text since 4.1.1 (such as `9007199254740993`) adds it exactly with BigInt instead of leaving it out (`added_exactly_from_text`). Other aggregates leave it out and say so.
+- **Exact totals.** Sums past 2^53 are exact and come back as a digit string (`"10999999999999989"`), from `jdogo`'s exact `sum`.
+- **`lens`: out-of-range numbers stay text.** `1e400` (which reads as Infinity) and `1e-400` (which reads as 0) are kept as written in CSV, JSON and JSONL, like numbers with more than 15 digits, so they cannot turn into a wrong total.
+
 ## 4.1.1 - 2026-12-23
 
 Fixes in `lens`; the proxy itself is unchanged.

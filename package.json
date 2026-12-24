@@ -28,7 +28,7 @@
   },
   "dependencies": {
     "base64-js": "^1.5.1",
-    "jdogo": "^3.0.2"
+    "jdogo": "^3.0.3"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",

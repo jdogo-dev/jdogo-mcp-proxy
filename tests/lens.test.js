@@ -99,7 +99,8 @@ console.log("✓ lens: CSV/TSV/JSON/JSONL parsing and typing, folder boundary (.
   assert.strictEqual(j.rows[0].id, "9007199254740993");
   assert.strictEqual(j.rows[0].s, "9007199254740993 in text");
   assert.strictEqual(j.rows[0].n, 1.25);
-  assert.ok(/1 numbers/.test(j.note), j.note);
+  assert.strictEqual(j.rows[0].e, "1e400"); // outside the 64-bit range: kept as written, not Infinity (4.1.2)
+  assert.ok(/2 numbers/.test(j.note), j.note);
   const l = rowsFromFile("x.jsonl", '{"id":12345678901234567890}\n{"id":"a\\"9999999999999999"}\n');
   assert.strictEqual(l.rows[0].id, "12345678901234567890");
   assert.strictEqual(l.rows[1].id, 'a"9999999999999999');
@@ -124,3 +125,86 @@ console.log("✓ lens: CSV/TSV/JSON/JSONL parsing and typing, folder boundary (.
   }
 }
 console.log("✓ lens 4.1.1: unique column names, numbers over 15 digits kept exact, no handle that cannot answer");
+
+// 4.1.2: no wrong or incomplete answer is reported as verified "passed" (cases from the 24 December 2026 review)
+{
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-412-")));
+  try {
+    const lens = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 64 * 1024 * 1024 });
+    const q = (file, body, expr) => {
+      fs.writeFileSync(path.join(dir, file), body);
+      const opened = lens.call("lens_open", { path: file });
+      assert.ok(!opened.isError, opened.text);
+      const h = opened.text.match(/ctx_[0-9a-f]+/)[0];
+      const r = lens.call("jdogo_ctx", { op: "query", handle: h, expr });
+      return r.isError ? { error: r.text } : JSON.parse(r.text);
+    };
+
+    // 1. eleven 15-digit values: exact total past 2^53 (reference: BigInt)
+    const eleven = q("eleven.csv", "v\n" + Array(11).fill("999999999999999").join("\n") + "\n", "sum(v)");
+    assert.strictEqual(eleven.value, (999999999999999n * 11n).toString());
+    assert.strictEqual(eleven.verified, "passed");
+    assert.strictEqual(eleven.complete, true);
+
+    // 2. a value kept as text to stay exact is added exactly, not left out
+    const mixed = q("mixed.json", '[{"v":1},{"v":9007199254740993}]', "sum(v)");
+    assert.strictEqual(mixed.value, "9007199254740994");
+    assert.strictEqual(mixed.added_exactly_from_text, 1);
+    assert.strictEqual(mixed.matched_rows, 2);
+    assert.strictEqual(mixed.verified, "passed");
+    assert.strictEqual(mixed.complete, true);
+    //    ... but an average cannot use it: the answer says it is incomplete
+    const mixedAvg = q("mixed2.json", '[{"v":1},{"v":9007199254740993}]', "avg(v)");
+    assert.strictEqual(mixedAvg.value, 1);
+    assert.strictEqual(mixedAvg.skipped_non_numeric, 1);
+    assert.strictEqual(mixedAvg.complete, false);
+    assert.match(mixedAvg.verified, /^incomplete: 1 value is not a number and was left out$/);
+    //    a real non-number ("N/A") is left out and reported, never "passed"
+    const na = q("na.json", '[{"v":1,"k":"a"},{"v":"N/A","k":"a"},{"v":5,"k":"b"},{"v":"N/A","k":"b"}]', 'sum(v) where k = "a"');
+    assert.strictEqual(na.value, 1);
+    assert.strictEqual(na.skipped_non_numeric, 1);
+    assert.strictEqual(na.complete, false);
+    assert.match(na.verified, /^incomplete:/);
+
+    // 3. out of range: 1e400 and 1e-400 are kept as written, and the answer says what was left out
+    const huge = q("huge.json", '[{"v":1},{"v":1e400}]', "sum(v)");
+    assert.strictEqual(huge.value, 1);
+    assert.strictEqual(huge.complete, false);
+    assert.match(huge.verified, /^incomplete:/);
+    const tiny = q("tiny.jsonl", '{"v":1e-400}\n{"v":2}\n', "sum(v)");
+    assert.strictEqual(tiny.value, 2);
+    assert.strictEqual(tiny.complete, false);
+    assert.match(tiny.verified, /^incomplete:/);
+    const csvRange = q("range.csv", "v\n1\n1e400\n", "sum(v)");
+    // in a CSV the whole column stays text, so the sum is an error, never a total with Infinity in it
+    assert.ok(csvRange.error && /Non-numeric/.test(csvRange.error), JSON.stringify(csvRange));
+
+    // 4. a malformed JSONL line makes every answer over that file incomplete
+    const bad = q("bad.jsonl", '{"v":1}\n{"v":2,,}\n{"v":3}\n', "sum(v)");
+    assert.strictEqual(bad.value, 4);
+    assert.strictEqual(bad.complete, false);
+    assert.strictEqual(bad.verified, "incomplete: 1 line was not JSON objects and was skipped");
+
+    //    a code written as text ("00042") is not a long number: left out and reported, not added
+    const code = q("code.json", '[{"v":1},{"v":"00042"}]', "sum(v)");
+    assert.strictEqual(code.value, 1);
+    assert.strictEqual(code.complete, false);
+    //    more than 10,000 skipped rows with a filter: only those the filter matches are counted, none is added
+    const many = [];
+    for (let i = 0; i < 12000; i++) many.push({ v: "12345678901234567", k: i < 5 ? "a" : "b" });
+    many.push({ v: 3, k: "a" });
+    const big = q("many.json", JSON.stringify(many), 'sum(v) where k = "a"');
+    assert.strictEqual(big.value, 3);
+    assert.strictEqual(big.skipped_non_numeric, 5);
+    assert.strictEqual(big.complete, false);
+
+    // a clean file still passes
+    const clean = q("clean.csv", "v\n0.1\n0.2\n", "sum(v)");
+    assert.strictEqual(clean.value, 0.3);
+    assert.strictEqual(clean.verified, "passed");
+    assert.strictEqual(clean.complete, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log("✓ lens 4.1.2: exact totals, values kept as text added exactly, out-of-range and skipped input never \"passed\"");
