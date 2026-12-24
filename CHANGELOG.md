@@ -20,6 +20,12 @@ Tells you, from your own traffic, whether the proxy helps and what to change. Wi
 - **Group-by results are verified at any size.** The recount split the rows once per group and stopped past 500,000 groups × rows, so every group-by over a large table said `"not checked"`. One pass now splits the rows by group and each group is recounted; up to 1,000 groups are all checked.
 - **Smaller and faster `lens`.** The tokenizer tables (about 13 MB) load on first use; files over 200,000 characters get an estimated token count on `lens_open` instead of an exact one (a 2 MB CSV took 5 s and about 200 MB more to count); column typing skips the long-number check for short numbers.
 
+`lens` fixes from an external review:
+
+- **A CSV reads like the same data in JSON.** A number too long to keep exactly (such as `9007199254740993`) made its whole CSV column text, so `sum(v)` over `9007199254740993` and `2` failed with "Non-numeric value" where the same JSON gave `"9007199254740995"`. Now only that cell stays text, the column stays numbers, and the sum is added exactly, in memory and streamed. A column of nothing but such numbers sums too.
+- **Rows with the wrong number of fields make answers incomplete.** A CSV or TSV row with fewer or more fields than the header was noted when the file opened, but queries still said `complete: true, verified: "passed"`. Every answer over such a file now says `complete: false` and `verified: "incomplete: N rows had a different number of fields than the header ..."`, as a bad JSONL line already did.
+- **Group-by winners and decimal checks** (`top group by team with sum(v)` naming the wrong group; a correct `0.001` reported as `mismatch`) are fixed in `jdogo` itself; they take effect with the next `jdogo` release.
+
 ## 4.2.0 - 2026-12-24
 
 Query results never call an incomplete or wrong answer verified, and `lens` opens files bigger than memory. Needs `jdogo` 3.0.3 (exact sums); the dependency is now `^3.0.3`.

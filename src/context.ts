@@ -727,7 +727,7 @@ export function qualifyVerification(verification: string, reasons: string[]): st
 
 export const WHOLE_TEXT = /^-?\d+$/;
 /** A whole number kept as text because it has more than 15 digits (never a code such as "00042"). */
-const LONG_WHOLE_TEXT = /^-?[1-9]\d{15,}$/;
+export const LONG_WHOLE_TEXT = /^-?[1-9]\d{15,}$/;
 
 /** An exact integer total as a number when a number holds it, else its digits. */
 export function exactInteger(t: bigint): number | string {
@@ -1292,7 +1292,10 @@ export function queryRows(
         skippedRows.push(r);
         return false;
       });
-      if (skippedRows.length > 0 && cleanedRows.length > 0) {
+      // a column of nothing but long whole numbers kept as text is still a sum that can be added exactly
+      const onlyLongWholes = aggName === "sum" && !whereClause && skippedRows.length > 0
+        && skippedRows.every((r) => { const v = col.includes(".") ? getDotPath(r, col) : r[col]; return typeof v === "string" && LONG_WHOLE_TEXT.test(v); });
+      if (skippedRows.length > 0 && (cleanedRows.length > 0 || onlyLongWholes)) {
         const cleanRes = computeRows(expr, cleanedRows, { withRefs: true });
         if (cleanRes.ok) {
           // the skipped values the query's filter would have matched; past 10,000 skipped rows only their number is

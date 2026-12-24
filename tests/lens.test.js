@@ -91,7 +91,7 @@ console.log("✓ lens: CSV/TSV/JSON/JSONL parsing and typing, folder boundary (.
   assert.strictEqual(significantDigits("62003.94"), 7);
   const c = rowsFromFile("x.csv", "id,v,amt\n9007199254740993,1,12345678901234.56\n12,2,1.5\n");
   assert.deepStrictEqual(c.rows[0], { id: "9007199254740993", v: 1, amt: "12345678901234.56" });
-  assert.strictEqual(c.rows[1].id, "12");
+  assert.strictEqual(c.rows[1].id, 12); // only the long cell stays text, as in JSON (4.3); 4.2 made the whole column text
   assert.ok(/kept as text.*id, amt/.test(c.note), c.note);
   const safe = rowsFromFile("x.csv", "id\n900719925474099\n");
   assert.strictEqual(safe.rows[0].id, 900719925474099);
@@ -177,8 +177,10 @@ console.log("✓ lens 4.1.1: unique column names, numbers over 15 digits kept ex
     assert.strictEqual(tiny.complete, false);
     assert.match(tiny.verified, /^incomplete:/);
     const csvRange = q("range.csv", "v\n1\n1e400\n", "sum(v)");
-    // in a CSV the whole column stays text, so the sum is an error, never a total with Infinity in it
-    assert.ok(csvRange.error && /Non-numeric/.test(csvRange.error), JSON.stringify(csvRange));
+    // as in JSON: the out-of-range cell stays text and is left out, never a total with Infinity in it (4.3)
+    assert.strictEqual(csvRange.value, 1, JSON.stringify(csvRange));
+    assert.strictEqual(csvRange.complete, false);
+    assert.match(csvRange.verified, /^incomplete:/);
 
     // 4. a malformed JSONL line makes every answer over that file incomplete
     const bad = q("bad.jsonl", '{"v":1}\n{"v":2,,}\n{"v":3}\n', "sum(v)");
@@ -217,6 +219,7 @@ console.log("✓ lens 4.1.2: exact totals, values kept as text added exactly, ou
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-stream-")));
   const strip = (text) => text.replace(/ctx_[0-9a-f]{16}/g, "ctx_H");
   const handleOf = (r) => { assert.ok(!r.isError, r.text); return r.text.match(/ctx_[0-9a-f]{16}/)[0]; };
+  const RAGGED_ONLY = /^incomplete: 60 rows had a different number of fields than the header[^;]*$/;
   try {
     // a CSV of about 2 MB with everything the parser handles: BOM, CRLF, quoted commas, quotes and newlines, blank
     // lines, short and long rows, empty cells, ids with leading zeros, numbers longer than a double, repeated headers
@@ -282,16 +285,18 @@ console.log("✓ lens 4.1.2: exact totals, values kept as text added exactly, ou
       assert.strictEqual(a.total_rows, 30000);
       assert.ok(/read from disk in \d+ parts/.test(a.streamed) && a.streamed !== "read from disk in 1 part", a.streamed);
       // sums and averages of decimals add up exactly across parts too, so every answer is checked (4.3)
-      if (!/\(note\)/.test(expr)) assert.strictEqual(a.verified, "passed", expr);
-      else assert.ok(/^incomplete: \d+ values are not numbers/.test(a.verified), `${expr}: ${a.verified} ${JSON.stringify(b)}`);
+      // the file has 60 rows with too few or too many fields, so no answer over it is "passed" (4.3), in either mode
+      assert.strictEqual(a.verified, b.verified, expr);
+      if (!/\(note\)/.test(expr)) assert.match(a.verified, RAGGED_ONLY, expr);
+      else assert.ok(/^incomplete: 60 rows had .*; \d+ values are not numbers/.test(a.verified), `${expr}: ${a.verified} ${JSON.stringify(b)}`);
     }
     // group by and count distinct also stream (4.3): one pass in parts, each group of each part recounted
     for (const expr of ['top group by region with sum(amount)', 'rank group by region with avg(price) where flag = true', "bottom 2 group by a_2 with sum(id)",
       "group by region with sum(amount) having > 3000000", "count distinct(zip)", 'count distinct(region) where amount > 900', "sum(price) by region"]) {
       const [a, b] = both({ op: "query", expr }).map((r) => { assert.ok(!r.isError, r.text); return JSON.parse(r.text); });
       assert.deepStrictEqual(a.value, b.value, expr);
-      assert.strictEqual(a.verified, "passed", `${expr}: ${a.verified}`);
-      assert.strictEqual(b.verified, "passed", `${expr} (in memory): ${b.verified}`);
+      assert.match(a.verified, RAGGED_ONLY, `${expr}: ${a.verified}`);
+      assert.match(b.verified, RAGGED_ONLY, `${expr} (in memory): ${b.verified}`);
       assert.ok(/read from disk in \d+ parts/.test(a.streamed) && a.streamed !== "read from disk in 1 part", a.streamed);
       if (b.groups) assert.deepStrictEqual(a.groups, b.groups, expr);
       if (b.total_groups !== undefined) assert.strictEqual(a.total_groups, b.total_groups, expr);
@@ -575,3 +580,59 @@ console.log("✓ lens 4.2: a 50 MB file answered over stdio with a 40 MB JS heap
   }
 }
 console.log("✓ lens 4.3: min/max past 125,000 rows, exact totals across parts, no whole read of a file that will not fit, many-group group-by");
+
+// ---- 4.3: a CSV reads like the same data in JSON, and rows with the wrong number of fields are never "passed"
+{
+  const MB = 1024 * 1024;
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-review-")));
+  try {
+    const inMemory = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 512 * MB });
+    const ask = (lens, file, expr) => {
+      const opened = lens.call("lens_open", { path: file });
+      assert.ok(!opened.isError, opened.text);
+      const r = lens.call("jdogo_ctx", { op: "query", handle: opened.text.match(/ctx_[0-9a-f]{16}/)[0], expr });
+      return r.isError ? { error: r.text } : JSON.parse(r.text);
+    };
+    // a long whole number stays text in a number column; the other cells are numbers, as in JSON
+    fs.writeFileSync(path.join(dir, "big.csv"), "v\n9007199254740993\n2\n");
+    fs.writeFileSync(path.join(dir, "big.json"), '[{"v":9007199254740993},{"v":2}]');
+    fs.writeFileSync(path.join(dir, "only.csv"), "v\n9007199254740993\n9007199254740995\n");
+    const csv = ask(inMemory, "big.csv", "sum(v)"), json = ask(inMemory, "big.json", "sum(v)");
+    assert.strictEqual(csv.value, "9007199254740995", JSON.stringify(csv));
+    assert.deepStrictEqual([csv.value, csv.complete, csv.verified], [json.value, json.complete, json.verified]);
+    assert.strictEqual(ask(inMemory, "only.csv", "sum(v)").value, "18014398509481988");
+    assert.deepStrictEqual(rowsFromFile("x.csv", "v\n9007199254740993\n2\n").rows, [{ v: "9007199254740993" }, { v: 2 }]);
+
+    // a row with too few or too many fields: every answer says incomplete (CSV and TSV), as a bad JSONL line does
+    fs.writeFileSync(path.join(dir, "bad.csv"), "id,v\n1,10\n2\n3,30,40\n");
+    fs.writeFileSync(path.join(dir, "bad.tsv"), "id\tv\n1\t10\n2\n3\t30\t40\n");
+    for (const [file, expr] of [["bad.csv", "max(v)"], ["bad.tsv", "sum(v)"], ["bad.csv", "count"]]) {
+      const r = ask(inMemory, file, expr);
+      assert.strictEqual(r.complete, false, `${file} ${expr}`);
+      assert.match(r.verified, /^incomplete: 2 rows had a different number of fields than the header/);
+    }
+    assert.ok(/2 rows had a different number of fields/.test(rowsFromFile("x.csv", "id,v\n1,10\n2\n3,30,40\n").incomplete));
+
+    // streamed: the same answers, long numbers added exactly across parts
+    const lines = ["team,v,big"];
+    for (let i = 0; i < 60000; i++) lines.push(`${i % 2 ? "A" : "B"},${i % 2 ? 0.001 : 0.0005},${i % 1000 ? i : "9007199254740993"}`);
+    fs.writeFileSync(path.join(dir, "s.csv"), lines.join("\n") + "\n");
+    fs.writeFileSync(path.join(dir, "r.csv"), lines.join("\n") + "\nA,5\n");
+    const streamed = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: MB });
+    for (const expr of ["sum(big)", 'sum(big) where team = "B"', "count", 'sum(v) where team = "A"']) {
+      const a = ask(streamed, "s.csv", expr), b = ask(inMemory, "s.csv", expr);
+      assert.ok(a.streamed, `${expr} must stream`);
+      assert.deepStrictEqual([a.value, a.complete, a.verified], [b.value, b.complete, b.verified], expr);
+      assert.strictEqual(a.verified, "passed", `${expr}: ${a.verified}`);
+    }
+    let want = 0n;
+    for (let i = 0; i < 60000; i++) want += i % 1000 ? BigInt(i) : 9007199254740993n;
+    assert.strictEqual(ask(streamed, "s.csv", "sum(big)").value, want.toString());
+    const rs = ask(streamed, "r.csv", "count");
+    assert.ok(rs.streamed);
+    assert.match(rs.verified, /^incomplete: 1 row had a different number of fields than the header/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log("✓ lens 4.3: CSV long numbers as in JSON, rows with the wrong number of fields make answers incomplete, in memory and streamed");
