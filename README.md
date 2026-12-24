@@ -175,8 +175,27 @@ only files under the `--root` folders (no `..`, no absolute paths outside them, 
 |---|---|---|
 | `--root <folder>` | required | A folder the agent may read from (repeatable) |
 | `--max-file-mb <N>` | `256` | Largest file to open |
-| `--max-memory-mb <N>` | `512` | Memory for open files; the least recently used close first |
+| `--max-memory-mb <N>` | `512` | Memory for open files; the least recently used close first. A CSV, TSV or JSONL file that does not fit is read from disk (below) |
 | `--context-dir <path>` | none | Keep handles on disk; with `--session-id <id>` they survive a restart |
+
+**Files bigger than `--max-memory-mb` (unreleased, planned for 4.2).** A CSV, TSV or JSONL file that does not fit in
+memory (on disk, or once parsed) is opened as a streamed handle: one pass over the file records where each row starts
+and the type of each column, and only that index stays in memory (8 bytes a row). The handle card says `streamed`.
+Every row reads back exactly as an in-memory handle has it: the same column types, long numbers kept as text, repeated
+headers renamed.
+
+| `jdogo_ctx` op | On a streamed handle |
+|---|---|
+| `slice`, `snapshot` | Reads only the rows asked for |
+| `lookup` | One pass over the file, a run of rows at a time |
+| `describe` | From the index, no pass |
+| `query` | When the columns the expression names fit in half of `--max-memory-mb` (and the file has at most 1,000,000 rows), they are read in one pass and the query runs as in memory, group by included. Otherwise `count`, `sum`, `avg`, `min` and `max` (with `where`) run over runs of rows that fit and are added up; the other queries return an error naming the limit |
+| `diff` | Not available: it needs two versions of every row in memory |
+
+A sum or average of fractions added up in several runs can differ from a single pass in the last digit; the result
+then says `verified: "not checked: ..."`. A JSON file (one array) cannot be read row by row: one bigger than the memory
+limit is refused with a hint to save it as JSONL. A streamed handle is not written to `--context-dir`; open the file
+again after a restart, or after it changes (a handle whose file changed refuses to read it).
 
 Measured on eight questions over four exported files (44,000 to 171,000 tokens each), 3 repeats per arm, against the
 agent's own tools on the same files:

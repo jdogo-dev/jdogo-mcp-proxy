@@ -106,7 +106,7 @@ console.log("✓ lens: CSV/TSV/JSON/JSONL parsing and typing, folder boundary (.
   assert.strictEqual(l.rows[1].id, 'a"9999999999999999');
   assert.deepStrictEqual(quoteLongNumbers('{"a":"x\\\\",  "b":12345678901234567}'), { text: '{"a":"x\\\\",  "b":"12345678901234567"}', count: 1 });
 
-  // a returned handle always answers; a file too big for --max-memory-mb is refused instead
+  // a returned handle always answers; a file too big for --max-memory-mb is streamed from disk instead (4.2)
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-mem-")));
   try {
     fs.writeFileSync(path.join(dir, "big.csv"), "k,v\n" + Array.from({ length: 6000 }, (_, i) => `${i},${"x".repeat(200)}`).join("\n"));
@@ -114,10 +114,11 @@ console.log("✓ lens: CSV/TSV/JSON/JSONL parsing and typing, folder boundary (.
     fs.writeFileSync(path.join(dir, "ok.csv"), "k,v\n1,2\n3,4\n");
     const small = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 1024 * 1024 });
     const big = small.call("lens_open", { path: "big.csv" });
-    assert.ok(big.isError && /--max-memory-mb/.test(big.text), big.text);
+    assert.ok(!big.isError && /rows=6000 streamed/.test(big.text) && /bigger than --max-memory-mb/.test(big.text), big.text);
     const wide = small.call("lens_open", { path: "wide.csv" }); // 340 KB on disk, more than 1 MB parsed
-    assert.ok(wide.isError && /once parsed/.test(wide.text), wide.text);
+    assert.ok(!wide.isError && /streamed/.test(wide.text) && /once parsed/.test(wide.text), wide.text);
     const ok = small.call("lens_open", { path: "ok.csv" });
+    assert.ok(!/streamed/.test(ok.text), ok.text);
     const h = ok.text.match(/ctx_[0-9a-f]+/)[0];
     assert.ok(small.call("jdogo_ctx", { op: "query", handle: h, expr: "sum(v)" }).text.includes("6"));
   } finally {
@@ -208,3 +209,267 @@ console.log("✓ lens 4.1.1: unique column names, numbers over 15 digits kept ex
   }
 }
 console.log("✓ lens 4.1.2: exact totals, values kept as text added exactly, out-of-range and skipped input never \"passed\"");
+
+// ---- 4.2: files bigger than --max-memory-mb are streamed from disk
+{
+  const { indexTable, readRows } = require("../dist/stream");
+  const MB = 1024 * 1024;
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-stream-")));
+  const strip = (text) => text.replace(/ctx_[0-9a-f]{16}/g, "ctx_H");
+  const handleOf = (r) => { assert.ok(!r.isError, r.text); return r.text.match(/ctx_[0-9a-f]{16}/)[0]; };
+  try {
+    // a CSV of about 2 MB with everything the parser handles: BOM, CRLF, quoted commas, quotes and newlines, blank
+    // lines, short and long rows, empty cells, ids with leading zeros, numbers longer than a double, repeated headers
+    const lines = ["id,region,amount,price,zip,big,note,flag,a,a,a_2"];
+    for (let i = 0; i < 30000; i++) {
+      const note = i % 97 === 0 ? `"multi\nline ""${i}"", ok"` : i % 5 === 0 ? `"x,${i}"` : `n${i}`;
+      const amount = i % 11 === 0 ? "" : String(i % 1000);
+      const big = (9007199254740993n + BigInt(i)).toString();
+      let row = `${i},${["north", "south", "east", "west"][i % 4]},${amount},${(i % 300) / 4},${String(i % 1000).padStart(5, "0")},${big},${note},${i % 2 === 0},${i % 3},${i % 7},${i % 13}`;
+      if (i % 1009 === 0) row = `${i},short`; // fewer fields than the header
+      if (i % 1013 === 5) row += ",extra"; // more
+      lines.push(row);
+      if (i % 4001 === 0) lines.push("");
+    }
+    const csvText = "\ufeff" + lines.join("\r\n") + "\r\n";
+    fs.writeFileSync(path.join(dir, "big.csv"), csvText);
+    assert.ok(Buffer.byteLength(csvText) > MB, "the test file must be bigger than --max-memory-mb");
+
+    // the index reads every row back exactly as the in-memory parser does
+    const mem = rowsFromFile("big.csv", csvText);
+    const t = indexTable(path.join(dir, "big.csv"), "csv", { maxIndexBytes: MB, readBytes: 64 * 1024 });
+    assert.strictEqual(t.rowCount, mem.rows.length);
+    assert.deepStrictEqual(readRows(t, 0, t.rowCount), mem.rows);
+    assert.deepStrictEqual(readRows(t, 12345, 12350), mem.rows.slice(12345, 12350));
+    assert.strictEqual(t.notes.join("; "), mem.note);
+    assert.deepStrictEqual(t.columns, ["id", "region", "amount", "price", "zip", "big", "note", "flag", "a", "a_3", "a_2"]);
+    assert.strictEqual(mem.rows[1].big, "9007199254740994"); // 4.1.1: long numbers stay text
+    assert.strictEqual(mem.rows[1].zip, "00001");
+
+    const streamed = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: MB });
+    const inMemory = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 512 * MB });
+    const so = streamed.call("lens_open", { path: "big.csv" });
+    const mo = inMemory.call("lens_open", { path: "big.csv" });
+    const sh = handleOf(so), mh = handleOf(mo);
+    assert.ok(streamed.isStreamed(sh) && !inMemory.isStreamed(mh));
+    assert.ok(/rows=30000 streamed/.test(so.text), so.text);
+    const line = (text, prefix) => text.split("\n").find((l) => l.startsWith(prefix));
+    assert.strictEqual(line(so.text, "Schema:"), line(mo.text, "Schema:"));
+    assert.strictEqual(line(so.text, "Sample("), line(mo.text, "Sample("));
+    assert.strictEqual(line(so.text, "Note:"), line(mo.text, "Note:"));
+    // it is charged for its index, not its rows
+    assert.ok(t.indexBytes < MB / 2, `index ${t.indexBytes} bytes`);
+
+    const both = (args) => [streamed.call("jdogo_ctx", { handle: sh, ...args }), inMemory.call("jdogo_ctx", { handle: mh, ...args })];
+    // slice, snapshot and lookup give the same text as an in-memory handle
+    for (const args of [
+      { op: "slice" }, { op: "slice", offset: 29990, limit: 50 }, { op: "slice", offset: 9700, limit: 3, fields: ["id", "note", "big"] },
+      { op: "snapshot", maxRows: 30 }, { op: "snapshot", maxRows: 5, format: "json" },
+      { op: "lookup", field: "id", value: 19400 }, { op: "lookup", field: "region", value: "east", limit: 3 }, { op: "lookup", field: "zip", value: "00042" },
+      { op: "lookup", field: "big", value: "9007199254741000" }, { op: "lookup", field: "id", value: -1 },
+    ]) {
+      const [a, b] = both(args);
+      assert.ok(!a.isError, a.text);
+      assert.strictEqual(strip(a.text), strip(b.text), JSON.stringify(args));
+    }
+    // count / sum / avg / min / max with where: computed in parts that fit, the same values
+    for (const expr of ["count", 'count where region = "north"', "sum(amount)", 'sum(amount) where region = "west" and flag = true',
+      "avg(amount)", "min(price) where amount > 500", "sum(note) where id < 20", "avg(note)", "max(id) where note = \"n7\"", "max(region)", "count(*) where a_3 = 2"]) {
+      const [a, b] = both({ op: "query", expr }).map((r) => JSON.parse(r.text));
+      assert.strictEqual(a.value, b.value, expr);
+      assert.strictEqual(a.matched_rows, b.matched_rows, expr);
+      assert.strictEqual(a.skipped_non_numeric, b.skipped_non_numeric, expr); // text cells skipped as in memory
+      assert.strictEqual(a.total_rows, 30000);
+      assert.ok(/read from disk in \d+ parts/.test(a.streamed) && a.streamed !== "read from disk in 1 part", a.streamed);
+      if (!/^(avg|sum)/.test(expr)) assert.strictEqual(a.verified, "passed", expr);
+    }
+    // a query that needs all its rows at once and does not fit: an error that names the limit
+    const gb = streamed.call("jdogo_ctx", { handle: sh, op: "query", expr: "top group by region with count" });
+    assert.ok(gb.isError && /--max-memory-mb/.test(gb.text) && /group by/.test(gb.text), gb.text);
+    const typo = streamed.call("jdogo_ctx", { handle: sh, op: "query", expr: "median(amount) whre x" });
+    assert.ok(typo.isError && /jdogo_query error/.test(typo.text), typo.text);
+    // diff cannot stream
+    const diff = streamed.call("jdogo_ctx", { handle: sh, op: "diff", fromVersion: 1 });
+    assert.ok(diff.isError && /diff is not available/.test(diff.text) && /--max-memory-mb/.test(diff.text), diff.text);
+    assert.ok(/available: \[1\]/.test(streamed.call("jdogo_ctx", { handle: sh, op: "slice", version: 2 }).text));
+    // describe from the index
+    const [ds, dm] = both({ op: "describe" }).map((r) => JSON.parse(r.text));
+    assert.strictEqual(ds.recordCount, dm.recordCount);
+    assert.deepStrictEqual(ds.fields, dm.fields);
+    assert.ok(!ds.capabilities.includes("diff") && ds.streamed.file_bytes === Buffer.byteLength(csvText));
+    assert.strictEqual(`Schema: ${ds.schema}`, line(mo.text, "Schema:"));
+    // the individual tool names still work
+    assert.ok(streamed.call("jdogo_query", { handle: sh, expr: "count" }).text.includes("30000"));
+
+    // a wide file whose queried columns fit in half of --max-memory-mb: every query works, group by included,
+    // with the same answer (and the same check) as in memory
+    const wideRows = ["id,cat,score,pad"];
+    for (let i = 0; i < 4000; i++) wideRows.push(`${i},c${i % 6},${(i * 7) % 101},${"p".repeat(600)}`);
+    fs.writeFileSync(path.join(dir, "wide.csv"), wideRows.join("\n"));
+    const ws = handleOf(streamed.call("lens_open", { path: "wide.csv" }));
+    const wm = handleOf(inMemory.call("lens_open", { path: "wide.csv" }));
+    assert.ok(streamed.isStreamed(ws));
+    for (const expr of ["top 3 group by cat with sum(score)", "count distinct(cat)", "median(score)", "group by cat, score with count where score = 5", "rank group by cat with avg(score)"]) {
+      const a = streamed.call("jdogo_ctx", { handle: ws, op: "query", expr });
+      const b = inMemory.call("jdogo_ctx", { handle: wm, op: "query", expr });
+      assert.ok(!a.isError, a.text);
+      assert.strictEqual(strip(a.text), strip(b.text), expr);
+    }
+
+    // JSONL: blank and broken lines, CRLF, nested objects, keys missing from some rows, long numbers
+    const jl = [];
+    for (let i = 0; i < 20000; i++) {
+      const o = { id: i, user: { name: `u${i % 50}`, tier: i % 3 }, amount: i % 9 === 0 ? null : (i % 500) + 0.25, tags: ["a", "b"] };
+      if (i % 4 === 0) o.extra = `e${i}`;
+      if (i % 777 === 0) o.big = 12345678901234567000n; // written as a JSON number below
+      jl.push(JSON.stringify(o, (k, v) => (typeof v === "bigint" ? `@@${v}@@` : v)).replace(/"@@(\d+)@@"/, "$1"));
+      if (i % 3001 === 0) jl.push("not json", "", "[1,2]");
+    }
+    const jlText = jl.join("\r\n") + "\n";
+    fs.writeFileSync(path.join(dir, "big.jsonl"), jlText);
+    assert.ok(Buffer.byteLength(jlText) > MB);
+    const jmem = rowsFromFile("big.jsonl", jlText);
+    const jt = indexTable(path.join(dir, "big.jsonl"), "jsonl", { maxIndexBytes: MB, readBytes: 64 * 1024 });
+    assert.deepStrictEqual(readRows(jt, 0, jt.rowCount), jmem.rows);
+    assert.strictEqual(jt.notes.join("; "), jmem.note);
+    assert.strictEqual(jmem.rows[777].big, "12345678901234567000");
+    const js = streamed.call("lens_open", { path: "big.jsonl" });
+    const jm = inMemory.call("lens_open", { path: "big.jsonl" });
+    const jsh = handleOf(js), jmh = handleOf(jm);
+    assert.ok(streamed.isStreamed(jsh));
+    assert.strictEqual(line(js.text, "Schema:"), line(jm.text, "Schema:"));
+    assert.strictEqual(line(js.text, "Note:"), line(jm.text, "Note:"));
+    for (const args of [{ op: "slice", offset: 776, limit: 3 }, { op: "lookup", field: "user.name", value: "u7", limit: 4 }, { op: "lookup", field: "big", value: "12345678901234567000" }]) {
+      const a = streamed.call("jdogo_ctx", { handle: jsh, ...args });
+      const b = inMemory.call("jdogo_ctx", { handle: jmh, ...args });
+      assert.strictEqual(strip(a.text), strip(b.text), JSON.stringify(args));
+    }
+    for (const expr of ["count where user.tier = 2", "max(amount) where extra is not null", "min(user.name)", "count where amount is null"]) {
+      const a = JSON.parse(streamed.call("jdogo_ctx", { handle: jsh, op: "query", expr }).text);
+      const b = JSON.parse(inMemory.call("jdogo_ctx", { handle: jmh, op: "query", expr }).text);
+      assert.strictEqual(a.value, b.value, expr);
+    }
+
+    // more rows than one query holds (1,000,000): count still works in parts, group by says why it cannot
+    const many = ["k"];
+    for (let i = 0; i < 1_050_000; i++) many.push(String(i % 10));
+    fs.writeFileSync(path.join(dir, "many.csv"), many.join("\n"));
+    const roomy = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 24 * MB });
+    const mh2 = handleOf(roomy.call("lens_open", { path: "many.csv" }));
+    assert.ok(roomy.isStreamed(mh2));
+    const cnt = JSON.parse(roomy.call("jdogo_ctx", { handle: mh2, op: "query", expr: "count where k = 3" }).text);
+    assert.strictEqual(cnt.value, 105000);
+    assert.strictEqual(cnt.verified, "passed");
+    const sum = JSON.parse(roomy.call("jdogo_ctx", { handle: mh2, op: "query", expr: "sum(k)" }).text);
+    assert.strictEqual(sum.value, 4.5 * 1_050_000);
+    assert.strictEqual(sum.verified, "passed"); // whole numbers add up exactly in any order
+    const top = roomy.call("jdogo_ctx", { handle: mh2, op: "query", expr: "top group by k with count" });
+    assert.ok(top.isError && /1000000/.test(top.text), top.text);
+
+    // too many rows to index within the limit, a JSON file too big to stream: clear errors
+    const tiny = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 64 * 1024 });
+    const idx = tiny.call("lens_open", { path: "many.csv" });
+    assert.ok(idx.isError && /too many rows to stream within --max-memory-mb/.test(idx.text), idx.text);
+    fs.writeFileSync(path.join(dir, "big.json"), JSON.stringify(jmem.rows.slice(0, 5000)));
+    const bj = streamed.call("lens_open", { path: "big.json" });
+    assert.ok(bj.isError && /JSONL/.test(bj.text) && /--max-memory-mb/.test(bj.text), bj.text);
+
+    // release frees the handle; so does the store when it needs the room
+    assert.strictEqual(JSON.parse(streamed.call("jdogo_ctx", { handle: jsh, op: "release" }).text).released, true);
+    assert.ok(!streamed.isStreamed(jsh));
+    assert.ok(/not found/.test(streamed.call("jdogo_ctx", { handle: jsh, op: "count" }).text));
+    // opening the same file again gives a fresh handle; the old one is gone
+    const sh2 = handleOf(streamed.call("lens_open", { path: "big.csv" }));
+    assert.ok(sh2 !== sh && !streamed.isStreamed(sh) && streamed.isStreamed(sh2));
+    // a file that changed after it was opened is not read with a stale index
+    fs.appendFileSync(path.join(dir, "big.csv"), "99999,north,1,1,00001,1,n,true,1,1,1\r\n");
+    const stale = streamed.call("jdogo_ctx", { handle: sh2, op: "slice", offset: 5 });
+    assert.ok(stale.isError && /changed since it was opened/.test(stale.text), stale.text);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+// 4.1.2 rules on streamed handles: exact totals across parts, skipped lines and left-out values never "passed"
+{
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-412s-")));
+  try {
+    const n = 40000;
+    fs.writeFileSync(path.join(dir, "ints.csv"), "v,pad\n" + Array.from({ length: n }, () => `999999999999999,${"p".repeat(40)}`).join("\n") + "\n");
+    fs.writeFileSync(path.join(dir, "bad.jsonl"), Array.from({ length: n }, (_, i) => (i === 7 ? "{broken" : `{"v":${i % 3},"pad":"${"p".repeat(40)}"}`)).join("\n") + "\n");
+    const lens = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 1024 * 1024 });
+    const open = (f) => { const o = lens.call("lens_open", { path: f }); assert.ok(/streamed/.test(o.text), o.text); return o.text.match(/ctx_[0-9a-f]+/)[0]; };
+    const ih = open("ints.csv");
+    const s = JSON.parse(lens.call("jdogo_ctx", { op: "query", handle: ih, expr: "sum(v)" }).text);
+    assert.strictEqual(s.value, (999999999999999n * BigInt(n)).toString(), JSON.stringify(s));
+    assert.strictEqual(s.complete, true);
+    const bh = open("bad.jsonl");
+    const b = JSON.parse(lens.call("jdogo_ctx", { op: "query", handle: bh, expr: "count" }).text);
+    assert.strictEqual(b.value, n - 1);
+    assert.strictEqual(b.complete, false);
+    assert.strictEqual(b.verified, "incomplete: 1 line was not JSON objects and was skipped");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log("✓ lens 4.1.2 on streamed handles: exact totals across parts, skipped lines reported as incomplete");
+console.log("✓ lens 4.2: CSV/JSONL above --max-memory-mb streamed from disk, same answers as in memory, clear errors for what cannot stream");
+
+// ---- 4.2: memory stays bounded. A 50 MB CSV served over stdio by a process whose JS heap is capped at 40 MB: reading
+// the file into memory (or parsing all its rows) would end the process.
+{
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-heap-")));
+  try {
+    const fd = fs.openSync(path.join(dir, "huge.csv"), "w");
+    fs.writeSync(fd, "id,grp,amount,text\n");
+    const pad = "x".repeat(120);
+    for (let b = 0; b < 40; b++) {
+      let chunk = "";
+      for (let i = 0; i < 10000; i++) { const id = b * 10000 + i; chunk += `${id},g${id % 10},${id % 1000},${pad}\n`; }
+      fs.writeSync(fd, chunk);
+    }
+    fs.closeSync(fd);
+    assert.ok(fs.statSync(path.join(dir, "huge.csv")).size > 50 * 1e6);
+    const calls = [
+      { op: "query", expr: 'count where grp = "g3"' }, { op: "query", expr: "sum(amount)" }, { op: "query", expr: "max(id) where amount < 5" },
+      { op: "lookup", field: "id", value: 399999 }, { op: "slice", offset: 200000, limit: 3 }, { op: "snapshot", maxRows: 100 }, { op: "describe" },
+    ];
+    // the handle id is only known after lens_open, so the client is a small script that drives the server
+    const driver = `
+      const { spawn } = require("child_process");
+      const srv = spawn(process.execPath, ["--max-old-space-size=40", ${JSON.stringify(path.join(__dirname, "..", "dist", "cli.js"))}, "lens",
+        "--root", ${JSON.stringify(dir)}, "--max-memory-mb", "8"], { stdio: ["pipe", "pipe", "inherit"] });
+      const calls = ${JSON.stringify(calls)};
+      let buf = "", handle, id = 1;
+      const out = [];
+      const send = (name, args) => srv.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: id++, method: "tools/call", params: { name, arguments: args } }) + "\\n");
+      srv.stdout.on("data", (d) => {
+        buf += d;
+        let nl;
+        while ((nl = buf.indexOf("\\n")) >= 0) {
+          const m = JSON.parse(buf.slice(0, nl)); buf = buf.slice(nl + 1);
+          out.push(m);
+          if (!handle) handle = m.result.content[0].text.match(/ctx_[0-9a-f]{16}/)[0];
+          const next = calls[out.length - 1];
+          if (next) send("jdogo_ctx", { handle, ...next }); else srv.stdin.end();
+        }
+      });
+      srv.on("exit", (code) => { console.log(JSON.stringify({ code, out })); });
+      send("lens_open", { path: "huge.csv" });`;
+    const r = spawnSync(process.execPath, ["-e", driver], { encoding: "utf8", timeout: 120000 });
+    const res = JSON.parse(r.stdout);
+    assert.strictEqual(res.code, 0, r.stderr);
+    assert.strictEqual(res.out.length, calls.length + 1);
+    const texts = res.out.map((m) => { assert.ok(!m.result.isError, m.result.content[0].text); return m.result.content[0].text; });
+    assert.ok(/rows=400000 streamed/.test(texts[0]), texts[0]);
+    assert.strictEqual(JSON.parse(texts[1]).value, 40000);
+    assert.strictEqual(JSON.parse(texts[2]).value, 199800000);
+    assert.strictEqual(JSON.parse(texts[3]).value, 399004);
+    assert.ok(/showing 1 of 1/.test(texts[4]) && /399999,g9,999/.test(texts[4]));
+    assert.ok(/rows 200001\.\.200003 of 400000/.test(texts[5]));
+    assert.ok(/100 of 400000 rows/.test(texts[6]));
+    assert.strictEqual(JSON.parse(texts[7]).recordCount, 400000);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log("✓ lens 4.2: a 50 MB file answered over stdio with a 40 MB JS heap and --max-memory-mb 8");

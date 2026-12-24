@@ -1,0 +1,635 @@
+// Lens handles for files bigger than --max-memory-mb: the rows stay in the file. One pass builds an index (the byte
+// offset where each row starts, the column types, the schema), then a row or a run of rows is read from disk when
+// an operation needs it. Rows read this way are the same values an in-memory handle holds (see table.ts).
+import { closeSync, fstatSync, openSync, readSync, statSync } from "fs";
+import { encode } from "jdogo";
+import { runCompute, verifyResult } from "jdogo/compute";
+import { encodeVerbatim } from "jdogo/prompt";
+import { VirtualToolResult, WHOLE_TEXT, exactInteger, incompleteReasons, normalizeQueryExpr, qualifyVerification, queryRows } from "./context";
+import { ColumnKind, ColumnKinds, estimateOneRowBytes, longNote, parseDelimited, quoteLongNumbers, typeRow, uniqueColumns, EXACT_DIGITS } from "./table";
+
+export type StreamKind = "csv" | "tsv" | "jsonl";
+
+export interface StreamedTable {
+  path: string;
+  kind: StreamKind;
+  /** Size and modification time when indexed: a read refuses a file that changed since. */
+  size: number;
+  mtimeMs: number;
+  /** offsets[i] is where row i starts; offsets[rowCount] is the end of the file. */
+  offsets: Float64Array;
+  rowCount: number;
+  /** CSV: the header's (unique) column names; JSONL: every key seen, in first-seen order. */
+  columns: string[];
+  /** CSV only: each column's type. */
+  kinds?: ColumnKind[];
+  /** One field:type per column, as compactFieldTypes gives it for the same rows in memory. */
+  fieldTypes: string;
+  notes: string[];
+  /** Why the rows are not the whole file (lines that could not be read); query results then say incomplete. */
+  incomplete?: string;
+  /** Memory the handle keeps (the offsets), charged against --max-memory-mb. */
+  indexBytes: number;
+}
+
+export class IndexLimitError extends Error {}
+
+export interface IndexOptions {
+  /** Most bytes the offsets may take. */
+  maxIndexBytes: number;
+  /** Bytes read from the file at a time. */
+  readBytes: number;
+}
+
+/** A growable list of row offsets that refuses to grow past maxBytes. */
+class Offsets {
+  arr = new Float64Array(1024);
+  n = 0;
+  constructor(private readonly maxBytes: number) {}
+  push(v: number): void {
+    if (this.n === this.arr.length) {
+      const cap = Math.floor(this.maxBytes / 8);
+      if (this.n >= cap) throw new IndexLimitError(`the index of row positions needs more than ${this.maxBytes} bytes`);
+      const grown = new Float64Array(Math.min(this.arr.length * 2, cap));
+      grown.set(this.arr);
+      this.arr = grown;
+    }
+    this.arr[this.n++] = v;
+  }
+  /** The offsets with `end` appended, trimmed to size. */
+  finish(end: number): Float64Array {
+    const out = new Float64Array(this.n + 1);
+    out.set(this.arr.subarray(0, this.n));
+    out[this.n] = end;
+    return out;
+  }
+}
+
+/** Reads a file front to back, keeping the bytes from `pos` on in `buf` (buf[0] is file offset `base`). */
+class Reader {
+  buf: Buffer;
+  base = 0;
+  len = 0;
+  pos = 0;
+  eof = false;
+  constructor(private readonly fd: number, readBytes: number) {
+    this.buf = Buffer.alloc(readBytes);
+  }
+  /** Reads more bytes after the ones held, dropping those before pos; false at the end of the file. */
+  more(): boolean {
+    if (this.eof) return false;
+    if (this.pos > 0) {
+      this.buf.copyWithin(0, this.pos, this.len);
+      this.base += this.pos;
+      this.len -= this.pos;
+      this.pos = 0;
+    }
+    if (this.len === this.buf.length) { // one record longer than the buffer
+      const grown = Buffer.alloc(this.buf.length * 2);
+      this.buf.copy(grown, 0, 0, this.len);
+      this.buf = grown;
+    }
+    const n = readSync(this.fd, this.buf, this.len, this.buf.length - this.len, this.base + this.len);
+    if (n === 0) { this.eof = true; return false; }
+    this.len += n;
+    return true;
+  }
+}
+
+/** compactFieldTypes, fed one row at a time. */
+class FieldTypes {
+  private readonly cols = new Map<string, { types: string[]; seen: number; nulls: number }>();
+  rows = 0;
+  add(row: Record<string, unknown>): void {
+    this.rows++;
+    for (const k of Object.keys(row)) {
+      let c = this.cols.get(k);
+      if (!c) this.cols.set(k, (c = { types: [], seen: 0, nulls: 0 }));
+      c.seen++;
+      const v = row[k];
+      if (v === null || v === undefined) { c.nulls++; continue; }
+      const t = Array.isArray(v) ? "arr" : typeof v === "number" ? "num" : typeof v === "boolean" ? "bool" : typeof v === "object" ? "obj" : "str";
+      if (!c.types.includes(t)) c.types.push(t);
+    }
+  }
+  keys(): string[] {
+    return [...this.cols.keys()];
+  }
+  toString(): string {
+    return [...this.cols]
+      .map(([k, c]) => (!c.types.length ? `${k}:null` : `${k}:${c.types.join("|")}${c.nulls || c.seen < this.rows ? "?" : ""}`))
+      .join(",");
+  }
+}
+
+/** The text of one CSV field as parseDelimited reads it (the quotes of a quoted field removed). */
+function unquote(raw: string): string {
+  if (raw.charCodeAt(0) !== 34) return raw;
+  let out = "", j = 1;
+  for (; j < raw.length; j++) {
+    if (raw[j] === '"') {
+      if (raw[j + 1] === '"') { out += '"'; j++; } else { j++; break; }
+    } else out += raw[j];
+  }
+  return out + raw.slice(j);
+}
+
+function indexDelimited(path: string, kind: "csv" | "tsv", opts: IndexOptions): StreamedTable {
+  const D = kind === "tsv" ? 9 : 44;
+  const fd = openSync(path, "r");
+  try {
+    const st = fstatSync(fd);
+    const rd = new Reader(fd, opts.readBytes);
+    const offsets = new Offsets(opts.maxIndexBytes);
+    const fs: number[] = [], fe: number[] = [], fq: boolean[] = [];
+    let nf = 0;
+    // Parses the record at rd.pos into fs/fe/fq; its end (after the line break), or -1 when more bytes are needed.
+    const parseRecord = (): number => {
+      const b = rd.buf, len = rd.len, eof = rd.eof;
+      let i = rd.pos;
+      nf = 0;
+      for (;;) {
+        const s = i;
+        let quoted = false;
+        if (i < len && b[i] === 34) {
+          quoted = true;
+          i++;
+          for (;;) {
+            if (i >= len) { if (!eof) return -1; throw new Error("unterminated quoted field"); }
+            if (b[i] === 34) {
+              if (i + 1 >= len && !eof) return -1;
+              if (b[i + 1] === 34) { i += 2; continue; }
+              i++;
+              break;
+            }
+            i++;
+          }
+        }
+        while (i < len && b[i] !== D && b[i] !== 10 && b[i] !== 13) i++;
+        fs[nf] = s; fe[nf] = i; fq[nf] = quoted; nf++;
+        if (i >= len) return eof ? i : -1;
+        if (b[i] === D) { i++; continue; }
+        if (b[i] === 13) {
+          if (i + 1 >= len && !eof) return -1;
+          return b[i + 1] === 10 ? i + 2 : i + 1;
+        }
+        return i + 1;
+      }
+    };
+    const value = (k: number) => unquote(rd.buf.toString("latin1", fs[k], fe[k])); // for typing only: ASCII is enough
+    rd.more();
+    if (rd.len >= 3 && rd.buf[0] === 0xef && rd.buf[1] === 0xbb && rd.buf[2] === 0xbf) rd.pos = 3; // BOM
+    let columns: string[] | undefined;
+    let ck: ColumnKinds | undefined;
+    let ragged = 0;
+    for (;;) {
+      if (rd.pos >= rd.len && !rd.more()) break;
+      const end = parseRecord();
+      if (end < 0) { rd.more(); continue; }
+      const blank = nf === 1 && (fe[0] === fs[0] || (fq[0] && value(0) === ""));
+      if (!blank) {
+        if (!columns) {
+          columns = uniqueColumns(parseDelimited(rd.buf.toString("utf8", rd.pos, end), kind === "tsv" ? "\t" : ",")[0] ?? []);
+          ck = new ColumnKinds(columns);
+        } else {
+          offsets.push(rd.base + rd.pos);
+          if (nf !== columns.length) ragged++;
+          for (let k = 0; k < columns.length; k++) {
+            if (k >= nf) ck!.observe(k, undefined);
+            else if (!fq[k] && fe[k] === fs[k]) ck!.observe(k, "");
+            else if (fq[k] || !ck!.settled(k)) ck!.observe(k, value(k));
+          }
+        }
+      }
+      rd.pos = end;
+      if (rd.eof && rd.pos >= rd.len) break;
+    }
+    if (!columns || !ck) throw new Error("the file is empty");
+    const kinds = ck.kinds();
+    const notes: string[] = [];
+    if (ragged) notes.push(`${ragged} rows had a different number of fields than the header (missing fields are null)`);
+    const asText = ck.asText();
+    if (asText.length) notes.push(`kept as text to stay exact (numbers with more than ${EXACT_DIGITS} significant digits or outside the 64-bit range): ${asText.join(", ")}`);
+    const fieldTypes = columns
+      .map((c, k) => (ck!.isEmpty(k) ? `${c}:null` : `${c}:${kinds[k] === "num" ? "num" : kinds[k] === "bool" ? "bool" : "str"}${ck!.hasNull[k] ? "?" : ""}`))
+      .join(",");
+    const rowCount = offsets.n;
+    const offs = offsets.finish(rd.base + rd.len);
+    return { path, kind, size: st.size, mtimeMs: st.mtimeMs, offsets: offs, rowCount, columns, kinds, fieldTypes, notes, indexBytes: offs.byteLength };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** One JSONL line as rowsFromFile reads it: the object, or null for a line that is not a JSON object. */
+function parseJsonLine(line: string): { row: Record<string, unknown> | null; long: number } {
+  try {
+    const q = quoteLongNumbers(line);
+    const v = JSON.parse(q.text);
+    return { row: v && typeof v === "object" && !Array.isArray(v) ? v : null, long: q.count };
+  } catch {
+    return { row: null, long: 0 };
+  }
+}
+
+function indexJsonLines(path: string, opts: IndexOptions): StreamedTable {
+  const fd = openSync(path, "r");
+  try {
+    const st = fstatSync(fd);
+    const rd = new Reader(fd, opts.readBytes);
+    const offsets = new Offsets(opts.maxIndexBytes);
+    const types = new FieldTypes();
+    let bad = 0, long = 0;
+    for (;;) {
+      if (rd.pos >= rd.len && !rd.more()) break;
+      let nl = rd.buf.indexOf(10, rd.pos);
+      if (nl < 0 || nl >= rd.len) {
+        if (rd.more()) continue;
+        nl = rd.len; // the last line, without a line break
+      }
+      const end = nl > rd.pos && rd.buf[nl - 1] === 13 ? nl - 1 : nl;
+      const line = rd.buf.toString("utf8", rd.pos, end);
+      if (line.trim()) {
+        const got = parseJsonLine(line);
+        long += got.long;
+        if (got.row) {
+          offsets.push(rd.base + rd.pos);
+          types.add(got.row);
+        } else bad++;
+      }
+      rd.pos = nl + 1;
+    }
+    const notes: string[] = [];
+    const skipped = bad ? `${bad} line${bad === 1 ? " was" : "s were"} not JSON objects and ${bad === 1 ? "was" : "were"} skipped` : "";
+    if (skipped) notes.push(skipped);
+    if (long) notes.push(longNote(long));
+    const offs = offsets.finish(rd.base + rd.len);
+    return {
+      path, kind: "jsonl", size: st.size, mtimeMs: st.mtimeMs, offsets: offs, rowCount: offsets.n,
+      columns: types.keys(), fieldTypes: types.toString(), notes, indexBytes: offs.byteLength,
+      ...(skipped ? { incomplete: skipped } : {}),
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Builds the index of a CSV, TSV or JSONL file in one pass; throws IndexLimitError past opts.maxIndexBytes. */
+export function indexTable(path: string, kind: StreamKind, opts: IndexOptions): StreamedTable {
+  return kind === "jsonl" ? indexJsonLines(path, opts) : indexDelimited(path, kind, opts);
+}
+
+/** Rows from..to (exclusive), read from the file. Throws if the file changed since it was indexed. */
+export function readRows(t: StreamedTable, from: number, to: number): Record<string, unknown>[] {
+  from = Math.max(0, from);
+  to = Math.min(t.rowCount, to);
+  if (to <= from) return [];
+  const st = statSync(t.path);
+  if (st.size !== t.size || st.mtimeMs !== t.mtimeMs) {
+    throw new Error(`${t.path} changed since it was opened; open it again with lens_open`);
+  }
+  const start = t.offsets[from], end = t.offsets[to];
+  const buf = Buffer.alloc(end - start);
+  const fd = openSync(t.path, "r");
+  try {
+    let got = 0;
+    while (got < buf.length) {
+      const n = readSync(fd, buf, got, buf.length - got, start + got);
+      if (n === 0) break;
+      got += n;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const text = buf.toString("utf8");
+  let rows: Record<string, unknown>[];
+  if (t.kind === "jsonl") {
+    rows = [];
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const r = parseJsonLine(line).row;
+      if (r) rows.push(r);
+    }
+  } else {
+    rows = parseDelimited(text, t.kind === "tsv" ? "\t" : ",").map((r) => typeRow(t.columns, t.kinds!, r));
+  }
+  if (rows.length !== to - from) throw new Error(`${t.path} changed since it was opened; open it again with lens_open`);
+  return rows;
+}
+
+/** Rows from..to in runs of at most about maxBytes of file each (a single longer row is one run). */
+export function* rowBatches(t: StreamedTable, from: number, to: number, maxBytes: number): Generator<{ start: number; rows: Record<string, unknown>[] }> {
+  to = Math.min(t.rowCount, to);
+  let j = Math.max(0, from);
+  while (j < to) {
+    let k = j + 1;
+    while (k < to && t.offsets[k + 1] - t.offsets[j] <= maxBytes) k++;
+    yield { start: j, rows: readRows(t, j, k) };
+    j = k;
+  }
+}
+
+// ------------------------------------------------------------------ jdogo_ctx on a streamed handle
+
+/** Most rows one runCompute call accepts (jdogo/compute MAX_DATASET_ROWS). */
+export const COMPUTE_MAX_ROWS = 1_000_000;
+
+export interface StreamOpContext {
+  handle: string;
+  tool: string;
+  /** Most memory an operation may hold while it runs (the rows of a query): half of --max-memory-mb. */
+  workBytes: number;
+  /** Bytes of the file read at a time. */
+  readBytes: number;
+  ttlSeconds: number;
+  mode: "readable" | "compact";
+}
+
+export const STREAMED_OPS = ["query", "lookup", "slice", "describe", "snapshot", "release"];
+
+function getPath(r: Record<string, unknown>, path: string): unknown {
+  if (!path.includes(".")) return r[path];
+  let cur: unknown = r;
+  for (const p of path.split(".")) {
+    if (cur === null || typeof cur !== "object" || Array.isArray(cur) || !(p in (cur as object))) return undefined;
+    cur = (cur as Record<string, unknown>)[p];
+  }
+  return cur;
+}
+
+/**
+ * A CSV cell is a slice of the text of the run of rows it was read with, and keeps all that text in memory while it
+ * is kept: values held past their run (query rows, lookup matches) are copied.
+ */
+function detach(v: unknown): unknown {
+  return typeof v === "string" && v.length >= 13 ? Buffer.from(v, "utf8").toString("utf8") : v;
+}
+
+function detachRow(r: Record<string, unknown>): Record<string, unknown> {
+  const o: Record<string, unknown> = {};
+  for (const k of Object.keys(r)) o[k] = detach(r[k]);
+  return o;
+}
+
+function encodeRows(rows: Record<string, unknown>[], mode: "readable" | "compact"): string {
+  try {
+    return mode === "compact" ? encode(rows) : encodeVerbatim(rows);
+  } catch {
+    return JSON.stringify(rows);
+  }
+}
+
+/** The columns an expression may name: every column whose name appears in it as a whole word. */
+export function referencedColumns(columns: string[], expr: string): string[] {
+  const word = /[A-Za-z0-9_]/;
+  return columns.filter((c) => {
+    for (let i = expr.indexOf(c); i >= 0; i = expr.indexOf(c, i + 1)) {
+      const before = expr[i - 1], after = expr[i + c.length];
+      if ((!before || !word.test(before)) && (!after || !word.test(after))) return true;
+    }
+    return false;
+  });
+}
+
+const SIMPLE_AGG = /^(count|sum|avg|min|max)(?:\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\))?(?:\s+where\s+(.+))?$/i;
+
+/** count, sum(col), avg(col), min(col), max(col), each with an optional where: the queries a streamed file answers in parts. */
+function simpleAggregate(expr: string): { agg: string; col?: string; where?: string } | null {
+  const m = SIMPLE_AGG.exec(expr.trim());
+  if (!m) return null;
+  const agg = m[1].toLowerCase();
+  if ((agg === "count") !== (m[2] === undefined)) return null;
+  return { agg, col: m[2], where: m[3] };
+}
+
+function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string, unknown>): VirtualToolResult {
+  const rawExpr = typeof args.expr === "string" ? args.expr.trim() : "";
+  if (!rawExpr) return { isError: true, text: `Missing required parameter "expr" for jdogo_query.` };
+  const normalized = normalizeQueryExpr(rawExpr);
+  const cols = referencedColumns(t.columns, `${rawExpr} ${normalized}`);
+  const all = cols.length === t.columns.length;
+  const project = (r: Record<string, unknown>) => {
+    const o: Record<string, unknown> = {};
+    for (const k of all ? Object.keys(r) : cols) if (k in r) o[k] = detach(r[k]);
+    return o;
+  };
+
+  // 1. the columns the query names, for every row, when they fit: the same answer as an in-memory handle
+  let projectedBytes = 0;
+  if (t.rowCount <= COMPUTE_MAX_ROWS) {
+    const rows: Record<string, unknown>[] = [];
+    let fits = true;
+    outer: for (const b of rowBatches(t, 0, t.rowCount, c.readBytes)) {
+      for (const r of b.rows) {
+        const p = project(r);
+        projectedBytes += estimateOneRowBytes(p);
+        if (projectedBytes > c.workBytes) { fits = false; break outer; }
+        rows.push(p);
+      }
+    }
+    if (fits) return queryRows({ handle: c.handle, version: 1, tool: c.tool, incomplete: t.incomplete }, rows, args);
+  }
+
+  // 2. count / sum / avg / min / max [where ...]: computed over runs of rows that fit, then combined
+  const simple = simpleAggregate(rawExpr) ?? simpleAggregate(normalized);
+  if (!simple) {
+    const sample = readRows(t, 0, Math.min(t.rowCount, 200)).map(project);
+    const probe = runCompute(normalized, sample);
+    if (!probe.ok && probe.error && !/tie|non-numeric/i.test(probe.error)) {
+      return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${probe.error}` };
+    }
+    const why = t.rowCount > COMPUTE_MAX_ROWS
+      ? `the file has ${t.rowCount} rows, more than the ${COMPUTE_MAX_ROWS} one query can hold at once`
+      : `the columns it uses (${cols.join(", ") || "none"}) need more than ${c.workBytes} bytes in memory, half of --max-memory-mb`;
+    return {
+      isError: true,
+      text: `jdogo_query on ${c.handle}: "${rawExpr}" needs all its rows in memory at once, and ${why}. ` +
+        `This file is streamed from disk: count, sum, avg, min and max (with where) work at any size; ` +
+        `group by, count distinct and median need a larger --max-memory-mb.`,
+    };
+  }
+  const expr = simpleAggregate(rawExpr) ? rawExpr : normalized;
+  const { agg, col, where } = simple;
+  const withWhere = (head: string, extra?: string) => {
+    const cond = [where && extra ? `(${where})` : where, extra].filter(Boolean).join(" and ");
+    return cond ? `${head} where ${cond}` : head;
+  };
+  // whole-number part totals add exactly (BigInt); once a part is fractional the rest adds as floats
+  let total = 0, exact = 0n, n = 0, matched = 0, chunks = 0, skipped = 0, integral = true;
+  const addPart = (v: unknown) => {
+    if (typeof v === "string" && WHOLE_TEXT.test(v)) exact += BigInt(v);
+    else if (typeof v === "number" && Number.isSafeInteger(v)) exact += BigInt(v);
+    else { integral = false; total += Number(v); }
+  };
+  let best: number | string | null = null;
+  let verified = "passed";
+  const run = (e: string, rows: Record<string, unknown>[]) => {
+    const r = runCompute(e, rows);
+    if (!r.ok) throw new Error(r.error ?? "evaluation failed");
+    if (verified === "passed") {
+      const v = verifyResult(e, rows, r.value);
+      if (v !== "passed") verified = v;
+    }
+    return r;
+  };
+  // as in memory, an aggregate over a column with text such as "N/A" skips those cells and says how many
+  const numericOnly = (rows: Record<string, unknown>[]) => {
+    const kept = rows.filter((r) => {
+      const v = getPath(r, col!);
+      return v === null || v === undefined || (typeof v === "number" && Number.isFinite(v));
+    });
+    if (kept.length === rows.length) return rows;
+    const count = (rs: Record<string, unknown>[]) => (where ? (runCompute(`count where ${where}`, rs).value as number) : rs.length);
+    skipped += count(rows) - count(kept);
+    return kept;
+  };
+  const aggregate = (e: string, rows: Record<string, unknown>[]) => {
+    const r = runCompute(e, rows);
+    return !r.ok && r.error && /non-numeric/i.test(r.error) ? numericOnly(rows) : rows;
+  };
+  const flush = (rows: Record<string, unknown>[]) => {
+    if (!rows.length) return;
+    chunks++;
+    if (agg === "count") {
+      const r = run(withWhere("count"), rows);
+      addPart(r.value);
+      matched += r.value as number;
+    } else if (agg === "sum" || agg === "avg") {
+      const e = withWhere(`sum(${col})`);
+      const rs = aggregate(e, rows);
+      const r = run(e, rs);
+      addPart(r.value);
+      matched += r.matched_rows ?? 0;
+      if (agg === "avg") n += run(withWhere("count", `${col} is not null`), rs).value as number;
+    } else {
+      const e = withWhere(`${agg}(${col})`);
+      const r = run(e, aggregate(e, rows));
+      matched += r.matched_rows ?? 0;
+      const v = r.value as number | string | null;
+      if (v !== null) {
+        if (best !== null && typeof best !== typeof v) throw new Error(`Mixed text and numbers in ${agg}`);
+        if (best === null || (agg === "min" ? v < best : v > best)) best = v;
+      }
+    }
+  };
+  try {
+    let chunk: Record<string, unknown>[] = [];
+    let bytes = 0;
+    for (const b of rowBatches(t, 0, t.rowCount, c.readBytes)) {
+      for (const r of b.rows) {
+        const p = project(r);
+        const pb = estimateOneRowBytes(p);
+        if (chunk.length && (bytes + pb > c.workBytes || chunk.length >= COMPUTE_MAX_ROWS)) {
+          flush(chunk);
+          chunk = [];
+          bytes = 0;
+        }
+        chunk.push(p);
+        bytes += pb;
+      }
+    }
+    flush(chunk);
+  } catch (e) {
+    return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${(e as Error).message}` };
+  }
+  const sum = integral ? exactInteger(exact) : total + Number(exact);
+  const value = agg === "count" || agg === "sum" ? sum : agg === "avg" ? (n ? Number(sum) / n : null) : best;
+  if (verified === "passed" && (agg === "sum" || agg === "avg") && !integral && chunks > 1) {
+    verified = `not checked: summed in ${chunks} parts (a total of fractions can differ in the last digit from one pass)`;
+  }
+  // values left out, or lines skipped when the file was indexed, make the answer incomplete: never "passed"
+  const reasons = incompleteReasons({ incomplete: t.incomplete });
+  if (skipped) reasons.push(skipped === 1 ? "1 value is not a number and was left out" : `${skipped} values are not numbers and were left out`);
+  verified = qualifyVerification(verified, reasons);
+  const payload = {
+    handle: c.handle, version: 1, expr, value, matched_rows: matched, ...(skipped ? { skipped_non_numeric: skipped } : {}),
+    total_rows: t.rowCount, complete: reasons.length === 0, verified, streamed: `read from disk in ${chunks} part${chunks === 1 ? "" : "s"}`,
+  };
+  return { text: JSON.stringify(payload), verified: verified === "passed" };
+}
+
+/** jdogo_ctx (or a jdogo_<op> tool) on a streamed handle. Release is the caller's: it owns the store. */
+export function streamedOp(t: StreamedTable, c: StreamOpContext, op: string, args: Record<string, unknown>): VirtualToolResult {
+  if (!op) return { isError: true, text: `Missing required parameter "op" (query|lookup|slice|describe|snapshot|release).` };
+  if (typeof args.version === "number" && Number.isInteger(args.version) && args.version >= 1 && args.version !== 1) {
+    return { isError: true, text: `Version v${String(args.version)} not found for ${c.handle} (available: [1]).` };
+  }
+  if (op === "diff") {
+    return {
+      isError: true,
+      text: `diff is not available on ${c.handle}: the file (${t.size} bytes) is streamed from disk because it does not fit in ` +
+        `--max-memory-mb, and a diff needs two versions of every row in memory. Use query or lookup instead.`,
+    };
+  }
+  try {
+    if (op === "describe") {
+      return {
+        text: JSON.stringify({
+          protocol: "jcp/1.0", handle: c.handle, tool: c.tool, version: 1, availableVersions: [1], recordCount: t.rowCount,
+          idField: null, wrapperKey: null, fields: t.columns, jsonTokens: Math.round(t.size / 4),
+          ttlSeconds: c.ttlSeconds, capabilities: STREAMED_OPS,
+          streamed: { file_bytes: t.size, index_bytes: t.indexBytes, note: "read from disk: diff is not available" },
+          schema: t.fieldTypes,
+        }),
+      };
+    }
+    if (op === "slice" || op === "snapshot") {
+      let offset = 0, limit: number;
+      if (op === "slice") {
+        offset = typeof args.offset === "number" && Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+        const raw = typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit >= 1 ? args.limit : 20;
+        limit = Math.min(raw, 200);
+      } else {
+        limit = typeof args.maxRows === "number" && Number.isInteger(args.maxRows) && args.maxRows >= 1 ? Math.min(args.maxRows, 2000) : 500;
+      }
+      let page = readRows(t, offset, offset + limit);
+      if (op === "snapshot") {
+        const fmt = args.format === "json" ? "json" : "jdogo";
+        const body = fmt === "json" ? JSON.stringify(page) : encodeRows(page, c.mode);
+        const capped = page.length < t.rowCount;
+        return { text: `${c.handle} snapshot (v1, ${page.length} of ${t.rowCount} rows${capped ? ", capped by maxRows" : ""}, format=${fmt}):\n${body}` };
+      }
+      const fields = Array.isArray(args.fields) ? args.fields.filter((f): f is string => typeof f === "string") : undefined;
+      if (fields && fields.length) {
+        page = page.map((r) => {
+          const o: Record<string, unknown> = {};
+          for (const f of fields) {
+            const v = getPath(r, f);
+            if (v !== undefined) o[f] = v;
+          }
+          return o;
+        });
+      }
+      const end = Math.min(offset + page.length, t.rowCount);
+      const header = `${c.handle} (v1) slice: rows ${offset + 1}..${end} of ${t.rowCount}` +
+        (end < t.rowCount ? ` (next offset: ${end})` : " (end of dataset)");
+      return { text: `${header}\n${page.length ? encodeRows(page, c.mode) : "[]"}` };
+    }
+    if (op === "lookup") {
+      const field = typeof args.field === "string" ? args.field.trim() : "";
+      if (!field) return { isError: true, text: `Missing required parameter "field" for jdogo_lookup.` };
+      const target = args.value;
+      const raw = typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit >= 1 ? args.limit : 20;
+      const limit = Math.min(raw, 100);
+      const matches: Record<string, unknown>[] = [];
+      let totalMatches = 0;
+      for (const b of rowBatches(t, 0, t.rowCount, c.readBytes)) {
+        for (const r of b.rows) {
+          const v = getPath(r, field);
+          if (v === target || (typeof v === "number" && typeof target === "string" && String(v) === target)) {
+            totalMatches++;
+            if (matches.length < limit) matches.push(detachRow(r));
+          }
+        }
+      }
+      if (!matches.length) return { text: `${c.handle} (v1) lookup ${field}=${JSON.stringify(target)}: 0 matches.` };
+      return {
+        text: `${c.handle} (v1) lookup ${field}=${JSON.stringify(target)}: showing ${matches.length} of ${totalMatches} match(es)\n${encodeRows(matches, c.mode)}`,
+      };
+    }
+    if (op === "query") return streamedQuery(t, c, args);
+  } catch (e) {
+    return { isError: true, text: `jdogo_${op} error on ${c.handle}: ${(e as Error).message}` };
+  }
+  return { isError: true, text: `Unknown JDogo virtual tool: jdogo_${op}` };
+}

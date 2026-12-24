@@ -421,6 +421,11 @@ export class ContextStore {
     }
   }
 
+  /** Whether the handle is in memory now; unlike get, it does not count as a use or load it from disk. */
+  has(handle: string): boolean {
+    return this.entries.has(handle);
+  }
+
   get(handle: string): ContextEntry | undefined {
     this.evictExpired();
     let e = this.entries.get(handle);
@@ -475,10 +480,11 @@ export class ContextStore {
     jsonTokens: number,
     pagedArgs?: string,
     memBytes?: number, // bytes to charge against maxBytes, when the caller knows better than the raw text's size
-    incomplete?: string, // why the rows are not the whole source; query results report it and never say "passed"
+    opts: { persist?: boolean; incomplete?: string } = {}, // persist: false keeps the entry out of --context-dir (its rows are not the data); incomplete: why the rows are not the whole source, so query results never say "passed"
   ): { entry: ContextEntry; delta: DeltaDiff | null } {
     this.evictExpired();
     const now = this.clock();
+    const incomplete = opts.incomplete;
     const rawBytes = memBytes ?? Buffer.byteLength(rawText, "utf8");
     const fingerprint = sha256(rawText);
     const idField = detectIdField(rows);
@@ -564,7 +570,7 @@ export class ContextStore {
     this.entries.set(handle, entry);
     this.byCallKey.set(`${this.sessionId}\0${tool}\0${argsKey}`, handle);
     this.totalBytes += rawBytes;
-    this.persistEntry(entry);
+    if (opts.persist !== false) this.persistEntry(entry);
     this.enforceBudget();
     return { entry, delta };
   }
@@ -706,7 +712,7 @@ export function formatDeltaSync(delta: DeltaDiff, tool: string, mode: "readable"
 }
 
 /** Why a result over this snapshot does not cover the whole source: a paged upstream call, or rows lost on import. */
-function incompleteReasons(snap: VersionSnapshot): string[] {
+export function incompleteReasons(snap: { pagedArgs?: string; incomplete?: string }): string[] {
   const reasons: string[] = [];
   if (snap.pagedArgs) reasons.push(`computed over a paged subset (${snap.pagedArgs})`);
   if (snap.incomplete) reasons.push(snap.incomplete);
@@ -714,16 +720,16 @@ function incompleteReasons(snap: VersionSnapshot): string[] {
 }
 
 /** A check that passed over incomplete input is reported as incomplete, never as an unqualified "passed". */
-function qualifyVerification(verification: string, reasons: string[]): string {
+export function qualifyVerification(verification: string, reasons: string[]): string {
   return reasons.length && verification === "passed" ? `incomplete: ${reasons.join("; ")}` : verification;
 }
 
-const WHOLE_TEXT = /^-?\d+$/;
+export const WHOLE_TEXT = /^-?\d+$/;
 /** A whole number kept as text because it has more than 15 digits (never a code such as "00042"). */
 const LONG_WHOLE_TEXT = /^-?[1-9]\d{15,}$/;
 
 /** An exact integer total as a number when a number holds it, else its digits. */
-function exactInteger(t: bigint): number | string {
+export function exactInteger(t: bigint): number | string {
   const n = Number(t);
   return Number.isSafeInteger(n) ? n : t.toString();
 }
@@ -1125,185 +1131,7 @@ export function executeVirtualTool(
   }
 
   if (name === "jdogo_query") {
-    const rawExpr = typeof args.expr === "string" ? args.expr.trim() : "";
-    if (!rawExpr) return { isError: true, text: `Missing required parameter "expr" for jdogo_query.` };
-    const wantVerify = args.verify !== false;
-    const partialFields = snap.pagedArgs
-      ? {
-          partial: true,
-          paging_args: snap.pagedArgs,
-          partial_warning: `Computed over a paged subset (${snap.pagedArgs}), not the full dataset; re-call ${entry.tool || "the tool"} without limit/offset for complete data.`,
-        }
-      : {};
-    let expr = rawExpr;
-    let res = runCompute(expr, snap.rows, { withRefs: true });
-    if (!res.ok) {
-      const normalized = normalizeQueryExpr(rawExpr);
-      if (normalized !== rawExpr) {
-        const retry = runCompute(normalized, snap.rows, { withRefs: true });
-        if (retry.ok || (retry.error && (/tie/i.test(retry.error) || /non-numeric/i.test(retry.error)))) {
-          expr = normalized;
-          res = retry;
-        }
-      }
-      // Multi-column group by (e.g. `group by action, result with count()`)
-      if (!res.ok) {
-        const multi = runMultiColumnGroupBy(normalized, snap.rows);
-        if (multi) {
-          return {
-            text: JSON.stringify({
-              handle,
-              version: snap.version,
-              expr: normalized,
-              columns: multi.columns,
-              value: multi.value,
-              total_groups: multi.totalGroups,
-              total_rows: snap.rows.length,
-              verified: "not checked: group-by-multi",
-              ...partialFields,
-            }),
-            verified: false,
-          };
-        }
-      }
-    }
-    if (!res.ok && res.error && /tie/i.test(res.error)) {
-      const tie = resolveGroupByTie(normalizeQueryExpr(expr), res.error, snap.rows);
-      if (tie) {
-        return {
-          text: JSON.stringify({
-            handle,
-            version: snap.version,
-            expr,
-            value: tie.groups.map((g) => g.group),
-            leaders: tie.leaders,
-            tied: true,
-            tied_at_position: tie.tied_at_position,
-            cutoff_score: tie.cutoff_score,
-            tied_at_cutoff: tie.tied_at_cutoff,
-            tied_at_cutoff_count: tie.tied_at_cutoff_count,
-            groups: tie.groups,
-            ...(tie.truncated ? { truncated: true } : {}),
-            total_rows: snap.rows.length,
-            verified: "not checked: group-by-tie",
-            ...partialFields,
-          }),
-          verified: false,
-        };
-      }
-    }
-    // Recover gracefully when an aggregate hits dirty non-numeric string values (e.g. "N/A"). The values left out make
-    // the answer incomplete, so it is never reported as "passed" -- except whole numbers kept as text to stay exact
-    // (more than 15 digits), which a sum adds in exactly instead of leaving out.
-    if (!res.ok && res.error && /non-numeric/i.test(res.error)) {
-      const am = /^(avg|sum|min|max|median)\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)(?:\s+where\s+(.+))?$/i.exec(expr);
-      if (am) {
-        const aggName = am[1].toLowerCase();
-        const col = am[2];
-        const whereClause = am[3];
-        const skippedRows: Record<string, unknown>[] = [];
-        const cleanedRows = snap.rows.filter((r) => {
-          const v = col.includes(".") ? getDotPath(r, col) : r[col];
-          if (v === null || v === undefined) return true; // runCompute already ignores null/missing
-          if (typeof v === "number" && Number.isFinite(v)) return true;
-          skippedRows.push(r);
-          return false;
-        });
-        if (skippedRows.length > 0 && cleanedRows.length > 0) {
-          const cleanRes = runCompute(expr, cleanedRows, { withRefs: true });
-          if (cleanRes.ok) {
-            // the skipped values the query's filter would have matched; past 10,000 skipped rows only their number is
-            // known (from two counts), and none is added in
-            let skippedValues: unknown[] | null = null;
-            let skippedCount = skippedRows.length;
-            if (!whereClause) skippedValues = skippedRows.map((r) => (col.includes(".") ? getDotPath(r, col) : r[col]));
-            else if (skippedRows.length <= 10_000) {
-              skippedValues = skippedRows
-                .filter((r) => { const c = runCompute(`count where ${whereClause}`, [r]); return c.ok && c.value === 1; })
-                .map((r) => (col.includes(".") ? getDotPath(r, col) : r[col]));
-            } else {
-              const allMatched = runCompute(`count where ${whereClause}`, snap.rows);
-              const cleanMatched = runCompute(`count where ${whereClause}`, cleanedRows);
-              if (allMatched.ok && cleanMatched.ok && typeof allMatched.value === "number" && typeof cleanMatched.value === "number") {
-                skippedCount = Math.max(0, allMatched.value - cleanMatched.value);
-              }
-            }
-            if (skippedValues) skippedCount = skippedValues.length;
-            const baseVerification = wantVerify ? verifyResult(expr, cleanedRows, cleanRes.value) : "skipped";
-            const cleanTotal = cleanRes.value;
-            const canAddExactly = aggName === "sum" && skippedValues !== null && skippedValues.length > 0
-              && skippedValues.every((v) => typeof v === "string" && LONG_WHOLE_TEXT.test(v))
-              && (typeof cleanTotal === "number" ? Number.isSafeInteger(cleanTotal) : typeof cleanTotal === "string" && WHOLE_TEXT.test(cleanTotal));
-            const reasons = incompleteReasons(snap);
-            if (canAddExactly) {
-              const total = (skippedValues as string[]).reduce((t, v) => t + BigInt(v), BigInt(cleanTotal as number | string));
-              const verification = qualifyVerification(baseVerification, reasons);
-              return {
-                text: JSON.stringify({
-                  handle,
-                  version: snap.version,
-                  expr,
-                  value: exactInteger(total),
-                  matched_rows: (cleanRes.matched_rows ?? cleanedRows.length) + skippedCount,
-                  added_exactly_from_text: skippedCount,
-                  total_rows: snap.rows.length,
-                  complete: reasons.length === 0,
-                  verified: verification,
-                  ...partialFields,
-                }),
-                verified: verification === "passed",
-              };
-            }
-            const skippedNonNumeric = skippedCount;
-            if (skippedNonNumeric > 0) {
-              reasons.push(skippedNonNumeric === 1 ? "1 value is not a number and was left out" : `${skippedNonNumeric} values are not numbers and were left out`);
-            }
-            const verification = qualifyVerification(baseVerification, reasons);
-            return {
-              text: JSON.stringify({
-                handle,
-                version: snap.version,
-                expr,
-                value: cleanRes.value,
-                matched_rows: cleanRes.matched_rows ?? cleanedRows.length,
-                skipped_non_numeric: skippedNonNumeric,
-                total_rows: snap.rows.length,
-                complete: reasons.length === 0,
-                verified: verification,
-                ...partialFields,
-              }),
-              verified: verification === "passed",
-            };
-          }
-        }
-      }
-    }
-    if (!res.ok) {
-      return { isError: true, text: `jdogo_query error on ${handle} (v${snap.version}): ${res.error ?? "evaluation failed"}` };
-    }
-    const grouped = groupByDetails(expr, snap.rows, res.value);
-    const reasons = incompleteReasons(snap);
-    const verification = qualifyVerification(
-      !wantVerify ? "skipped" : grouped ? grouped.verified : verifyResult(expr, snap.rows, res.value),
-      reasons,
-    );
-    const matchedRows = res.matched_rows ?? snap.rows.length;
-    const zeroHints = (matchedRows === 0 || res.value === 0) ? zeroMatchValueHints(expr, snap.rows) : undefined;
-    const payload = {
-      handle,
-      version: snap.version,
-      expr,
-      value: res.value,
-      ...(grouped ? { groups: grouped.groups, total_groups: grouped.total_groups } : {}),
-      matched_rows: matchedRows,
-      total_rows: snap.rows.length,
-      complete: reasons.length === 0,
-      verified: verification,
-      ...partialFields,
-      ...(zeroHints ? { hint: zeroHints } : {}),
-      ...(res.row_refs ? { row_refs: res.row_refs.slice(0, 20), row_refs_total: res.row_refs.length } : {}),
-    };
-    return { text: JSON.stringify(payload), verified: verification === "passed" };
+    return queryRows({ handle, version: snap.version, tool: entry.tool, pagedArgs: snap.pagedArgs, incomplete: snap.incomplete }, snap.rows, args);
   }
 
   if (name === "jdogo_slice") {
@@ -1366,4 +1194,195 @@ export function executeVirtualTool(
   }
 
   return { isError: true, text: `Unknown JDogo virtual tool: ${name}` };
+}
+
+/**
+ * jdogo_query over a list of rows: runCompute with its fallbacks (normalized word order, multi-column group by,
+ * ties, dirty non-numeric values) and the independent check. `ctx` names the handle the rows belong to.
+ */
+export function queryRows(
+  ctx: { handle: string; version: number; tool: string; pagedArgs?: string; incomplete?: string },
+  rows: Record<string, unknown>[],
+  args: Record<string, unknown>,
+): VirtualToolResult {
+  const handle = ctx.handle;
+  const rawExpr = typeof args.expr === "string" ? args.expr.trim() : "";
+  if (!rawExpr) return { isError: true, text: `Missing required parameter "expr" for jdogo_query.` };
+  const wantVerify = args.verify !== false;
+  const partialFields = ctx.pagedArgs
+    ? {
+        partial: true,
+        paging_args: ctx.pagedArgs,
+        partial_warning: `Computed over a paged subset (${ctx.pagedArgs}), not the full dataset; re-call ${ctx.tool || "the tool"} without limit/offset for complete data.`,
+      }
+    : {};
+  let expr = rawExpr;
+  let res = runCompute(expr, rows, { withRefs: true });
+  if (!res.ok) {
+    const normalized = normalizeQueryExpr(rawExpr);
+    if (normalized !== rawExpr) {
+      const retry = runCompute(normalized, rows, { withRefs: true });
+      if (retry.ok || (retry.error && (/tie/i.test(retry.error) || /non-numeric/i.test(retry.error)))) {
+        expr = normalized;
+        res = retry;
+      }
+    }
+    // Multi-column group by (e.g. `group by action, result with count()`)
+    if (!res.ok) {
+      const multi = runMultiColumnGroupBy(normalized, rows);
+      if (multi) {
+        return {
+          text: JSON.stringify({
+            handle,
+            version: ctx.version,
+            expr: normalized,
+            columns: multi.columns,
+            value: multi.value,
+            total_groups: multi.totalGroups,
+            total_rows: rows.length,
+            verified: "not checked: group-by-multi",
+            ...partialFields,
+          }),
+          verified: false,
+        };
+      }
+    }
+  }
+  if (!res.ok && res.error && /tie/i.test(res.error)) {
+    const tie = resolveGroupByTie(normalizeQueryExpr(expr), res.error, rows);
+    if (tie) {
+      return {
+        text: JSON.stringify({
+          handle,
+          version: ctx.version,
+          expr,
+          value: tie.groups.map((g) => g.group),
+          leaders: tie.leaders,
+          tied: true,
+          tied_at_position: tie.tied_at_position,
+          cutoff_score: tie.cutoff_score,
+          tied_at_cutoff: tie.tied_at_cutoff,
+          tied_at_cutoff_count: tie.tied_at_cutoff_count,
+          groups: tie.groups,
+          ...(tie.truncated ? { truncated: true } : {}),
+          total_rows: rows.length,
+          verified: "not checked: group-by-tie",
+          ...partialFields,
+        }),
+        verified: false,
+      };
+    }
+  }
+  // Recover gracefully when an aggregate hits dirty non-numeric string values (e.g. "N/A"). The values left out make
+  // the answer incomplete, so it is never reported as "passed" -- except whole numbers kept as text to stay exact
+  // (more than 15 digits), which a sum adds in exactly instead of leaving out.
+  if (!res.ok && res.error && /non-numeric/i.test(res.error)) {
+    const am = /^(avg|sum|min|max|median)\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)(?:\s+where\s+(.+))?$/i.exec(expr);
+    if (am) {
+      const aggName = am[1].toLowerCase();
+      const col = am[2];
+      const whereClause = am[3];
+      const skippedRows: Record<string, unknown>[] = [];
+      const cleanedRows = rows.filter((r) => {
+        const v = col.includes(".") ? getDotPath(r, col) : r[col];
+        if (v === null || v === undefined) return true; // runCompute already ignores null/missing
+        if (typeof v === "number" && Number.isFinite(v)) return true;
+        skippedRows.push(r);
+        return false;
+      });
+      if (skippedRows.length > 0 && cleanedRows.length > 0) {
+        const cleanRes = runCompute(expr, cleanedRows, { withRefs: true });
+        if (cleanRes.ok) {
+          // the skipped values the query's filter would have matched; past 10,000 skipped rows only their number is
+          // known (from two counts), and none is added in
+          let skippedValues: unknown[] | null = null;
+          let skippedCount = skippedRows.length;
+          if (!whereClause) skippedValues = skippedRows.map((r) => (col.includes(".") ? getDotPath(r, col) : r[col]));
+          else if (skippedRows.length <= 10_000) {
+            skippedValues = skippedRows
+              .filter((r) => { const c = runCompute(`count where ${whereClause}`, [r]); return c.ok && c.value === 1; })
+              .map((r) => (col.includes(".") ? getDotPath(r, col) : r[col]));
+          } else {
+            const allMatched = runCompute(`count where ${whereClause}`, rows);
+            const cleanMatched = runCompute(`count where ${whereClause}`, cleanedRows);
+            if (allMatched.ok && cleanMatched.ok && typeof allMatched.value === "number" && typeof cleanMatched.value === "number") {
+              skippedCount = Math.max(0, allMatched.value - cleanMatched.value);
+            }
+          }
+          if (skippedValues) skippedCount = skippedValues.length;
+          const baseVerification = wantVerify ? verifyResult(expr, cleanedRows, cleanRes.value) : "skipped";
+          const cleanTotal = cleanRes.value;
+          const canAddExactly = aggName === "sum" && skippedValues !== null && skippedValues.length > 0
+            && skippedValues.every((v) => typeof v === "string" && LONG_WHOLE_TEXT.test(v))
+            && (typeof cleanTotal === "number" ? Number.isSafeInteger(cleanTotal) : typeof cleanTotal === "string" && WHOLE_TEXT.test(cleanTotal));
+          const reasons = incompleteReasons(ctx);
+          if (canAddExactly) {
+            const total = (skippedValues as string[]).reduce((t, v) => t + BigInt(v), BigInt(cleanTotal as number | string));
+            const verification = qualifyVerification(baseVerification, reasons);
+            return {
+              text: JSON.stringify({
+                handle,
+                version: ctx.version,
+                expr,
+                value: exactInteger(total),
+                matched_rows: (cleanRes.matched_rows ?? cleanedRows.length) + skippedCount,
+                added_exactly_from_text: skippedCount,
+                total_rows: rows.length,
+                complete: reasons.length === 0,
+                verified: verification,
+                ...partialFields,
+              }),
+              verified: verification === "passed",
+            };
+          }
+          const skippedNonNumeric = skippedCount;
+          if (skippedNonNumeric > 0) {
+            reasons.push(skippedNonNumeric === 1 ? "1 value is not a number and was left out" : `${skippedNonNumeric} values are not numbers and were left out`);
+          }
+          const verification = qualifyVerification(baseVerification, reasons);
+          return {
+            text: JSON.stringify({
+              handle,
+              version: ctx.version,
+              expr,
+              value: cleanRes.value,
+              matched_rows: cleanRes.matched_rows ?? cleanedRows.length,
+              skipped_non_numeric: skippedNonNumeric,
+              total_rows: rows.length,
+              complete: reasons.length === 0,
+              verified: verification,
+              ...partialFields,
+            }),
+            verified: verification === "passed",
+          };
+        }
+      }
+    }
+  }
+  if (!res.ok) {
+    return { isError: true, text: `jdogo_query error on ${handle} (v${ctx.version}): ${res.error ?? "evaluation failed"}` };
+  }
+  const grouped = groupByDetails(expr, rows, res.value);
+  const reasons = incompleteReasons(ctx);
+  const verification = qualifyVerification(
+    !wantVerify ? "skipped" : grouped ? grouped.verified : verifyResult(expr, rows, res.value),
+    reasons,
+  );
+  const matchedRows = res.matched_rows ?? rows.length;
+  const zeroHints = (matchedRows === 0 || res.value === 0) ? zeroMatchValueHints(expr, rows) : undefined;
+  const payload = {
+    handle,
+    version: ctx.version,
+    expr,
+    value: res.value,
+    ...(grouped ? { groups: grouped.groups, total_groups: grouped.total_groups } : {}),
+    matched_rows: matchedRows,
+    total_rows: rows.length,
+    complete: reasons.length === 0,
+    verified: verification,
+    ...partialFields,
+    ...(zeroHints ? { hint: zeroHints } : {}),
+    ...(res.row_refs ? { row_refs: res.row_refs.slice(0, 20), row_refs_total: res.row_refs.length } : {}),
+  };
+  return { text: JSON.stringify(payload), verified: verification === "passed" };
 }

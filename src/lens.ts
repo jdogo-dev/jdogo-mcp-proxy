@@ -7,6 +7,11 @@ import { extname, isAbsolute, join, relative, resolve, sep } from "path";
 import { createInterface } from "readline";
 import { ContextStore, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
 import { countTokens } from "./tokens";
+import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, quoteLongNumbers, typedRows } from "./table";
+import { IndexLimitError, STREAMED_OPS, StreamKind, StreamedTable, indexTable, readRows, streamedOp } from "./stream";
+import { encodeVerbatim } from "jdogo/prompt";
+
+export { parseDelimited, significantDigits, quoteLongNumbers, typedRows, estimateRowBytes } from "./table";
 
 export const LENS_EXTENSIONS = [".csv", ".tsv", ".json", ".jsonl", ".ndjson"];
 const DEFAULT_MAX_FILE_MB = 256;
@@ -22,158 +27,6 @@ export interface LensConfig {
 }
 
 // ------------------------------------------------------------------ parsing
-
-/** RFC 4180 rows: quoted fields may hold the delimiter, quotes ("") and newlines. */
-export function parseDelimited(text: string, delim: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = "";
-  let i = 0;
-  let quoted = false;
-  if (text.charCodeAt(0) === 0xfeff) i = 1; // BOM
-  for (; i < text.length; i++) {
-    const c = text[i];
-    if (quoted) {
-      if (c === '"') {
-        if (text[i + 1] === '"') { field += '"'; i++; } else quoted = false;
-      } else field += c;
-    } else if (c === '"' && field === "") quoted = true;
-    else if (c === delim) { row.push(field); field = ""; }
-    else if (c === "\n" || c === "\r") {
-      if (c === "\r" && text[i + 1] === "\n") i++;
-      row.push(field); field = "";
-      if (!(row.length === 1 && row[0] === "")) rows.push(row);
-      row = [];
-    } else field += c;
-  }
-  if (quoted) throw new Error("unterminated quoted field");
-  if (field !== "" || row.length) { row.push(field); rows.push(row); }
-  return rows;
-}
-
-const NUM = /^-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?$/;
-const NUM_AT = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][-+]?\d+)?/y;
-
-/**
- * Significant digits of a decimal literal. A double holds any value of up to 15 significant digits exactly as
- * written; a longer one (a 16-digit id such as 9007199254740993, a high-precision amount) can change when parsed.
- */
-export function significantDigits(lit: string): number {
-  const mant = lit.replace(/[eE].*$/, "").replace(/[-.]/g, "").replace(/^0+/, "").replace(/0+$/, "");
-  return mant.length;
-}
-const EXACT_DIGITS = 15;
-
-/** A number literal a 64-bit float cannot hold: it would read as Infinity, or as 0 although its digits are not 0. */
-export function outOfRange(lit: string): boolean {
-  const n = Number(lit);
-  if (!Number.isFinite(n)) return true;
-  return n === 0 && /[1-9]/.test(lit.replace(/[eE].*$/, ""));
-}
-
-/** Kept as text: too many digits to stay exact, or outside the range of a 64-bit float. */
-const keepAsText = (lit: string) => significantDigits(lit) > EXACT_DIGITS || outOfRange(lit);
-
-/**
- * JSON text in which every number with more than 15 significant digits is turned into a string, so JSON.parse keeps
- * it exactly as written instead of rounding it. Strings are skipped; `count` is the number of values changed.
- */
-export function quoteLongNumbers(text: string): { text: string; count: number } {
-  if (!/\d[\d.]{15,}/.test(text) && !/\d[eE][+-]?\d{3}/.test(text)) return { text, count: 0 };
-  const out: string[] = [];
-  let last = 0, count = 0;
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (c === 34) { // a string: skip to its closing quote
-      for (i++; i < text.length; i++) {
-        const d = text.charCodeAt(i);
-        if (d === 92) i++; else if (d === 34) break;
-      }
-    } else if (c === 45 || (c >= 48 && c <= 57)) {
-      NUM_AT.lastIndex = i;
-      const m = NUM_AT.exec(text);
-      if (!m) continue;
-      if (keepAsText(m[0])) {
-        out.push(text.slice(last, i), `"${m[0]}"`);
-        last = i + m[0].length;
-        count++;
-      }
-      i += m[0].length - 1;
-    }
-  }
-  if (!count) return { text, count: 0 };
-  out.push(text.slice(last));
-  return { text: out.join(""), count };
-}
-
-/**
- * Rows from a header line and data lines. A column becomes numbers only when every non-empty cell is a plain number
- * (no leading zeros, so ids like 00123 stay text), booleans only when every non-empty cell is true or false; an
- * empty cell is null. Everything else stays the text it was.
- */
-export function typedRows(table: string[][]): { rows: Record<string, unknown>[]; columns: string[]; ragged: number; asText: string[] } {
-  if (!table.length) return { rows: [], columns: [], ragged: 0, asText: [] };
-  const header = table[0].map((h, k) => h.trim() || `column_${k + 1}`);
-  // a repeated header gets the first free "<name>_<n>"; names that appear in the header are never reused, so a,a,a_2
-  // becomes a,a_3,a_2 and no column overwrites another
-  const used = new Set(header);
-  const firstSeen = new Set<string>();
-  const columns = header.map((h) => {
-    if (!firstSeen.has(h)) { firstSeen.add(h); return h; }
-    let n = 2;
-    while (used.has(`${h}_${n}`)) n++;
-    used.add(`${h}_${n}`);
-    return `${h}_${n}`;
-  });
-  const data = table.slice(1);
-  let ragged = 0;
-  const asText: string[] = [];
-  const kinds = columns.map((c, k) => {
-    let num = true, bool = true, any = false, long = false;
-    for (const r of data) {
-      const v = r[k];
-      if (v === undefined || v === "") continue;
-      any = true;
-      if (num && !NUM.test(v)) num = false;
-      if (num && keepAsText(v)) { num = false; long = true; }
-      if (bool && v !== "true" && v !== "false") bool = false;
-      if (!num && !bool) break;
-    }
-    if (long && !bool) asText.push(c);
-    return !any ? "text" : num ? "num" : bool ? "bool" : "text";
-  });
-  const rows = data.map((r) => {
-    if (r.length !== columns.length) ragged++;
-    const o: Record<string, unknown> = {};
-    columns.forEach((c, k) => {
-      const v = r[k];
-      o[c] = v === undefined || v === "" ? null : kinds[k] === "num" ? Number(v) : kinds[k] === "bool" ? v === "true" : v;
-    });
-    return o;
-  });
-  return { rows, columns, ragged, asText };
-}
-
-const longNote = (n: number) =>
-  `${n} numbers with more than ${EXACT_DIGITS} significant digits or outside the 64-bit range are kept as text so they stay exact`;
-
-/**
- * An estimate of the memory the parsed rows take (V8 objects, not file bytes): an object header per row, a slot per
- * field, and each string's characters. Parsed rows are often several times the file size.
- */
-export function estimateRowBytes(rows: Record<string, unknown>[]): number {
-  let n = 0;
-  for (const r of rows) {
-    n += 56;
-    for (const k in r) {
-      const v = r[k];
-      n += 16;
-      if (typeof v === "string") n += 24 + v.length * 2;
-      else if (v !== null && typeof v === "object") n += 24 + JSON.stringify(v).length * 2;
-    }
-  }
-  return n;
-}
 
 export function rowsFromFile(path: string, text: string): { rows: Record<string, unknown>[]; note: string; incomplete?: string } {
   const ext = extname(path).toLowerCase();
@@ -275,8 +128,16 @@ export const LENS_TOOLS = [
   ...VIRTUAL_TOOLS,
 ];
 
+/** The kind of streamed handle a file can have when it does not fit in memory, or null (JSON cannot be streamed). */
+function streamKind(path: string): StreamKind | null {
+  const ext = extname(path).toLowerCase();
+  return ext === ".csv" ? "csv" : ext === ".tsv" ? "tsv" : ext === ".jsonl" || ext === ".ndjson" ? "jsonl" : null;
+}
+
 export class Lens {
   readonly store: ContextStore;
+  /** Handles whose rows stay in the file (bigger than --max-memory-mb); the store holds their index's place. */
+  private readonly streams = new Map<string, StreamedTable>();
   constructor(readonly cfg: LensConfig) {
     this.store = new ContextStore({
       maxBytes: cfg.maxMemoryBytes, persistDir: cfg.contextDir, sessionId: cfg.sessionId,
@@ -284,15 +145,51 @@ export class Lens {
     });
   }
 
+  /** Bytes read from a file at a time when indexing or scanning it. */
+  private get readBytes(): number {
+    return Math.max(64 * 1024, Math.min(1024 * 1024, Math.floor(this.cfg.maxMemoryBytes / 16)));
+  }
+
+  /** Whether the handle reads its rows from disk (for tests and diagnostics). */
+  isStreamed(handle: string): boolean {
+    return this.streams.has(handle);
+  }
+
   call(name: string, args: Record<string, unknown>): { text: string; isError?: boolean } {
+    // a streamed handle the store dropped (budget, release) frees its index too
+    for (const h of this.streams.keys()) if (!this.store.has(h)) this.streams.delete(h);
     if (name === "lens_list") {
       const files = listFiles(this.cfg.roots);
       if (!files.length) return { text: "No table files under the allowed folders." };
       return { text: files.map((f) => `${f.path}\t${f.bytes} bytes`).join("\n") + (files.length >= LIST_LIMIT ? `\n(first ${LIST_LIMIT} files)` : "") };
     }
     if (name === "lens_open") return this.open(String(args.path ?? ""));
-    if (VIRTUAL_TOOL_NAMES.has(name)) return executeVirtualTool(this.store, name, args, "readable");
+    if (VIRTUAL_TOOL_NAMES.has(name)) {
+      const handle = typeof args.handle === "string" ? args.handle.trim() : "";
+      const t = this.streams.get(handle);
+      if (t) {
+        const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.slice("jdogo_".length);
+        if (op === "release") this.streams.delete(handle);
+        else if (!this.store.get(handle)) this.streams.delete(handle); // expired: the store answers "not found"
+        else {
+          return streamedOp(t, {
+            handle, tool: this.store.get(handle)!.tool, workBytes: Math.floor(this.cfg.maxMemoryBytes / 2),
+            readBytes: this.readBytes, ttlSeconds: Math.round(this.store.ttlMillis / 1000), mode: "readable",
+          }, op, args);
+        }
+      }
+      return executeVirtualTool(this.store, name, args, "readable");
+    }
     return { isError: true, text: `Unknown tool: ${name}` };
+  }
+
+  /** Drops an earlier handle of the same file when it is of the other kind (streamed or in memory) or streamed. */
+  private dropPrevious(tool: string, key: string, streamedNext: boolean): void {
+    const prev = this.store.getByCall(tool, key);
+    if (prev && (streamedNext || this.streams.has(prev.handle))) {
+      this.store.release(prev.handle);
+      this.streams.delete(prev.handle);
+    }
   }
 
   private open(p: string): { text: string; isError?: boolean } {
@@ -302,32 +199,81 @@ export class Lens {
     if (size > this.cfg.maxFileBytes) {
       return { isError: true, text: `File is ${size} bytes, above the limit of ${this.cfg.maxFileBytes} (--max-file-mb).` };
     }
+    const shown = relative(this.cfg.roots.find((root) => !relative(root, r.path).startsWith("..")) ?? "", r.path).split(sep).join("/");
+    const key = createHash("sha256").update(r.path).digest("hex").slice(0, 16);
+    const tool = `lens_open ${shown}`;
+    const kind = streamKind(r.path);
     if (size > this.cfg.maxMemoryBytes) {
-      return { isError: true, text: `File is ${size} bytes, more than the memory for open files (${this.cfg.maxMemoryBytes} bytes, --max-memory-mb).` };
+      if (!kind) {
+        return { isError: true, text: `${p} is ${size} bytes, more than the memory for open files (${this.cfg.maxMemoryBytes} bytes, --max-memory-mb), and a JSON file cannot be read from disk row by row. Save it as JSONL (one object per line) or raise --max-memory-mb.` };
+      }
+      return this.openStreamed(r.path, p, tool, key, kind, `the file (${size} bytes) is bigger than --max-memory-mb`);
     }
+    const inMemory = this.openInMemory(r.path, p, tool, key, size);
+    if (inMemory !== "too big") return inMemory;
+    if (!kind) {
+      return { isError: true, text: `${p} needs more than ${this.cfg.maxMemoryBytes} bytes once parsed, more than the memory for open files (--max-memory-mb), and a JSON file cannot be read from disk row by row. Save it as JSONL or raise --max-memory-mb.` };
+    }
+    return this.openStreamed(r.path, p, tool, key, kind, `its rows need more than --max-memory-mb once parsed`);
+  }
+
+  /** The 4.1 path: the whole file parsed into the store. "too big" when the parsed rows do not fit. */
+  private openInMemory(path: string, p: string, tool: string, key: string, size: number): { text: string; isError?: boolean } | "too big" {
     let parsed;
-    const text = readFileSync(r.path, "utf8");
+    const text = readFileSync(path, "utf8");
     try {
-      parsed = rowsFromFile(r.path, text);
+      parsed = rowsFromFile(path, text);
     } catch (e) {
       return { isError: true, text: `Cannot read ${p} as a table: ${(e as Error).message}` };
     }
     if (!parsed.rows.length) return { isError: true, text: `${p} has no rows.` };
     const memBytes = Math.max(size, estimateRowBytes(parsed.rows));
-    if (memBytes > this.cfg.maxMemoryBytes) {
-      return { isError: true, text: `${p} needs about ${memBytes} bytes once parsed, more than the memory for open files (${this.cfg.maxMemoryBytes} bytes, --max-memory-mb).` };
-    }
+    if (memBytes > this.cfg.maxMemoryBytes) return "too big";
     // counting tokens of a large file is slow; past 2 MB an estimate (4 characters per token) is enough for the report
     const tokens = text.length <= 2_000_000 ? countTokens(text) : Math.round(text.length / 4);
-    const shown = relative(this.cfg.roots.find((root) => !relative(root, r.path).startsWith("..")) ?? "", r.path).split(sep).join("/");
-    const key = createHash("sha256").update(r.path).digest("hex").slice(0, 16);
-    const { entry } = this.store.put(`lens_open ${shown}`, key, parsed.rows, parsed.rows, undefined, text, tokens, undefined, memBytes, parsed.incomplete);
+    this.dropPrevious(tool, key, false);
+    const { entry } = this.store.put(tool, key, parsed.rows, parsed.rows, undefined, text, tokens, undefined, memBytes, { incomplete: parsed.incomplete });
     // never hand out a handle that cannot answer: the store may have had to drop it to stay within its budget
     if (!this.store.get(entry.handle)) {
       return { isError: true, text: `${p} could not be kept open within --max-memory-mb; raise it or open a smaller file.` };
     }
     const lines = [formatLazyHandle(entry, "readable")];
     if (parsed.note) lines.push(`Note: ${parsed.note}.`);
+    return { text: lines.join("\n") };
+  }
+
+  /** A handle whose rows stay in the file: one pass indexes it, operations read the rows they need. */
+  private openStreamed(path: string, p: string, tool: string, key: string, kind: StreamKind, why: string): { text: string; isError?: boolean } {
+    this.dropPrevious(tool, key, true);
+    let t: StreamedTable;
+    try {
+      t = indexTable(path, kind, { maxIndexBytes: this.cfg.maxMemoryBytes, readBytes: this.readBytes });
+    } catch (e) {
+      if (e instanceof IndexLimitError) {
+        return { isError: true, text: `${p} has too many rows to stream within --max-memory-mb: ${e.message} (8 bytes a row). Raise --max-memory-mb.` };
+      }
+      return { isError: true, text: `Cannot read ${p} as a table: ${(e as Error).message}` };
+    }
+    if (!t.rowCount) return { isError: true, text: `${p} has no rows.` };
+    const sample = readRows(t, 0, 1);
+    const memBytes = t.indexBytes + estimateRowBytes(sample) + 1024;
+    const fingerprint = `${path}\0${t.size}\0${t.mtimeMs}`;
+    const { entry } = this.store.put(tool, key, sample, sample, undefined, fingerprint, Math.round(t.size / 4), undefined, memBytes, { persist: false });
+    if (!this.store.get(entry.handle)) {
+      return { isError: true, text: `${p} could not be kept open within --max-memory-mb; raise it or open a smaller file.` };
+    }
+    this.streams.set(entry.handle, t);
+    let sampleText: string;
+    try { sampleText = encodeVerbatim(sample); } catch { sampleText = JSON.stringify(sample); }
+    const ops = STREAMED_OPS.join("|");
+    const lines = [
+      `JDogo Lazy Context Handle: ${entry.handle} (jcp/1.0 v1 tool=${tool} rows=${t.rowCount} streamed)`,
+      `Schema: ${t.fieldTypes}`,
+      `Sample(1/${t.rowCount}): ${sampleText}`,
+      `Streamed from disk because ${why}: every op except diff works, reading the rows it needs.`,
+      `Use \`jdogo_ctx\` (handle="${entry.handle}", op=${ops}).`,
+    ];
+    if (t.notes.length) lines.push(`Note: ${t.notes.join("; ")}.`);
     return { text: lines.join("\n") };
   }
 }
@@ -363,7 +309,8 @@ sample row and asks exact questions with jdogo_ctx. Read-only; only files under 
 
   --root <folder>        A folder the agent may read from (repeatable)
   --max-file-mb <N>      Largest file to open (default: ${DEFAULT_MAX_FILE_MB})
-  --max-memory-mb <N>    Memory for open files (default: ${DEFAULT_MAX_MEMORY_MB}); the least recently used are closed first
+  --max-memory-mb <N>    Memory for open files (default: ${DEFAULT_MAX_MEMORY_MB}); the least recently used are closed first.
+                         A CSV, TSV or JSONL file that does not fit is read from disk instead (every op but diff)
   --context-dir <path>   Keep handles on disk; --session-id <id> to reuse them after a restart
 `;
 
