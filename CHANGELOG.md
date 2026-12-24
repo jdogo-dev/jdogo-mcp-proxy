@@ -2,7 +2,9 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
-## Unreleased (4.3.0)
+## 4.3.0 - 2026-12-24
+
+Needs `jdogo` 3.1.0 (exact group-by and decimal checks); the dependency is now `^3.1.0`.
 
 Tells you, from your own traffic, whether the proxy helps and what to change. Without `--record` the proxy works exactly as 4.2.0.
 
@@ -24,7 +26,7 @@ Tells you, from your own traffic, whether the proxy helps and what to change. Wi
 
 - **A CSV reads like the same data in JSON.** A number too long to keep exactly (such as `9007199254740993`) made its whole CSV column text, so `sum(v)` over `9007199254740993` and `2` failed with "Non-numeric value" where the same JSON gave `"9007199254740995"`. Now only that cell stays text, the column stays numbers, and the sum is added exactly, in memory and streamed. A column of nothing but such numbers sums too.
 - **Rows with the wrong number of fields make answers incomplete.** A CSV or TSV row with fewer or more fields than the header was noted when the file opened, but queries still said `complete: true, verified: "passed"`. Every answer over such a file now says `complete: false` and `verified: "incomplete: N rows had a different number of fields than the header ..."`, as a bad JSONL line already did.
-- **Group-by winners and decimal checks** (`top group by team with sum(v)` naming the wrong group; a correct `0.001` reported as `mismatch`) are fixed in `jdogo` itself; they take effect with the next `jdogo` release.
+- **Group-by winners and decimal checks** (`top group by team with sum(v)` naming the wrong group; a correct `0.001` reported as `mismatch`) are fixed in `jdogo` 3.1.0, which this release requires.
 
 ## 4.2.0 - 2026-12-24
 
