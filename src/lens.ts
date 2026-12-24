@@ -2,7 +2,7 @@
 // questions about a CSV, TSV, JSON or JSONL file through `jdogo_ctx` without the rows entering its context.
 // Read-only, and only under the folders given with --root.
 import { createHash } from "crypto";
-import { readdirSync, readFileSync, realpathSync, statSync } from "fs";
+import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "fs";
 import { extname, isAbsolute, join, relative, resolve, sep } from "path";
 import { createInterface } from "readline";
 import { ContextStore, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
@@ -17,6 +17,12 @@ export const LENS_EXTENSIONS = [".csv", ".tsv", ".json", ".jsonl", ".ndjson"];
 const DEFAULT_MAX_FILE_MB = 256;
 const DEFAULT_MAX_MEMORY_MB = 512;
 const LIST_LIMIT = 500;
+/** Bytes read from the start of a large file to tell whether its rows fit in memory before it is parsed. */
+const SAMPLE_BYTES = 1024 * 1024;
+/** Peak memory of an in-memory handle (parsing, then queries) as a multiple of its estimated rows. */
+const IN_MEMORY_PEAK = 5;
+/** Files up to this many characters get an exact token count on lens_open; longer ones an estimate. */
+const EXACT_TOKEN_CHARS = 200_000;
 
 export interface LensConfig {
   roots: string[];
@@ -209,12 +215,43 @@ export class Lens {
       }
       return this.openStreamed(r.path, p, tool, key, kind, `the file (${size} bytes) is bigger than --max-memory-mb`);
     }
+    // a CSV, TSV or JSONL file whose rows would not fit once parsed goes to disk before it is read whole: parsing
+    // holds the text, the cells and the rows at once, so a file that does not fit must not be parsed to find out
+    if (kind && this.predictParsedBytes(r.path, size) > this.cfg.maxMemoryBytes) {
+      return this.openStreamed(r.path, p, tool, key, kind, `its rows need more than --max-memory-mb once parsed`);
+    }
     const inMemory = this.openInMemory(r.path, p, tool, key, size);
     if (inMemory !== "too big") return inMemory;
     if (!kind) {
       return { isError: true, text: `${p} needs more than ${this.cfg.maxMemoryBytes} bytes once parsed, more than the memory for open files (--max-memory-mb), and a JSON file cannot be read from disk row by row. Save it as JSONL or raise --max-memory-mb.` };
     }
     return this.openStreamed(r.path, p, tool, key, kind, `its rows need more than --max-memory-mb once parsed`);
+  }
+
+  /**
+   * The memory an in-memory handle of the whole file would take at its peak, from its first MiB: the text, plus five
+   * times the estimate of the parsed rows. Measured (scripts/benchmark-lens-large.js, 100,000 rows): rows estimated at
+   * 42 MB peaked at 150 MB more than an idle process while parsed and 210 MB more once queried. 0 for a file of at
+   * most a MiB, which is parsed.
+   */
+  private predictParsedBytes(path: string, size: number): number {
+    if (size <= SAMPLE_BYTES) return 0;
+    const fd = openSync(path, "r");
+    let text: string;
+    try {
+      const buf = Buffer.alloc(SAMPLE_BYTES);
+      const n = readSync(fd, buf, 0, SAMPLE_BYTES, 0);
+      const cut = buf.lastIndexOf(10, n - 1);
+      if (cut <= 0) return 0;
+      text = buf.toString("utf8", 0, cut + 1);
+    } finally {
+      closeSync(fd);
+    }
+    let rows;
+    try { rows = rowsFromFile(path, text).rows; } catch { return 0; } // a quoted newline at the cut: parse the file
+    if (!rows.length) return 0;
+    const perByte = estimateRowBytes(rows) / Buffer.byteLength(text);
+    return size + IN_MEMORY_PEAK * perByte * size;
   }
 
   /** The 4.1 path: the whole file parsed into the store. "too big" when the parsed rows do not fit. */
@@ -229,8 +266,9 @@ export class Lens {
     if (!parsed.rows.length) return { isError: true, text: `${p} has no rows.` };
     const memBytes = Math.max(size, estimateRowBytes(parsed.rows));
     if (memBytes > this.cfg.maxMemoryBytes) return "too big";
-    // counting tokens of a large file is slow; past 2 MB an estimate (4 characters per token) is enough for the report
-    const tokens = text.length <= 2_000_000 ? countTokens(text) : Math.round(text.length / 4);
+    // counting tokens is slow and memory-hungry (a 2 MB CSV took 5 s and 200 MB more); past 200,000 characters an
+    // estimate (4 characters per token) is enough for the report
+    const tokens = text.length <= EXACT_TOKEN_CHARS ? countTokens(text) : Math.round(text.length / 4);
     this.dropPrevious(tool, key, false);
     const { entry } = this.store.put(tool, key, parsed.rows, parsed.rows, undefined, text, tokens, undefined, memBytes, { incomplete: parsed.incomplete });
     // never hand out a handle that cannot answer: the store may have had to drop it to stay within its budget

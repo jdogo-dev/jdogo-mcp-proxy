@@ -12,6 +12,7 @@ import { join } from "path";
 import { encode } from "jdogo";
 import { encodeVerbatim } from "jdogo/prompt";
 import { runCompute, verifyResult, schemaCard } from "jdogo/compute";
+import { GroupAccumulator, computeRows, groupSpec, pickGroups } from "./aggregate";
 
 export const DEFAULT_LAZY_MIN_ROWS = 20;
 export const DEFAULT_CONTEXT_MAX_ENTRIES = 64;
@@ -923,8 +924,8 @@ function resolveGroupByTie(
   };
 }
 
-/** Largest groups × rows product for which every group is recounted (about half a second); above it only the listed ones. */
-const GROUP_CHECK_BUDGET = 500_000;
+/** Most groups recounted one by one (one pass splits the rows by group first); above it only the listed ones. */
+const GROUP_CHECK_LIMIT = 1000;
 /** Groups listed in a group-by result. */
 const GROUPS_SHOWN = 10;
 
@@ -942,39 +943,40 @@ function groupByDetails(
   rows: Record<string, unknown>[],
   value: unknown,
 ): { groups: Array<{ group: unknown; value: number }>; total_groups: number; verified: string } | null {
-  const gm = /^(?:(top|bottom|rank)(?:\s+(\d+))?\s+)?group\s+by\s+([A-Za-z_][A-Za-z0-9_.]*)\s+with\s+(count|(?:sum|avg)\s*\([^)]+\))(?:\s+where\s+(.+))?$/i.exec(expr.trim());
-  if (!gm) return null;
-  const mode = (gm[1] || "top").toLowerCase();
-  const limit = gm[2] ? Math.max(1, Number(gm[2])) : 1;
-  const [col, agg, whereClause] = [gm[3], gm[4], gm[5]];
-  const rank = runCompute(`rank group by ${col} with ${agg}` + (whereClause ? ` where ${whereClause}` : ""), rows);
-  if (!rank.ok || !Array.isArray(rank.value) || rank.value.length === 0) return null;
-  const names = mode === "bottom" ? [...(rank.value as unknown[])].reverse() : (rank.value as unknown[]);
-  const total = names.length;
-  const checkAll = total * rows.length <= GROUP_CHECK_BUDGET;
-  const scored: Array<{ group: unknown; value: number }> = [];
-  let recountOk = true;
-  for (const g of checkAll ? names : names.slice(0, GROUPS_SHOWN)) {
-    const lit = typeof g === "string" ? JSON.stringify(g) : String(g);
-    const subExpr = `${agg} where ` + (whereClause ? `(${whereClause}) and ${col} = ${lit}` : `${col} = ${lit}`);
-    const sub = runCompute(subExpr, rows);
-    if (!sub.ok || typeof sub.value !== "number") return null;
-    if (recountOk && verifyResult(subExpr, rows, sub.value) !== "passed") recountOk = false;
-    scored.push({ group: g, value: sub.value });
+  const spec = groupSpec(expr.trim());
+  if (!spec) return null;
+  // one pass splits the rows by group; each group's rows then go through runCompute and its recount
+  let parts;
+  try { parts = GroupAccumulator.partition(rows, spec.col, 0); } catch { return null; } // to count the groups
+  const acc = new GroupAccumulator(spec, Infinity, GROUP_CHECK_LIMIT, false);
+  if (parts.size > GROUP_CHECK_LIMIT) {
+    // too many groups to check one by one: score the ones the answer lists, never claim "passed"
+    const rank = runCompute(`rank group by ${spec.col} with ${spec.agg === "count" ? "count" : `${spec.agg}(${spec.aggCol})`}` + (spec.where ? ` where ${spec.where}` : ""), rows);
+    if (!rank.ok || !Array.isArray(rank.value)) return null;
+    const names = spec.order === "bottom" && !spec.rankAll ? [...(rank.value as unknown[])].reverse() : (rank.value as unknown[]);
+    const listed = names.slice(0, GROUPS_SHOWN);
+    const scored: Array<{ group: unknown; value: number }> = [];
+    for (const g of listed) {
+      const p = parts.get(g);
+      if (!p) return null;
+      const one = new GroupAccumulator(spec, 1, 1, false);
+      try { one.add(p.rows, p.first); } catch { return null; }
+      const s = one.scores()[0];
+      if (s) scored.push({ group: g, value: s.value });
+    }
+    return { groups: scored, total_groups: parts.size, verified: `not checked: group-by (${parts.size} groups; the ${scored.length} listed were recounted)` };
   }
-  let verified = `not checked: group-by (${total} groups; the ${scored.length} listed were recounted)`;
-  if (!recountOk) {
-    verified = "not checked: group-by";
-  } else if (checkAll) {
-    const sorted = [...scored].sort((a, b) => (mode === "bottom" ? a.value - b.value : b.value - a.value));
-    const want = (mode === "rank" ? sorted : sorted.slice(0, limit)).map((x) => String(x.group));
-    const got = Array.isArray(value) ? value.map(String) : [String(value)];
-    const boundaryTie = mode !== "rank" && limit < total && sorted[limit - 1].value === sorted[limit].value;
-    verified = !boundaryTie && JSON.stringify(got) === JSON.stringify(want)
-      ? "passed"
-      : `mismatch: compute=${JSON.stringify(got)}, recount=${JSON.stringify(want)}`;
+  try { acc.add(rows, 0); } catch { return null; }
+  const scores = acc.scores();
+  const sign = spec.order === "bottom" && !spec.rankAll ? 1 : -1;
+  const ordered = [...scores].sort((a, b) => (sign * a.value - sign * b.value) || (a.first - b.first));
+  const picked = pickGroups(spec, scores);
+  let verified = acc.verified;
+  if (verified === "passed") {
+    if ("error" in picked) verified = `mismatch: compute=${JSON.stringify(value)}, recount: ${picked.error}`;
+    else if (JSON.stringify(picked.value) !== JSON.stringify(value)) verified = `mismatch: compute=${JSON.stringify(value)}, recount=${JSON.stringify(picked.value)}`;
   }
-  return { groups: scored.slice(0, GROUPS_SHOWN), total_groups: total, verified };
+  return { groups: ordered.slice(0, GROUPS_SHOWN).map((s) => ({ group: s.group, value: s.value })), total_groups: scores.length, verified };
 }
 
 /**
@@ -1217,11 +1219,11 @@ export function queryRows(
       }
     : {};
   let expr = rawExpr;
-  let res = runCompute(expr, rows, { withRefs: true });
+  let res = computeRows(expr, rows, { withRefs: true });
   if (!res.ok) {
     const normalized = normalizeQueryExpr(rawExpr);
     if (normalized !== rawExpr) {
-      const retry = runCompute(normalized, rows, { withRefs: true });
+      const retry = computeRows(normalized, rows, { withRefs: true });
       if (retry.ok || (retry.error && (/tie/i.test(retry.error) || /non-numeric/i.test(retry.error)))) {
         expr = normalized;
         res = retry;
@@ -1291,7 +1293,7 @@ export function queryRows(
         return false;
       });
       if (skippedRows.length > 0 && cleanedRows.length > 0) {
-        const cleanRes = runCompute(expr, cleanedRows, { withRefs: true });
+        const cleanRes = computeRows(expr, cleanedRows, { withRefs: true });
         if (cleanRes.ok) {
           // the skipped values the query's filter would have matched; past 10,000 skipped rows only their number is
           // known (from two counts), and none is added in

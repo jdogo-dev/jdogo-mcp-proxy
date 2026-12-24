@@ -72,7 +72,9 @@ export function outOfRange(lit: string): boolean {
 }
 
 /** Kept as text: too many digits to stay exact, or outside the range of a 64-bit float. */
-export const keepAsText = (lit: string) => significantDigits(lit) > EXACT_DIGITS || outOfRange(lit);
+export const keepAsText = (lit: string) =>
+  // at most 15 characters and no exponent: at most 15 digits and inside the range (the common case, kept cheap)
+  !(lit.length <= EXACT_DIGITS && lit.indexOf("e") < 0 && lit.indexOf("E") < 0) && (significantDigits(lit) > EXACT_DIGITS || outOfRange(lit));
 
 /**
  * JSON text in which every number with more than 15 significant digits is turned into a string, so JSON.parse keeps
