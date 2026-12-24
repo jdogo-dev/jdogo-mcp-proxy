@@ -6,8 +6,8 @@ import { encode } from "jdogo";
 import { runCompute, verifyResult } from "jdogo/compute";
 import { DistinctAccumulator, ExactTotal, GroupAccumulator, GroupSpec, UngroupableError, computeRows, groupSpec, parses, pickGroups } from "./aggregate";
 import { encodeVerbatim } from "jdogo/prompt";
-import { VirtualToolResult, incompleteReasons, normalizeQueryExpr, qualifyVerification, queryRows } from "./context";
-import { ColumnKind, ColumnKinds, estimateOneRowBytes, longNote, parseDelimited, quoteLongNumbers, typeRow, uniqueColumns, EXACT_DIGITS } from "./table";
+import { LONG_WHOLE_TEXT, VirtualToolResult, incompleteReasons, normalizeQueryExpr, qualifyVerification, queryRows } from "./context";
+import { ColumnKind, ColumnKinds, estimateOneRowBytes, longNote, parseDelimited, quoteLongNumbers, raggedNote, typeRow, typedCell, uniqueColumns, EXACT_DIGITS } from "./table";
 
 export type StreamKind = "csv" | "tsv" | "jsonl";
 
@@ -208,15 +208,16 @@ function indexDelimited(path: string, kind: "csv" | "tsv", opts: IndexOptions): 
     if (!columns || !ck) throw new Error("the file is empty");
     const kinds = ck.kinds();
     const notes: string[] = [];
-    if (ragged) notes.push(`${ragged} rows had a different number of fields than the header (missing fields are null)`);
+    const misread = ragged ? raggedNote(ragged) : "";
+    if (misread) notes.push(misread);
     const asText = ck.asText();
     if (asText.length) notes.push(`kept as text to stay exact (numbers with more than ${EXACT_DIGITS} significant digits or outside the 64-bit range): ${asText.join(", ")}`);
     const fieldTypes = columns
-      .map((c, k) => (ck!.isEmpty(k) ? `${c}:null` : `${c}:${kinds[k] === "num" ? "num" : kinds[k] === "bool" ? "bool" : "str"}${ck!.hasNull[k] ? "?" : ""}`))
+      .map((c, k) => (ck!.isEmpty(k) ? `${c}:null` : `${c}:${kinds[k] === "num" ? ck!.numberTypes(k) : kinds[k] === "bool" ? "bool" : "str"}${ck!.hasNull[k] ? "?" : ""}`))
       .join(",");
     const rowCount = offsets.n;
     const offs = offsets.finish(rd.base + rd.len);
-    return { path, kind, size: st.size, mtimeMs: st.mtimeMs, offsets: offs, rowCount, columns, kinds, fieldTypes, notes, indexBytes: offs.byteLength };
+    return { path, kind, size: st.size, mtimeMs: st.mtimeMs, offsets: offs, rowCount, columns, kinds, fieldTypes, notes, indexBytes: offs.byteLength, ...(misread ? { incomplete: misread } : {}) };
   } finally {
     closeSync(fd);
   }
@@ -326,7 +327,7 @@ export function readRows(t: StreamedTable, from: number, to: number, cols?: stri
         const o: Record<string, unknown> = {};
         for (const k of ks) {
           const v = r[k];
-          o[t.columns[k]] = v === undefined || v === "" ? null : kinds[k] === "num" ? Number(v) : kinds[k] === "bool" ? v === "true" : v;
+          o[t.columns[k]] = typedCell(kinds[k], v);
         }
         return o;
       });
@@ -540,15 +541,24 @@ function streamedAggregate(
     }
     return r;
   };
-  // as in memory, an aggregate over a column with text such as "N/A" skips those cells and says how many
+  // as in memory, an aggregate over a column with text such as "N/A" skips those cells and says how many; a sum adds
+  // whole numbers kept as text (more than 15 digits) exactly instead, when every cell it skips is one
+  let longTotal = 0n, longCount = 0;
   const numericOnly = (rows: Record<string, unknown>[]) => {
+    const dropped: Record<string, unknown>[] = [];
     const kept = rows.filter((r) => {
       const v = getPath(r, col!);
-      return v === null || v === undefined || (typeof v === "number" && Number.isFinite(v));
+      if (v === null || v === undefined || (typeof v === "number" && Number.isFinite(v))) return true;
+      dropped.push(r);
+      return false;
     });
-    if (kept.length === rows.length) return rows;
-    const count = (rs: Record<string, unknown>[]) => (where ? (runCompute(`count where ${where}`, rs).value as number) : rs.length);
-    skipped += count(rows) - count(kept);
+    if (!dropped.length) return rows;
+    for (const r of dropped) {
+      if (where) { const m = runCompute(`count where ${where}`, [r]); if (!(m.ok && m.value === 1)) continue; }
+      const v = getPath(r, col!);
+      if (agg === "sum" && typeof v === "string" && LONG_WHOLE_TEXT.test(v)) { longTotal += BigInt(v); longCount++; }
+      else skipped++;
+    }
     return kept;
   };
   const aggregate = (e: string, rows: Record<string, unknown>[]) => {
@@ -579,6 +589,13 @@ function streamedAggregate(
       }
     }
   }
+  let addedFromText = 0;
+  if (longCount) {
+    const s = total.sum();
+    const whole = typeof s === "number" ? Number.isSafeInteger(s) : /^-?\d+$/.test(s);
+    if (!skipped && total.exact && whole) { total.add(longTotal.toString()); addedFromText = longCount; matched += longCount; }
+    else skipped += longCount;
+  }
   const value = agg === "count" || agg === "sum" ? total.sum() : agg === "avg" ? total.avg(n) : best;
   if (verified === "passed" && (agg === "sum" || agg === "avg") && !total.exact && chunks > 1) {
     verified = `not checked: summed in ${chunks} parts (a total of values below 1e-40 can differ in the last digit from one pass)`;
@@ -587,6 +604,7 @@ function streamedAggregate(
   if (skipped) extra.push(skipped === 1 ? "1 value is not a number and was left out" : `${skipped} values are not numbers and were left out`);
   return finish(t, verified, extra, {
     handle: c.handle, version: 1, expr, value, matched_rows: matched, ...(skipped ? { skipped_non_numeric: skipped } : {}),
+    ...(addedFromText ? { added_exactly_from_text: addedFromText } : {}),
   }, chunks);
 }
 

@@ -7,7 +7,7 @@ import { extname, isAbsolute, join, relative, resolve, sep } from "path";
 import { createInterface } from "readline";
 import { ContextStore, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
 import { countTokens } from "./tokens";
-import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, quoteLongNumbers, typedRows } from "./table";
+import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, raggedNote, quoteLongNumbers, typedRows } from "./table";
 import { IndexLimitError, STREAMED_OPS, StreamKind, StreamedTable, indexTable, readRows, streamedOp } from "./stream";
 import { encodeVerbatim } from "jdogo/prompt";
 
@@ -39,9 +39,10 @@ export function rowsFromFile(path: string, text: string): { rows: Record<string,
   if (ext === ".csv" || ext === ".tsv") {
     const { rows, ragged, asText } = typedRows(parseDelimited(text, ext === ".tsv" ? "\t" : ","));
     const notes = [];
-    if (ragged) notes.push(`${ragged} rows had a different number of fields than the header (missing fields are null)`);
+    const misread = ragged ? raggedNote(ragged) : "";
+    if (misread) notes.push(misread);
     if (asText.length) notes.push(`kept as text to stay exact (numbers with more than ${EXACT_DIGITS} significant digits or outside the 64-bit range): ${asText.join(", ")}`);
-    return { rows, note: notes.join("; ") };
+    return { rows, note: notes.join("; "), ...(misread ? { incomplete: misread } : {}) };
   }
   if (ext === ".jsonl" || ext === ".ndjson") {
     const rows: Record<string, unknown>[] = [];

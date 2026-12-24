@@ -138,6 +138,8 @@ export class ColumnKinds {
   private readonly bool: boolean[];
   private readonly any: boolean[];
   private readonly long: boolean[];
+  /** For a number column, "num" and "str" (a number kept as text) in the order first seen, as the schema lists them. */
+  private readonly seen: string[][];
   /** Whether a column has an empty or missing cell (its values are then nullable). */
   readonly hasNull: boolean[];
 
@@ -147,6 +149,7 @@ export class ColumnKinds {
     this.bool = new Array(n).fill(true);
     this.any = new Array(n).fill(false);
     this.long = new Array(n).fill(false);
+    this.seen = columns.map(() => []);
     this.hasNull = new Array(n).fill(false);
   }
 
@@ -161,8 +164,18 @@ export class ColumnKinds {
     if (this.settled(k)) return;
     this.any[k] = true;
     if (this.num[k] && !NUM.test(v)) this.num[k] = false;
-    if (this.num[k] && keepAsText(v)) { this.num[k] = false; this.long[k] = true; }
+    if (this.num[k]) {
+      const asText = keepAsText(v);
+      if (asText) this.long[k] = true; // stays a number column; that cell stays text (typedCell)
+      const t = asText ? "str" : "num";
+      if (!this.seen[k].includes(t)) this.seen[k].push(t);
+    }
     if (this.bool[k] && v !== "true" && v !== "false") this.bool[k] = false;
+  }
+
+  /** The schema type of a number column as the in-memory rows give it: "num", "str" or both in the order seen. */
+  numberTypes(k: number): string {
+    return this.seen[k].join("|") || "num";
   }
 
   /** True when column k has no non-empty cell at all. */
@@ -174,9 +187,9 @@ export class ColumnKinds {
     return this.columns.map((_, k) => (!this.any[k] ? "text" : this.num[k] ? "num" : this.bool[k] ? "bool" : "text"));
   }
 
-  /** Columns that would have been numbers but hold a number longer than a double keeps exactly. */
+  /** Number columns with numbers longer than a double keeps exactly: those cells stay text, as in JSON. */
   asText(): string[] {
-    return this.columns.filter((_, k) => this.long[k] && !this.bool[k]);
+    return this.columns.filter((_, k) => this.long[k] && this.num[k]);
   }
 }
 
@@ -185,9 +198,16 @@ export function typeRow(columns: string[], kinds: ColumnKind[], r: string[]): Re
   const o: Record<string, unknown> = {};
   for (let k = 0; k < columns.length; k++) {
     const v = r[k];
-    o[columns[k]] = v === undefined || v === "" ? null : kinds[k] === "num" ? Number(v) : kinds[k] === "bool" ? v === "true" : v;
+    o[columns[k]] = typedCell(kinds[k], v);
   }
   return o;
+}
+
+/** One cell as its column's kind; a number a double cannot hold exactly stays the text it was. */
+export function typedCell(kind: ColumnKind, v: string | undefined): unknown {
+  if (v === undefined || v === "") return null;
+  if (kind === "num") return keepAsText(v) ? v : Number(v);
+  return kind === "bool" ? v === "true" : v;
 }
 
 /**
@@ -208,6 +228,10 @@ export function typedRows(table: string[][]): { rows: Record<string, unknown>[];
   const rows = data.map((r) => typeRow(columns, kinds, r));
   return { rows, columns, ragged, asText: ck.asText() };
 }
+
+/** Why rows with too few or too many fields make the rows not exactly the file: a value may sit in the wrong column. */
+export const raggedNote = (n: number) =>
+  `${n} row${n === 1 ? "" : "s"} had a different number of fields than the header (missing fields are null, extra fields are dropped)`;
 
 export const longNote = (n: number) =>
   `${n} numbers with more than ${EXACT_DIGITS} significant digits or outside the 64-bit range are kept as text so they stay exact`;
