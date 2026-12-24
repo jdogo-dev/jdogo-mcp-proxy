@@ -719,6 +719,8 @@ function qualifyVerification(verification: string, reasons: string[]): string {
 }
 
 const WHOLE_TEXT = /^-?\d+$/;
+/** A whole number kept as text because it has more than 15 digits (never a code such as "00042"). */
+const LONG_WHOLE_TEXT = /^-?[1-9]\d{15,}$/;
 
 /** An exact integer total as a number when a number holds it, else its digits. */
 function exactInteger(t: bigint): number | string {
@@ -1210,18 +1212,27 @@ export function executeVirtualTool(
         if (skippedRows.length > 0 && cleanedRows.length > 0) {
           const cleanRes = runCompute(expr, cleanedRows, { withRefs: true });
           if (cleanRes.ok) {
-            // the skipped values the query's filter would have matched
-            let matchedSkipped = skippedRows;
-            if (whereClause) {
-              matchedSkipped = skippedRows.length <= 10_000
-                ? skippedRows.filter((r) => { const c = runCompute(`count where ${whereClause}`, [r]); return c.ok && c.value === 1; })
-                : skippedRows; // too many to test one by one: count them all as left out (conservative)
+            // the skipped values the query's filter would have matched; past 10,000 skipped rows only their number is
+            // known (from two counts), and none is added in
+            let skippedValues: unknown[] | null = null;
+            let skippedCount = skippedRows.length;
+            if (!whereClause) skippedValues = skippedRows.map((r) => (col.includes(".") ? getDotPath(r, col) : r[col]));
+            else if (skippedRows.length <= 10_000) {
+              skippedValues = skippedRows
+                .filter((r) => { const c = runCompute(`count where ${whereClause}`, [r]); return c.ok && c.value === 1; })
+                .map((r) => (col.includes(".") ? getDotPath(r, col) : r[col]));
+            } else {
+              const allMatched = runCompute(`count where ${whereClause}`, snap.rows);
+              const cleanMatched = runCompute(`count where ${whereClause}`, cleanedRows);
+              if (allMatched.ok && cleanMatched.ok && typeof allMatched.value === "number" && typeof cleanMatched.value === "number") {
+                skippedCount = Math.max(0, allMatched.value - cleanMatched.value);
+              }
             }
-            const skippedValues = matchedSkipped.map((r) => (col.includes(".") ? getDotPath(r, col) : r[col]));
+            if (skippedValues) skippedCount = skippedValues.length;
             const baseVerification = wantVerify ? verifyResult(expr, cleanedRows, cleanRes.value) : "skipped";
             const cleanTotal = cleanRes.value;
-            const canAddExactly = aggName === "sum" && skippedValues.length > 0
-              && skippedValues.every((v) => typeof v === "string" && WHOLE_TEXT.test(v))
+            const canAddExactly = aggName === "sum" && skippedValues !== null && skippedValues.length > 0
+              && skippedValues.every((v) => typeof v === "string" && LONG_WHOLE_TEXT.test(v))
               && (typeof cleanTotal === "number" ? Number.isSafeInteger(cleanTotal) : typeof cleanTotal === "string" && WHOLE_TEXT.test(cleanTotal));
             const reasons = incompleteReasons(snap);
             if (canAddExactly) {
@@ -1233,8 +1244,8 @@ export function executeVirtualTool(
                   version: snap.version,
                   expr,
                   value: exactInteger(total),
-                  matched_rows: (cleanRes.matched_rows ?? cleanedRows.length) + skippedValues.length,
-                  added_exactly_from_text: skippedValues.length,
+                  matched_rows: (cleanRes.matched_rows ?? cleanedRows.length) + skippedCount,
+                  added_exactly_from_text: skippedCount,
                   total_rows: snap.rows.length,
                   complete: reasons.length === 0,
                   verified: verification,
@@ -1243,7 +1254,7 @@ export function executeVirtualTool(
                 verified: verification === "passed",
               };
             }
-            const skippedNonNumeric = skippedValues.length;
+            const skippedNonNumeric = skippedCount;
             if (skippedNonNumeric > 0) {
               reasons.push(skippedNonNumeric === 1 ? "1 value is not a number and was left out" : `${skippedNonNumeric} values are not numbers and were left out`);
             }

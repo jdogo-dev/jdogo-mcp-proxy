@@ -185,6 +185,19 @@ console.log("✓ lens 4.1.1: unique column names, numbers over 15 digits kept ex
     assert.strictEqual(bad.complete, false);
     assert.strictEqual(bad.verified, "incomplete: 1 line was not JSON objects and was skipped");
 
+    //    a code written as text ("00042") is not a long number: left out and reported, not added
+    const code = q("code.json", '[{"v":1},{"v":"00042"}]', "sum(v)");
+    assert.strictEqual(code.value, 1);
+    assert.strictEqual(code.complete, false);
+    //    more than 10,000 skipped rows with a filter: only those the filter matches are counted, none is added
+    const many = [];
+    for (let i = 0; i < 12000; i++) many.push({ v: "12345678901234567", k: i < 5 ? "a" : "b" });
+    many.push({ v: 3, k: "a" });
+    const big = q("many.json", JSON.stringify(many), 'sum(v) where k = "a"');
+    assert.strictEqual(big.value, 3);
+    assert.strictEqual(big.skipped_non_numeric, 5);
+    assert.strictEqual(big.complete, false);
+
     // a clean file still passes
     const clean = q("clean.csv", "v\n0.1\n0.2\n", "sum(v)");
     assert.strictEqual(clean.value, 0.3);
