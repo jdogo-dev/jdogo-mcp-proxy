@@ -462,13 +462,17 @@ function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string
 
   // 1. count / sum / avg / min / max, count distinct and group by: one pass over the file in parts, at any size
   try {
-    const simple = simpleAggregate(expr);
-    if (simple) return streamedAggregate(t, c, expr, simple, all ? null : cols);
-    if (DistinctAccumulator.matches(expr)) return streamedDistinct(t, c, expr, all ? null : cols);
-    const spec = groupSpec(expr);
-    if (spec) {
-      const r = streamedGroupBy(t, c, expr, spec, all ? null : cols);
-      if (r) return r;
+    // the spelling the model wrote, or else its normalized form ("count() ... group by ns"), so every spelling compute
+    // accepts takes the same one-pass route and gets the same group values and check
+    for (const e of expr === normalized ? [expr] : [expr, normalized]) {
+      const simple = simpleAggregate(e);
+      if (simple) return streamedAggregate(t, c, e, simple, all ? null : cols);
+      if (DistinctAccumulator.matches(e)) return streamedDistinct(t, c, e, all ? null : cols);
+      const spec = groupSpec(e);
+      if (spec) {
+        const r = streamedGroupBy(t, c, e, spec, all ? null : cols);
+        if (r) return r;
+      }
     }
   } catch (e) {
     return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${(e as Error).message}` };

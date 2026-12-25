@@ -636,3 +636,52 @@ console.log("✓ lens 4.3: min/max past 125,000 rows, exact totals across parts,
   }
 }
 console.log("✓ lens 4.3: CSV long numbers as in JSON, rows with the wrong number of fields make answers incomplete, in memory and streamed");
+
+// ---- 4.3.1: every spelling of a group-by that compute accepts gets the same group values and check, in memory and
+//      streamed (round 15: "count() ... group by ns" answered the winner only, and on a large file it failed)
+{
+  const MB = 1024 * 1024;
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-forms-")));
+  try {
+    const lines = [];
+    const ns = ["search", "billing", "auth"];
+    for (let i = 0; i < 60000; i++) {
+      const n = ns[i % 3 === 0 ? 0 : i % 7 === 0 ? 2 : 1];
+      lines.push(JSON.stringify({ namespace: n, status: i % 5 === 0 ? "OOMKilled" : "Running", restarts: i % 4 }));
+    }
+    fs.writeFileSync(path.join(dir, "pods.jsonl"), lines.join("\n") + "\n");
+    const inMemory = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 512 * MB });
+    const streamed = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: MB });
+    const ask = (lens, expr) => {
+      const opened = lens.call("lens_open", { path: "pods.jsonl" });
+      const r = lens.call("jdogo_ctx", { op: "query", handle: opened.text.match(/ctx_[0-9a-f]{16}/)[0], expr });
+      assert.ok(!r.isError, `${expr}: ${r.text}`);
+      return JSON.parse(r.text);
+    };
+    const canonical = 'top 1 group by namespace with count where status = "OOMKilled"';
+    const forms = [
+      canonical,
+      'top 1 group by namespace with count() where status = "OOMKilled"',
+      'group by namespace with count() where status = "OOMKilled"',
+      'count group by namespace where status = "OOMKilled"',
+      'count() where status = "OOMKilled" group by namespace',
+      'count(*) where status = "OOMKilled" group by namespace',
+    ];
+    for (const lens of [inMemory, streamed]) {
+      const want = ask(lens, canonical);
+      assert.strictEqual(want.verified, "passed");
+      assert.strictEqual(want.groups.length, 3);
+      for (const expr of forms) {
+        const r = ask(lens, expr);
+        assert.strictEqual(!!r.streamed, lens === streamed, `${expr}: streamed`);
+        assert.deepStrictEqual([r.value, r.verified, r.groups, r.complete], [want.value, want.verified, want.groups, want.complete], expr);
+      }
+      // a plain aggregate written with count(): checked, and streamed on a large file
+      const c = ask(lens, 'count() where status = "OOMKilled"');
+      assert.deepStrictEqual([c.value, c.verified], [12000, "passed"]);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log("✓ lens 4.3.1: every accepted group-by spelling gets the same group values and check, in memory and streamed");
