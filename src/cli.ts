@@ -286,7 +286,7 @@ export function endEvent(st: ProxyState): EndEvent {
   };
 }
 
-/** "@jdogo/mcp-proxy 4.3.2 (jdogo 3.1.1)": the proxy and the jdogo it actually loads. */
+/** "@jdogo/mcp-proxy 4.4.0 (jdogo 3.1.1)": the proxy and the jdogo it actually loads. */
 export function versionLine(): string {
   let jdogo = "unknown";
   try {
