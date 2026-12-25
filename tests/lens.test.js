@@ -685,3 +685,49 @@ console.log("✓ lens 4.3: CSV long numbers as in JSON, rows with the wrong numb
   }
 }
 console.log("✓ lens 4.3.1: every accepted group-by spelling gets the same group values and check, in memory and streamed");
+
+// ---- 4.4: lens_open names the files and answers a query in the same call (fewer model round trips)
+{
+  const MB = 1024 * 1024;
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-one-call-")));
+  try {
+    const lines = ["team,v"];
+    for (let i = 0; i < 60000; i++) lines.push(`${i % 3 ? "A" : "B"},${i % 10}`);
+    fs.writeFileSync(path.join(dir, "big.csv"), lines.join("\n") + "\n");
+    fs.writeFileSync(path.join(dir, "small.json"), '[{"t":"x","v":1},{"t":"y","v":2},{"t":"x","v":3}]');
+    const inMemory = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 512 * MB });
+    const streamed = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: MB });
+    // the description names the files with their sizes; the schema accepts `query`
+    const open = inMemory.tools().find((t) => t.name === "lens_open");
+    assert.match(open.description, /Files: big\.csv \(\d+ KB\), small\.json \(1 KB\)\./);
+    assert.ok(open.inputSchema.properties.query);
+    // one call: card, then the checked answer, the same as lens_open then jdogo_ctx
+    for (const lens of [inMemory, streamed]) {
+      const r = lens.call("lens_open", { path: "big.csv", query: 'sum(v) where team = "A"' });
+      assert.ok(!r.isError, r.text);
+      const h = r.text.match(/ctx_[0-9a-f]{16}/)[0];
+      const answer = JSON.parse(r.text.slice(r.text.indexOf("{")));
+      const separate = JSON.parse(lens.call("jdogo_ctx", { op: "query", handle: h, expr: 'sum(v) where team = "A"' }).text);
+      assert.deepStrictEqual([answer.value, answer.verified], [separate.value, separate.verified]);
+      assert.strictEqual(answer.verified, "passed");
+      assert.strictEqual(!!answer.streamed, lens === streamed);
+    }
+    // a query that fails still returns the handle, so the agent can retry with jdogo_ctx
+    const bad = inMemory.call("lens_open", { path: "small.json", query: "frobnicate(v)" });
+    assert.ok(!bad.isError);
+    assert.match(bad.text, /ctx_[0-9a-f]{16}/);
+    assert.match(bad.text, /\nError: /);
+    // without query, as before; an unknown file is still an error
+    assert.ok(!/Query:/.test(inMemory.call("lens_open", { path: "small.json" }).text));
+    assert.ok(inMemory.call("lens_open", { path: "nope.csv", query: "count" }).isError);
+    // more than 40 files: no list in the description (lens_list still lists them)
+    const many = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-many-")));
+    for (let i = 0; i < 41; i++) fs.writeFileSync(path.join(many, `f${i}.csv`), "a\n1\n");
+    const m = new Lens({ roots: [many], maxFileBytes: 1e9, maxMemoryBytes: 512 * MB });
+    assert.ok(!/Files:/.test(m.tools().find((t) => t.name === "lens_open").description));
+    fs.rmSync(many, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log("✓ lens 4.4: lens_open names the files and answers a query in the same call, in memory and streamed");

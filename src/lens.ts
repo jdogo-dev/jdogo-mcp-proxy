@@ -119,6 +119,9 @@ export function listFiles(roots: string[]): { path: string; bytes: number }[] {
 
 // ------------------------------------------------------------------ the server
 
+/** Folders with at most this many table files list them in lens_open's description, so no lens_list call is needed. */
+const FILES_IN_DESCRIPTION = 40;
+
 export const LENS_TOOLS = [
   {
     name: "lens_list",
@@ -129,8 +132,16 @@ export const LENS_TOOLS = [
     name: "lens_open",
     description:
       "Opens a table file as a JDogo handle: you get its columns, row count and one sample row, not the rows. Then answer with jdogo_ctx " +
-      "(exact counts, sums, averages, group by, where, lookups, slices). Opening the file again reads it again.",
-    inputSchema: { type: "object", properties: { path: { type: "string", description: "A path from lens_list." } }, required: ["path"] },
+      "(exact counts, sums, averages, group by, where, lookups, slices). Opening the file again reads it again. " +
+      "Pass `query` to open and answer in one call.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "A path from lens_list." },
+        query: { type: "string", description: 'Optional: a jdogo_ctx query answered right after opening, e.g. \'sum(amount) where status = "paid"\' or \'top 3 group by region with count\'. The answer (exact, checked) follows the handle card; the handle stays open for more jdogo_ctx calls.' },
+      },
+      required: ["path"],
+    },
   },
   ...VIRTUAL_TOOLS,
 ];
@@ -157,6 +168,19 @@ export class Lens {
     return Math.max(64 * 1024, Math.min(1024 * 1024, Math.floor(this.cfg.maxMemoryBytes / 16)));
   }
 
+  /**
+   * The tools, with the files to open named in lens_open's description when there are few: the agent then opens one
+   * directly instead of calling lens_list first (one model round trip fewer).
+   */
+  tools(): typeof LENS_TOOLS {
+    const files = listFiles(this.cfg.roots);
+    if (!files.length || files.length > FILES_IN_DESCRIPTION) return LENS_TOOLS;
+    const kb = (b: number) => (b < 1024 * 1024 ? `${Math.max(1, Math.round(b / 1024))} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`);
+    return LENS_TOOLS.map((t) => t.name !== "lens_open" ? t : {
+      ...t, description: `${t.description} Files: ${files.map((f) => `${f.path} (${kb(f.bytes)})`).join(", ")}.`,
+    });
+  }
+
   /** Whether the handle reads its rows from disk (for tests and diagnostics). */
   isStreamed(handle: string): boolean {
     return this.streams.has(handle);
@@ -170,7 +194,16 @@ export class Lens {
       if (!files.length) return { text: "No table files under the allowed folders." };
       return { text: files.map((f) => `${f.path}\t${f.bytes} bytes`).join("\n") + (files.length >= LIST_LIMIT ? `\n(first ${LIST_LIMIT} files)` : "") };
     }
-    if (name === "lens_open") return this.open(String(args.path ?? ""));
+    if (name === "lens_open") {
+      const opened = this.open(String(args.path ?? ""));
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      const handle = /ctx_[0-9a-f]{16}/.exec(opened.text)?.[0];
+      if (opened.isError || !query || !handle) return opened;
+      // open and answer in one call: every call is a model round trip, and the agent benchmark showed most of an
+      // agent's tokens go to resending its context on each one
+      const answer = this.call("jdogo_ctx", { op: "query", handle, expr: query });
+      return { text: `${opened.text}\n\nQuery: ${query}\n${answer.isError ? "Error: " : ""}${answer.text}` };
+    }
     if (VIRTUAL_TOOL_NAMES.has(name)) {
       const handle = typeof args.handle === "string" ? args.handle.trim() : "";
       const t = this.streams.get(handle);
@@ -371,10 +404,10 @@ export function runLens(args: string[]): number {
       case "initialize":
         ok({ protocolVersion: (m.params?.protocolVersion as string) || "2025-06-18", capabilities: { tools: {} },
              serverInfo: { name: "jdogo-lens", version: require("../package.json").version },
-             instructions: "Use lens_list to find table files, lens_open to open one, then jdogo_ctx to answer from it exactly." });
+             instructions: "Use lens_open to open a table file (its description names them; lens_list lists them too) and answer with jdogo_ctx, or pass `query` to lens_open to open and answer in one call." });
         return;
       case "ping": ok({}); return;
-      case "tools/list": ok({ tools: LENS_TOOLS }); return;
+      case "tools/list": ok({ tools: lens.tools() }); return;
       case "tools/call": {
         const p = m.params ?? {};
         let r;
