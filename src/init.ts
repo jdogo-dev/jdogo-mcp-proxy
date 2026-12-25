@@ -327,8 +327,18 @@ export interface CodexServer {
   name: string;
   command?: { value: string } & KeySpan;
   args?: { value: string[] } & KeySpan;
+  /** A `required` key in the table; `ours` when init wrote it (REQUIRED_LINE), so unwrap removes it. */
+  required?: { start: number; next: number; ours: boolean; value: boolean };
   problem?: string;
 }
+
+/**
+ * Written under a server init wraps for Codex. Codex 0.160 builds the model's tool list without waiting for MCP servers
+ * that are still starting; a model that looks early finds no tools and gives up. Measured (jdogo hub,
+ * results/discovery): the lens tools were found in 2 of 28 cold starts without it and 28 of 28 with it. A required
+ * server is waited for, at the cost that Codex will not start when the server fails to.
+ */
+export const REQUIRED_LINE = "required = true # added by @jdogo/mcp-proxy init: Codex waits for this server before the first turn";
 
 /** Finds the `[mcp_servers.<name>]` tables and reads their `command` and `args` keys. */
 export function readCodexServers(text: string): { servers: CodexServer[]; skipped: string[] } {
@@ -377,6 +387,10 @@ export function readCodexServers(text: string): { servers: CodexServer[]; skippe
           const nl2 = text.indexOf("\n", rest.lineEnd);
           next = nl2 < 0 ? text.length : nl2 + 1;
         }
+      } else if (current && keyPath.length === 1 && keyPath[0] === "required") {
+        current.required = { start: lineStart, next, ours: line.trim() === REQUIRED_LINE, value: /=\s*true\b/.test(line) };
+        const end = skipOtherValue(text, valuePos);
+        if (end > lineEnd) current.problem = "required spans several lines";
       } else if (current && (keyPath[0] === "command" || keyPath[0] === "args")) {
         current.problem = "dotted command/args keys are not supported";
       } else {
@@ -417,11 +431,14 @@ export function transformCodexToml(
       : unwrapCommand(cmd, args, opts.pkgSpec);
     if (!next) { skipped.push(`${sec.name} (${opts.action === "init" ? "already wrapped" : "not wrapped"})`); continue; }
     const commandLine = withComment(`command = ${tomlString(next.command)}`, sec.command.comment);
+    // init: make Codex wait for the server (unless the table already says); unwrap: remove only the line init wrote
+    const addRequired = opts.action === "init" && !sec.required ? eol + REQUIRED_LINE : "";
+    if (opts.action === "unwrap" && sec.required?.ours) edits.push({ start: sec.required.start, end: sec.required.next, text: "" });
     if (sec.args) {
       edits.push({ start: sec.command.start, end: sec.command.end, text: commandLine });
-      edits.push({ start: sec.args.start, end: sec.args.end, text: withComment(`args = ${tomlArray(next.args)}`, sec.args.comment) });
+      edits.push({ start: sec.args.start, end: sec.args.end, text: withComment(`args = ${tomlArray(next.args)}`, sec.args.comment) + addRequired });
     } else {
-      edits.push({ start: sec.command.start, end: sec.command.end, text: commandLine + eol + `args = ${tomlArray(next.args)}` });
+      edits.push({ start: sec.command.start, end: sec.command.end, text: commandLine + eol + `args = ${tomlArray(next.args)}` + addRequired });
     }
     expected.set(sec.name, next);
     changed.push(sec.name);

@@ -36,6 +36,8 @@ export interface ConfigServer {
   proxyArgs: string[];
   command: string[];
   env?: Record<string, string>;
+  /** Codex only: whether the table says `required = true` (Codex then waits for the server before the first turn). */
+  codexRequired?: boolean;
 }
 
 export interface StartResult { ok: boolean; ms: number; serverName?: string; serverVersion?: string; tools?: number; error?: string }
@@ -64,10 +66,10 @@ const n0 = (x: number) => x.toLocaleString("en-US");
 /** The stdio servers of a JSON (`mcpServers`) or Codex TOML config. Throws when the file cannot be read. */
 export function readConfigServers(file: string): ConfigServer[] {
   const text = readFileSync(file, "utf8");
-  const raw: { name: string; command: string; args: string[]; env?: Record<string, string> }[] = [];
+  const raw: { name: string; command: string; args: string[]; env?: Record<string, string>; codexRequired?: boolean }[] = [];
   if (file.endsWith(".toml")) {
     for (const s of readCodexServers(text).servers) {
-      if (s.command) raw.push({ name: s.name, command: s.command.value, args: s.args?.value ?? [] });
+      if (s.command) raw.push({ name: s.name, command: s.command.value, args: s.args?.value ?? [], codexRequired: !!s.required?.value });
     }
   } else {
     const doc = JSON.parse(text) as { mcpServers?: Record<string, { command?: unknown; args?: unknown; env?: unknown }> };
@@ -80,7 +82,9 @@ export function readConfigServers(file: string): ConfigServer[] {
       raw.push({ name, command: e.command, args, ...(env ? { env } : {}) });
     }
   }
-  return raw.map((r) => describeEntry(r.name, file, r.command, r.args, r.env));
+  return raw.map((r) => ({
+    ...describeEntry(r.name, file, r.command, r.args, r.env), ...(r.codexRequired !== undefined ? { codexRequired: r.codexRequired } : {}),
+  }));
 }
 
 const PROXY_PKG = /^(?:@jdogo\/mcp-proxy|jdogo-mcp-proxy)(?:@.*)?$/;
@@ -256,6 +260,13 @@ export function checkConfigServers(servers: ConfigServer[], env: DoctorEnv): Fin
       } else {
         out.push({ level: "ok", area: "memory", server: s.name, message: `lens ${s.name}: --max-memory-mb ${n0(mb)} fits in Node's heap (${n0(Math.round(heapMb))} MB).` });
       }
+    }
+    if (s.codexRequired === false) {
+      out.push({
+        level: "warn", area: "config", server: s.name,
+        message: `${s.name} (${s.file}) is not required, so Codex may start the first turn before its tools are listed; the model then finds no tools (2 of 28 cold starts found them in our test, 28 of 28 with required).`,
+        action: `Add \`required = true\` under [mcp_servers.${s.name}] (\`init\` does this for servers it wraps). Codex then waits for the server, and does not start if the server fails to.`,
+      });
     }
     const dir = optionValue(s.proxyArgs, "--context-dir");
     if (dir) out.push(checkContextDir(s.name, dir));
