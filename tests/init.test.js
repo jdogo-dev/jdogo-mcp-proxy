@@ -128,6 +128,27 @@ try {
     const back = transformCodexToml(r.text, o({ action: "unwrap" }));
     assert.deepStrictEqual(argsOf(back.text, "fs"), ["-y", "@modelcontextprotocol/server-filesystem", "/home/me"]);
   }
+  // 4a2. Codex: init makes the server required (Codex waits for it), unwrap removes exactly that line
+  {
+    const { REQUIRED_LINE } = require("../dist/init");
+    const src = '# mine\n[mcp_servers.fs]\ncommand = "npx"\nargs = ["-y", "srv"]\n\n[mcp_servers.fs.env]\nX = "1"\n\n[mcp_servers.noargs]\ncommand = "srv2"\n';
+    const r = transformCodexToml(src, o());
+    assert.deepStrictEqual(r.changed, ["fs", "noargs"]);
+    assert.strictEqual(r.text.split(REQUIRED_LINE).length - 1, 2, "one required line per wrapped server");
+    assert.ok(serverOf(r.text, "fs").required.ours && serverOf(r.text, "noargs").required.ours);
+    const back = transformCodexToml(r.text, o({ action: "unwrap" })).text;
+    assert.ok(!back.includes("required"), "both required lines removed");
+    // byte for byte, apart from the `args = []` unwrap has always left on a server that had no args
+    assert.strictEqual(back, src.replace('command = "srv2"\n', 'command = "srv2"\nargs = []\n'));
+    // a table that already sets required keeps its own value, on init and on unwrap
+    const own = '[mcp_servers.fs]\ncommand = "npx"\nrequired = false\nargs = ["srv"]\n';
+    const w = transformCodexToml(own, o());
+    assert.ok(!w.text.includes(REQUIRED_LINE) && w.text.includes("required = false"));
+    assert.strictEqual(transformCodexToml(w.text, o({ action: "unwrap" })).text, own);
+    // CRLF files keep CRLF
+    const crlf = transformCodexToml(src.replace(/\n/g, "\r\n"), o()).text;
+    assert.ok(crlf.includes('"srv"]\r\n' + REQUIRED_LINE + "\r\n"));
+  }
   // 4b. '#' inside strings, in command and args
   {
     const src = '[mcp_servers.gh]\ncommand = "/opt/c#tools/srv"\nargs = ["--tag=#prod", \'lit#eral\'] # note\n';
@@ -135,7 +156,7 @@ try {
     assert.deepStrictEqual(r.changed, ["gh"]);
     assert.strictEqual(keyCount(r.text, "args"), 1);
     assert.deepStrictEqual(argsOf(r.text, "gh").slice(4), ["/opt/c#tools/srv", "--tag=#prod", "lit#eral"]);
-    assert.ok(r.text.endsWith("] # note\n"));
+    assert.ok(r.text.endsWith("] # note\n" + require("../dist/init").REQUIRED_LINE + "\n"));
   }
   // 4c. quoted table names, including one with a dot
   {

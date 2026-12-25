@@ -77,7 +77,14 @@ claude mcp add filesystem -- npx -y @jdogo/mcp-proxy -- npx -y @modelcontextprot
 [mcp_servers.filesystem]
 command = "npx"
 args = ["-y", "@jdogo/mcp-proxy", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+required = true
 ```
+
+`required = true` makes Codex wait for the server before the first turn. Without it, Codex 0.160 can hand the model
+its tool list before a starting MCP server's tools are in it, and the model answers that it has no tools: in our test
+the tools were found in 14 of 100 cold starts without it and in 100 of 100 with it (about 0.65 s slower to start). The cost is that Codex does not
+start when the server fails to. `init --client codex` adds the line (marked, so `unwrap` removes it), and `doctor`
+warns about wrapped Codex servers without it.
 
 ---
 
@@ -210,8 +217,10 @@ agent's own tools on the same files:
 
 `lens` saves most when the agent would otherwise print a file into the conversation; when it writes a good `awk` or
 `python` one-liner, its own shell is about as cheap. Codex 0.160 sometimes does not offer a local MCP server's tools to
-the model (7 of 24 first attempts in this test); counting those attempts the Codex gain is 13%. Evidence:
-[round 14](https://github.com/jdogo-dev/jdogo/tree/main/scripts/bench/jdogo_4_0_live/results/rounds).
+the model (7 of 24 first attempts in this test); counting those attempts the Codex gain is 13%. With 4.3.1 (rounds
+17 and 18, costs including those attempts): Claude Code −43%, Codex +2%. The Codex attempts without tools are what
+`required = true` fixes (above). Evidence:
+[rounds 14, 17 and 18](https://github.com/jdogo-dev/jdogo/tree/main/scripts/bench/jdogo_4_0_live/results/rounds).
 
 ## Does it help you? `report` and `doctor` (unreleased, planned for 4.3)
 

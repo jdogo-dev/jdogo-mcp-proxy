@@ -387,3 +387,17 @@ test("CLI: a recorded session, then report and doctor on it", () => {
   assert.strictEqual(w.stdout.trim(), process.version);
 }
 console.log("✓ doctor 4.3.2: --version names the proxy and the jdogo it loads");
+
+// ---- 4.4: a Codex server that is not required gets a warning (Codex may list no tools on a cold start)
+{
+  const os = require("os"), fs = require("fs"), path = require("path");
+  const { readConfigServers, checkConfigServers, currentEnv } = require("../dist/doctor");
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "doc-req-")), "config.toml");
+  fs.writeFileSync(f, '[mcp_servers.files]\ncommand = "npx"\nargs = ["-y", "@jdogo/mcp-proxy@^4.3.1", "lens", "--root", "/d"]\n\n' +
+    '[mcp_servers.ok]\ncommand = "npx"\nargs = ["-y", "@jdogo/mcp-proxy@^4.3.1", "--", "node", "s.js"]\nrequired = true\n');
+  const found = checkConfigServers(readConfigServers(f), currentEnv()).filter((x) => /not required/.test(x.message));
+  assert.deepStrictEqual(found.map((x) => [x.server, x.level]), [["files", "warn"]]);
+  assert.match(found[0].action, /required = true/);
+  fs.rmSync(path.dirname(f), { recursive: true, force: true });
+}
+console.log("✓ doctor 4.4: Codex servers without required = true are flagged");

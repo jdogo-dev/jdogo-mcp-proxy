@@ -4,6 +4,7 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
 
 ## Unreleased
 
+- **Codex: the model finds the tools on a cold start.** Codex 0.160 can give the model its tool list before a starting MCP server's tools are in it; the model then says it has no tools. Measured on `lens` with a question that only asks whether a lens tool is there: found in 14 of 100 cold starts, and in 100 of 100 with `required = true` (about 0.65 s slower to start) (Codex waits for a required server). `init --client codex` now adds `required = true` (with a marker comment) to each server it wraps, unless the table already sets `required`; `unwrap` removes only that line. `doctor` warns about wrapped Codex servers that are not required. A required server that fails to start stops Codex from starting, which the README says.
 - **`--version`** (also `-v`, `version`) prints the proxy version and the `jdogo` version it loads, e.g. `@jdogo/mcp-proxy 4.4.0 (jdogo 3.1.1)`. Before, `npx @jdogo/mcp-proxy --version` started the proxy and waited for a server. Only the first argument counts: a `--version` after `--` still goes to the wrapped server.
 
 ## 4.3.1 - 2026-12-25
