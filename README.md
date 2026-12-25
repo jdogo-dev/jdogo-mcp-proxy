@@ -224,7 +224,7 @@ the model (7 of 24 first attempts in this test); counting those attempts the Cod
 `required = true` fixes (above). Evidence:
 [rounds 14, 17 and 18](https://github.com/jdogo-dev/jdogo/tree/main/scripts/bench/jdogo_4_0_live/results/rounds).
 
-## Does it help you? `report` and `doctor` (unreleased, planned for 4.3)
+## Does it help you? `report` and `doctor` (4.3)
 
 Whether the proxy pays off depends on the servers. Format-only JDogo is never more expensive (it rewrites a result
 only when that is cheaper), but adaptive mode can be: on tools that return whole tables it saves a lot, while on
@@ -348,3 +348,6 @@ JDOGO_JAVA_CLI=path/to/jdogo-cli-3.0.1.jar npm test
 ## License
 
 [Apache-2.0](https://github.com/jdogo-dev/jdogo-mcp-proxy/blob/main/LICENSE)
+
+The package bundles the tokenizer of [js-tiktoken](https://github.com/dqbd/tiktoken) 1.0.21 (MIT, Copyright (c) 2022
+OpenAI, Shantanu Jain) in `dist/vendor/js-tiktoken`, with its licence.

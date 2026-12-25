@@ -87,3 +87,16 @@ jobs:
               *) npm publish --access public --provenance ;;
             esac
           fi
+      # The official MCP registry lists the `lens` server (server.json). It checks that the npm package just published
+      # has mcpName = server.json name, and signs in with this workflow's GitHub OIDC token: no stored secret.
+      - name: List the release in the MCP registry
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          PUBLISHER: https://github.com/modelcontextprotocol/registry/releases/download/v1.8.42/mcp-publisher_linux_amd64.tar.gz
+          PUBLISHER_SHA256: f4d61a0bff64fb829bb9be5baaa09e9d1fa3f63ada3f25d2017ce3a4109ba694
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/mcp-publisher.tar.gz" "$PUBLISHER"
+          echo "$PUBLISHER_SHA256  $RUNNER_TEMP/mcp-publisher.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish
