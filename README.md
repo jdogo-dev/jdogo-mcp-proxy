@@ -176,8 +176,10 @@ npx @jdogo/mcp-proxy lens --root ./exports
 { "mcpServers": { "files": { "command": "npx", "args": ["-y", "@jdogo/mcp-proxy", "lens", "--root", "/path/to/exports"] } } }
 ```
 
-Tools: `lens_list` (the table files under the roots), `lens_open {path}` and `jdogo_ctx`. It is read-only and opens
-only files under the `--root` folders (no `..`, no absolute paths outside them, no symlinks that lead out).
+Tools: `lens_list` (the table files under the roots), `lens_open {path, query?}` and `jdogo_ctx`. With up to 40 table
+files, `lens_open`'s description names them, so the agent can open one without calling `lens_list`. Pass `query` to
+open and answer in one call; the handle stays open for more `jdogo_ctx` calls. It is read-only and opens only files
+under the `--root` folders (no `..`, no absolute paths outside them, no symlinks that lead out).
 
 | Option | Default | What it does |
 |---|---|---|
