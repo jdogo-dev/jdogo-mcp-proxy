@@ -23,6 +23,7 @@ Usage:
   npx @jdogo/mcp-proxy unwrap --client <claude-desktop|cursor|codex> [options]
   npx @jdogo/mcp-proxy report [options]   (what the proxy did, from the usage record; report --help)
   npx @jdogo/mcp-proxy doctor [options]   (checks the setup and advises from the record; doctor --help)
+  npx @jdogo/mcp-proxy --version   (the proxy version and the jdogo version it uses)
 
 Options:
   --min-chars <N>                Smallest JSON text to consider (default: 2000)
@@ -285,7 +286,21 @@ export function endEvent(st: ProxyState): EndEvent {
   };
 }
 
+/** "@jdogo/mcp-proxy 4.4.0 (jdogo 3.1.1)": the proxy and the jdogo it actually loads. */
+export function versionLine(): string {
+  let jdogo = "unknown";
+  try {
+    jdogo = (require("jdogo/package.json") as { version?: string }).version ?? "unknown";
+  } catch { /* not resolvable: say so */ }
+  return `@jdogo/mcp-proxy ${proxyVersion()} (jdogo ${jdogo})`;
+}
+
 export function main(args: string[]): void {
+  // only as the first argument, so a wrapped server's own --version (after "--") is never taken
+  if (args[0] === "--version" || args[0] === "-v" || args[0] === "version") {
+    process.stdout.write(versionLine() + "\n");
+    return;
+  }
   if (args[0] === "lens") {
     process.exitCode = runLens(args.slice(1));
     return;

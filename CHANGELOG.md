@@ -2,6 +2,10 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## Unreleased
+
+- **`--version`** (also `-v`, `version`) prints the proxy version and the `jdogo` version it loads, e.g. `@jdogo/mcp-proxy 4.4.0 (jdogo 3.1.1)`. Before, `npx @jdogo/mcp-proxy --version` started the proxy and waited for a server. Only the first argument counts: a `--version` after `--` still goes to the wrapped server.
+
 ## 4.3.1 - 2026-12-25
 
 Every spelling of a query that `jdogo/compute` accepts now gets the same answer, group values and check. Works with `jdogo` 3.1.0 or later, as 4.3.0 does.

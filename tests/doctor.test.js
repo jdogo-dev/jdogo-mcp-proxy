@@ -370,3 +370,20 @@ test("CLI: a recorded session, then report and doctor on it", () => {
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`doctor/report: ${tests.length} tests passed`);
 })().catch((e) => { console.error(e); process.exit(1); });
+
+// ---- 4.3.2: --version prints the proxy and jdogo versions, and only as the first argument
+{
+  const { spawnSync } = require("child_process");
+  const cli = require("path").join(__dirname, "..", "dist", "cli.js");
+  const pkg = require("../package.json");
+  const jd = require("jdogo/package.json").version;
+  for (const flag of ["--version", "-v", "version"]) {
+    const r = spawnSync(process.execPath, [cli, flag], { encoding: "utf8", timeout: 10000 });
+    assert.strictEqual(r.status, 0, flag);
+    assert.strictEqual(r.stdout, `@jdogo/mcp-proxy ${pkg.version} (jdogo ${jd})\n`, flag);
+  }
+  // after "--" it belongs to the wrapped server: the proxy runs it and does not answer itself
+  const w = spawnSync(process.execPath, [cli, "--", process.execPath, "--version"], { encoding: "utf8", timeout: 10000, input: "" });
+  assert.strictEqual(w.stdout.trim(), process.version);
+}
+console.log("✓ doctor 4.3.2: --version names the proxy and the jdogo it loads");
