@@ -15,9 +15,11 @@ for (const [to, from] of Object.entries(files)) fs.copyFileSync(path.join(src, f
 
 fs.writeFileSync(path.join(out, "LICENSE"),
 `These files are copied unchanged from js-tiktoken ${pkg.version} (https://github.com/dqbd/tiktoken),
-released under the MIT License:
+released under the MIT License (the licence file of that repository):
 
 MIT License
+
+Copyright (c) 2022 OpenAI, Shantanu Jain
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 documentation files (the "Software"), to deal in the Software without restriction, including without limitation

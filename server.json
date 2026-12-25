@@ -1,0 +1,44 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+  "name": "io.github.jdogo-dev/mcp-proxy",
+  "title": "JDogo Data Lens",
+  "description": "Exact, checked answers over CSV, TSV, JSON and JSONL files without loading them into context.",
+  "repository": {
+    "url": "https://github.com/jdogo-dev/jdogo-mcp-proxy",
+    "source": "github"
+  },
+  "websiteUrl": "https://jdogo.dev/docs/mcp",
+  "version": "4.3.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@jdogo/mcp-proxy",
+      "version": "4.3.1",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "runtimeArguments": [
+        {
+          "type": "positional",
+          "value": "-y"
+        }
+      ],
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "lens"
+        },
+        {
+          "type": "named",
+          "name": "--root",
+          "description": "A folder the agent may read files from (read-only)",
+          "isRequired": true,
+          "format": "filepath",
+          "valueHint": "folder"
+        }
+      ]
+    }
+  ]
+}
