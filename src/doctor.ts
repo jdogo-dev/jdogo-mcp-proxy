@@ -264,7 +264,7 @@ export function checkConfigServers(servers: ConfigServer[], env: DoctorEnv): Fin
     if (s.codexRequired === false) {
       out.push({
         level: "warn", area: "config", server: s.name,
-        message: `${s.name} (${s.file}) is not required, so Codex may start the first turn before its tools are listed; the model then finds no tools (2 of 28 cold starts found them in our test, 28 of 28 with required).`,
+        message: `${s.name} (${s.file}) is not required, so Codex may start the first turn before its tools are listed; the model then finds no tools (in our test 14 of 100 cold starts found them, 100 of 100 with required).`,
         action: `Add \`required = true\` under [mcp_servers.${s.name}] (\`init\` does this for servers it wraps). Codex then waits for the server, and does not start if the server fails to.`,
       });
     }

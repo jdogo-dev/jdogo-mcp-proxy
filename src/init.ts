@@ -335,7 +335,7 @@ export interface CodexServer {
 /**
  * Written under a server init wraps for Codex. Codex 0.160 builds the model's tool list without waiting for MCP servers
  * that are still starting; a model that looks early finds no tools and gives up. Measured (jdogo hub,
- * results/discovery): the lens tools were found in 2 of 28 cold starts without it and 28 of 28 with it. A required
+ * results/discovery): the lens tools were found in 14 of 100 cold starts without it and 100 of 100 with it. A required
  * server is waited for, at the cost that Codex will not start when the server fails to.
  */
 export const REQUIRED_LINE = "required = true # added by @jdogo/mcp-proxy init: Codex waits for this server before the first turn";

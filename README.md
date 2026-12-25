@@ -82,7 +82,7 @@ required = true
 
 `required = true` makes Codex wait for the server before the first turn. Without it, Codex 0.160 can hand the model
 its tool list before a starting MCP server's tools are in it, and the model answers that it has no tools: in our test
-the tools were found in 2 of 28 cold starts without it and in every start with it. The cost is that Codex does not
+the tools were found in 14 of 100 cold starts without it and in 100 of 100 with it (about 0.65 s slower to start). The cost is that Codex does not
 start when the server fails to. `init --client codex` adds the line (marked, so `unwrap` removes it), and `doctor`
 warns about wrapped Codex servers without it.
 
