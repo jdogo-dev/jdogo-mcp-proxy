@@ -2,6 +2,14 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## 4.3.1 - 2026-12-25
+
+Every spelling of a query that `jdogo/compute` accepts now gets the same answer, group values and check. Works with `jdogo` 3.1.0 or later, as 4.3.0 does.
+
+- **Group-by answers list every group's value and are checked, however the query is written.** Only `[top N] group by <col> with count` got the `groups` list and a `passed` check; `count()`, `count(*)`, `count group by ns` and `count() where ... group by ns` got the winner alone and "not checked: group-by". In the agent benchmark (round 15) Claude Haiku then checked the winner itself, once with a 26,533-token snapshot and 20 calls. The query is now also read in its normalized form, the same one the fallbacks already used, when the written form is not one the group values or the checker read.
+- **On large files these spellings stream.** A streamed file answered them with "needs all its rows in memory" (even `count() where ...`); they now take the same one-pass route as the canonical spelling.
+- **Plain aggregates written with `count()`** are checked through the normalized form too, when compute gives the same answer for both.
+
 ## 4.3.0 - 2026-12-24
 
 Needs `jdogo` 3.1.0 (exact group-by and decimal checks); the dependency is now `^3.1.0`.

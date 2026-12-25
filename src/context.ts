@@ -938,12 +938,28 @@ const GROUPS_SHOWN = 10;
  * checker (verifyResult). When the table is small enough every group is computed and recounted, and the answer is
  * "passed" only if the recounted leaders are exactly the reported ones; otherwise it stays "not checked".
  */
+/**
+ * verifyResult, also through the normalized spelling when the one the model wrote is not one the checker reads
+ * ("count() where ..."), as long as compute gives the same answer for both.
+ */
+function verifyCanonical(expr: string, rows: Record<string, unknown>[], value: unknown): string {
+  const first = verifyResult(expr, rows, value);
+  if (!first.startsWith("not checked")) return first;
+  const canon = normalizeQueryExpr(expr);
+  if (canon === expr.trim()) return first;
+  const again = runCompute(canon, rows);
+  if (!again.ok || JSON.stringify(again.value) !== JSON.stringify(value)) return first;
+  const second = verifyResult(canon, rows, value);
+  return second.startsWith("not checked") ? first : second;
+}
+
 function groupByDetails(
   expr: string,
   rows: Record<string, unknown>[],
   value: unknown,
 ): { groups: Array<{ group: unknown; value: number }>; total_groups: number; verified: string } | null {
-  const spec = groupSpec(expr.trim());
+  // every spelling compute accepts ("count() ... group by ns", "count group by ns") gets the same values and check
+  const spec = groupSpec(expr.trim()) ?? groupSpec(normalizeQueryExpr(expr));
   if (!spec) return null;
   // one pass splits the rows by group; each group's rows then go through runCompute and its recount
   let parts;
@@ -1370,7 +1386,7 @@ export function queryRows(
   const grouped = groupByDetails(expr, rows, res.value);
   const reasons = incompleteReasons(ctx);
   const verification = qualifyVerification(
-    !wantVerify ? "skipped" : grouped ? grouped.verified : verifyResult(expr, rows, res.value),
+    !wantVerify ? "skipped" : grouped ? grouped.verified : verifyCanonical(expr, rows, res.value),
     reasons,
   );
   const matchedRows = res.matched_rows ?? rows.length;
