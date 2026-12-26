@@ -13,6 +13,7 @@ import { encode } from "jdogo";
 import { encodeVerbatim } from "jdogo/prompt";
 import { runCompute, verifyResult, schemaCard } from "jdogo/compute";
 import { GroupAccumulator, computeRows, groupSpec, pickGroups } from "./aggregate";
+import { deriveArithmetic } from "./arith";
 
 export const DEFAULT_LAZY_MIN_ROWS = 20;
 export const DEFAULT_CONTEXT_MAX_ENTRIES = 64;
@@ -1214,6 +1215,34 @@ export function executeVirtualTool(
   return { isError: true, text: `Unknown JDogo virtual tool: ${name}` };
 }
 
+const DERIVED_ARG = "__jdogo_derived";
+
+/** Labels a result computed over derived columns with the query as asked and how each column was made. */
+function withDerivedColumns(
+  inner: VirtualToolResult,
+  asked: string,
+  rewritten: string,
+  derived: { column: string; formula: string; null_rows: number }[],
+): VirtualToolResult {
+  const how = derived.map((d) => `${d.column} = ${d.formula}`).join("; ");
+  if (inner.isError) return { ...inner, text: `${inner.text} (query rewritten as "${rewritten}" with ${how})` };
+  let payload: Record<string, unknown>;
+  try { payload = JSON.parse(inner.text); } catch { return inner; }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    out[k] = v;
+    if (k === "expr") {
+      out.expr = asked;
+      out.rewritten_expr = rewritten;
+      out.derived_columns = derived.map((d) => ({
+        ...d,
+        note: d.null_rows > 0 ? `${d.null_rows === 1 ? "1 row has" : `${d.null_rows} rows have`} no value (an operand is missing or not a number, or a divisor is 0); they match no comparison and are left out of aggregates` : undefined,
+      }));
+    }
+  }
+  return { ...inner, text: JSON.stringify(out) };
+}
+
 /**
  * jdogo_query over a list of rows: runCompute with its fallbacks (normalized word order, multi-column group by,
  * ties, dirty non-numeric values) and the independent check. `ctx` names the handle the rows belong to.
@@ -1236,6 +1265,12 @@ export function queryRows(
     : {};
   let expr = rawExpr;
   let res = computeRows(expr, rows, { withRefs: true });
+  // Arithmetic between columns (`errors / requests > 0.01`, `avg(price * qty)`) and comparisons between two columns
+  // are not in jdogo/compute's grammar: run the query again over derived columns (see arith.ts).
+  if (!res.ok && args[DERIVED_ARG] !== true) {
+    const d = deriveArithmetic(rawExpr, rows);
+    if (d) return withDerivedColumns(queryRows(ctx, d.rows, { ...args, expr: d.expr, [DERIVED_ARG]: true }), rawExpr, d.expr, d.derived);
+  }
   if (!res.ok) {
     const normalized = normalizeQueryExpr(rawExpr);
     if (normalized !== rawExpr) {
