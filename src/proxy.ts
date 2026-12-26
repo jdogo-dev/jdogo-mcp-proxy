@@ -8,9 +8,10 @@ import { pythonToJson } from "./python";
 import {
   ContextStore, DEFAULT_LAZY_MIN_ROWS, DEFAULT_PRICE_PER_MILLION_TOKENS,
   DELTA_SESSION_NOTE, LAZY_SESSION_NOTE, RouteDecision, RouteMetrics,
-  VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows,
-  formatDeltaSync, formatLazyHandle, sha256,
+  VIRTUAL_TOOLS, VIRTUAL_TOOLS_REFRESH, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows,
+  formatDeltaSync, formatLazyHandle, sha256, VirtualToolResult,
 } from "./context";
+import { FreshnessStatus, cardFreshnessLine, freshnessBlock, observedAt, withFreshness } from "./freshness";
 import { CallEvent, Recorder, verificationOf } from "./record";
 
 export const DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
@@ -54,6 +55,29 @@ export interface ProxyConfig {
   contextMaxDiskBytes?: number;
   /** JDogo 4.0 Insights: USD per 1M input tokens used for estimated cost savings (default: 3.0). */
   pricePerMillionTokens: number;
+  /** Experimental: jdogo_ctx answers and handle cards say which snapshot they use, when it was observed, and that it is not live. */
+  freshnessInfo?: boolean;
+  /**
+   * Experimental: tools the proxy may call again, with the arguments the client used, when a jdogo_ctx call asks for
+   * freshness "latest" or "max_age". Only the operator names them; nothing else is ever called again. Implies freshnessInfo.
+   */
+  refreshTools?: Set<string>;
+  /** How long a refresh may take before the answer falls back to the retained snapshot (default 30 s). */
+  refreshTimeoutMillis?: number;
+}
+
+export const DEFAULT_REFRESH_TIMEOUT_MILLIS = 30_000;
+
+/** A jdogo_ctx call waiting for the source tool to answer the proxy's refresh call. */
+interface PendingRefresh {
+  clientId: unknown;
+  jsonrpc: string;
+  name: string;
+  args: Record<string, unknown>;
+  handle: string;
+  tool: string;
+  argsKey: string;
+  started: number;
 }
 
 /**
@@ -108,6 +132,28 @@ export class ProxyState {
   recorder?: Recorder;
   /** Handle -> the tool whose result it holds, so a recorded jdogo_ctx call can be charged to that tool (at most 4,096). */
   readonly handleTools = new Map<string, string>();
+  /** Experimental refresh: the arguments of each call to a refreshable tool, by tool and argsKey (at most 256). */
+  readonly callArgs = new Map<string, string>(); // exact compact text of the arguments ("" when the call had none)
+  /** Experimental refresh: the proxy's own calls waiting for the server, by their request id. */
+  readonly refreshes = new Map<string, PendingRefresh>();
+  /** Refresh calls that timed out: their late replies update the store but are not sent to the client (at most 256). */
+  readonly lateRefreshIds = new Set<string>();
+  readonly refreshStats = { requested: 0, refreshed: 0, failed: 0, timedOut: 0, notAllowed: 0 };
+  private refreshSeq = 0;
+  private readonly refreshNonce = Math.random().toString(36).slice(2, 10);
+
+  nextRefreshId(): string {
+    return `jdogo-refresh-${this.refreshNonce}-${++this.refreshSeq}`;
+  }
+
+  get freshnessEnabled(): boolean {
+    return !!this.config.freshnessInfo || (this.config.refreshTools?.size ?? 0) > 0;
+  }
+
+  /** Whether the proxy may call this handle's source again: the operator named the tool and its arguments are known. */
+  refreshable(tool: string, argsKey: string): boolean {
+    return !!this.config.refreshTools?.has(tool) && this.callArgs.has(`${tool}\0${argsKey}`);
+  }
 
   constructor(readonly config: ProxyConfig, readonly clock: () => number = () => Date.now()) {
     this.context = new ContextStore({
@@ -206,6 +252,15 @@ function compact(v: Json): string {
   return "{" + v.members.map(([k, x]) => JSON.stringify(k) + ":" + compact(x)).join(",") + "}";
 }
 
+/** The value as the client wrote it: numbers keep their text (1.50 stays 1.50), members keep their order. */
+function verbatim(v: Json): string {
+  if (v === null || typeof v === "boolean") return String(v);
+  if (typeof v === "string") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map(verbatim).join(",") + "]";
+  if (isNumber(v)) return v.text;
+  return "{" + v.members.map(([k, x]) => JSON.stringify(k) + ":" + verbatim(x)).join(",") + "}";
+}
+
 /** The key a request is tracked by: numbers by their value text, strings by their value (1 and "1" differ). */
 function idKey(v: Json | undefined): string | null {
   if (v === undefined || v === null) return null;
@@ -282,16 +337,110 @@ export function trackClientLine(st: ProxyState, line: string): void {
       argsKey = sha256(compact(argsNode));
       if (st.lazyEnabled) pagedArgs = detectPagedArgs(argsNode);
     }
+    if (st.config.refreshTools?.has(tool)) {
+      const k = `${tool}\0${argsKey}`;
+      st.callArgs.delete(k);
+      st.callArgs.set(k, argsNode === undefined ? "" : verbatim(argsNode));
+      if (st.callArgs.size > 256) st.callArgs.delete(st.callArgs.keys().next().value as string);
+    }
   }
   st.addPending(id, tool, argsKey, pagedArgs);
 }
 
+/** What to do with a client message: answer it here, or send this call to the server instead (a refresh). */
+export interface ClientRoute { reply?: string; upstream?: string }
+
+const ANSWER_OPS = new Set(["query", "lookup", "slice", "describe", "snapshot", "diff"]);
+/** Ops a refresh can serve: describe reports versions and schema only, so it never calls the source. */
+const REFRESH_OPS = new Set(["query", "lookup", "slice", "snapshot", "diff"]);
+
+function opOf(name: string, args: Record<string, unknown>): string {
+  return name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.replace(/^jdogo_/, "");
+}
+
+function replyLine(jsonrpc: string, id: unknown, res: VirtualToolResult): string {
+  return JSON.stringify({
+    jsonrpc, id: id ?? null,
+    result: { content: [{ type: "text", text: res.text }], ...(res.isError ? { isError: true } : {}) },
+  });
+}
+
+/** The arguments without the refresh options, so the answer itself runs as an ordinary jdogo_ctx call. */
+function answerArgs(args: Record<string, unknown>, dropVersion: boolean): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...args };
+  delete out.freshness;
+  delete out.max_age_seconds;
+  if (dropVersion) delete out.version;
+  return out;
+}
+
 /**
- * JDogo 4.0: intercepts client calls to virtual deterministic tools (jdogo_query, jdogo_slice, jdogo_lookup)
- * and evaluates them directly against ProxyState.context without forwarding to the upstream MCP server.
- * Returns the JSON-RPC 2.0 response line (without trailing newline), or null if the message should be forwarded.
+ * Runs a jdogo_ctx call and, with freshness on, adds which snapshot it used, when it was observed and that it is not
+ * live. `status` forces "refreshed" or "refresh_failed"; otherwise an older version is "historical", the newest
+ * "unverified".
  */
-export function interceptClientLine(st: ProxyState, line: string): string | null {
+function answerWithFreshness(
+  st: ProxyState, name: string, args: Record<string, unknown>, reason?: string, status?: FreshnessStatus,
+  extra: Record<string, unknown> = {},
+): VirtualToolResult {
+  const op = opOf(name, args);
+  const latest = args.freshness === "latest" || args.freshness === "max_age" || status === "refreshed";
+  const run = answerArgs(args, latest);
+  const res = executeVirtualTool(st.context, name, run, st.config.mode);
+  const handle = typeof run.handle === "string" ? run.handle.trim() : "";
+  if (res.isError) {
+    const tool = st.handleTools.get(handle);
+    if (tool && /not found or expired/.test(res.text)) {
+      const named = res.text.replace("Re-run the original tool", `Re-run ${tool}`);
+      return { ...res, text: named !== res.text ? named : `${res.text} Re-run ${tool} to get current data.` };
+    }
+    return res;
+  }
+  if (!ANSWER_OPS.has(op)) return res;
+  const entry = st.context.get(handle);
+  if (!entry) return res;
+  const asked = op === "diff"
+    ? (typeof run.toVersion === "number" ? run.toVersion : entry.version)
+    : (typeof run.version === "number" ? run.version : entry.version);
+  const s: FreshnessStatus = status ?? (asked < entry.version ? "historical" : "unverified");
+  const block = freshnessBlock(entry, asked, s, st.clock(), st.refreshable(entry.tool, entry.argsKey), reason);
+  return withFreshness(res, block, extra);
+}
+
+/** Whether a jdogo_ctx call asks the proxy to call the source again, and why not when it may not. */
+function refreshPlan(st: ProxyState, name: string, args: Record<string, unknown>):
+  { refresh: true; tool: string; argsKey: string; handle: string; pagedArgs?: string } | { refresh: false; reason?: string } {
+  const mode = args.freshness;
+  if (mode !== "latest" && mode !== "max_age") return { refresh: false };
+  if (!REFRESH_OPS.has(opOf(name, args))) return { refresh: false };
+  const handle = typeof args.handle === "string" ? args.handle.trim() : "";
+  const entry = handle ? st.context.get(handle) : undefined;
+  if (!entry) return { refresh: false };
+  if (!st.config.refreshTools?.has(entry.tool)) {
+    st.refreshStats.notAllowed++;
+    return { refresh: false, reason: `the proxy may not call ${entry.tool || "this tool"} again` };
+  }
+  if (!st.callArgs.has(`${entry.tool}\0${entry.argsKey}`)) {
+    st.refreshStats.notAllowed++;
+    return { refresh: false, reason: "the original call is not known in this session" };
+  }
+  if (mode === "max_age") {
+    const max = typeof args.max_age_seconds === "number" && args.max_age_seconds >= 0 ? args.max_age_seconds : undefined;
+    if (max === undefined) return { refresh: false, reason: "max_age needs max_age_seconds" };
+    const at = observedAt(entry, entry.version);
+    if (at !== undefined && st.clock() - at <= max * 1000) return { refresh: false, reason: `observed within ${max} s; not checked again` };
+  }
+  return { refresh: true, tool: entry.tool, argsKey: entry.argsKey, handle: entry.handle, pagedArgs: entry.pagedArgs };
+}
+
+/**
+ * JDogo 4.0: answers client calls to the virtual deterministic tools (jdogo_ctx and the single-op names) from
+ * ProxyState.context without forwarding them. Experimental: with --refresh-tools, a jdogo_ctx call that asks for
+ * freshness "latest" (or "max_age" past its age) becomes the client's original call to the source tool, sent to the
+ * server under the proxy's own id; the answer follows when the server replies (routeServerLine). With
+ * allowUpstream false (callers that cannot send to the server) such a call is answered from the retained snapshot.
+ */
+export function routeClientLine(st: ProxyState, line: string, allowUpstream = true): ClientRoute | null {
   if (!st.adaptiveEnabled || st.config.dryRun || !line || !line.includes('"tools/call"')) return null;
   if (!line.includes('"jdogo_')) return null;
   let parsed: Record<string, unknown>;
@@ -308,11 +457,31 @@ export function interceptClientLine(st: ProxyState, line: string): string | null
   const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
     ? (rawArgs as Record<string, unknown>)
     : {};
+  const jsonrpc = typeof parsed.jsonrpc === "string" ? parsed.jsonrpc : "2.0";
   st.routes.virtualToolCalls++;
-  const res = executeVirtualTool(st.context, name, args, st.config.mode);
+  let res: VirtualToolResult;
+  if (st.freshnessEnabled) {
+    const plan = refreshPlan(st, name, args);
+    if (plan.refresh && allowUpstream) {
+      const id = st.nextRefreshId();
+      const key = "s:" + id; // the form idKey gives the server's reply id
+      st.refreshes.set(key, {
+        clientId: parsed.id ?? null, jsonrpc, name, args, handle: plan.handle, tool: plan.tool, argsKey: plan.argsKey, started: st.clock(),
+      });
+      st.addPending(key, plan.tool, plan.argsKey, plan.pagedArgs);
+      st.refreshStats.requested++;
+      const argText = st.callArgs.get(`${plan.tool}\0${plan.argsKey}`) ?? "";
+      const upstream = `{"jsonrpc":"2.0","id":${JSON.stringify(id)},"method":"tools/call","params":{"name":${JSON.stringify(plan.tool)}`
+        + (argText ? `,"arguments":${argText}` : "") + "}}";
+      return { upstream };
+    }
+    res = answerWithFreshness(st, name, args, plan.refresh ? "this caller cannot refresh" : plan.reason);
+  } else {
+    res = executeVirtualTool(st.context, name, args, st.config.mode);
+  }
   if (res.verified) st.routes.virtualQueryVerified++;
   if (st.recorder) {
-    const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.replace(/^jdogo_/, "");
+    const op = opOf(name, args);
     const handle = typeof args.handle === "string" ? args.handle.trim() : "";
     const tool = st.handleTools.get(handle);
     st.recorder.write({
@@ -321,15 +490,94 @@ export function interceptClientLine(st: ProxyState, line: string): string | null
       argTokens: countTokensSafe(JSON.stringify(rawArgs ?? {})), replyTokens: countTokensSafe(res.text),
     });
   }
-  const reply: Record<string, unknown> = {
-    jsonrpc: typeof parsed.jsonrpc === "string" ? parsed.jsonrpc : "2.0",
-    id: parsed.id ?? null,
-    result: {
-      content: [{ type: "text", text: res.text }],
-      ...(res.isError ? { isError: true } : {}),
-    },
-  };
-  return JSON.stringify(reply);
+  return { reply: replyLine(jsonrpc, parsed.id, res) };
+}
+
+/**
+ * JDogo 4.0: intercepts client calls to virtual deterministic tools (jdogo_query, jdogo_slice, jdogo_lookup)
+ * and evaluates them directly against ProxyState.context without forwarding to the upstream MCP server.
+ * Returns the JSON-RPC 2.0 response line (without trailing newline), or null if the message should be forwarded.
+ */
+export function interceptClientLine(st: ProxyState, line: string): string | null {
+  return routeClientLine(st, line, false)?.reply ?? null;
+}
+
+/** Why a refresh reply is not usable data: a JSON-RPC error or a tool error. */
+function refreshFailure(line: string): string | undefined {
+  try {
+    const o = JSON.parse(line) as { error?: { message?: string }; result?: { isError?: boolean } };
+    if (o.error) return `the server answered with an error${o.error.message ? `: ${String(o.error.message).slice(0, 120)}` : ""}`;
+    if (o.result?.isError) return "the tool returned an error";
+  } catch {
+    return "the reply could not be read";
+  }
+  return undefined;
+}
+
+function responseIdOf(line: string): string | null {
+  if (!line.includes('"id"')) return null;
+  try {
+    const root = parseJson(line);
+    if (!isObject(root) || has(root, "method")) return null;
+    return idKey(get(root, "id"));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One server message: what rewriteServerLine sends, except for the proxy's own refresh calls. Their reply updates
+ * the handle as any result does, is not passed on, and the waiting jdogo_ctx call is answered over the new version
+ * instead. null: send nothing (the reply to a refresh that already timed out).
+ */
+export function routeServerLine(st: ProxyState, line: string): string | null {
+  if (st.refreshes.size === 0 && st.lateRefreshIds.size === 0) return rewriteServerLine(st, line);
+  const id = responseIdOf(line);
+  if (id === null) return rewriteServerLine(st, line);
+  const rf = st.refreshes.get(id);
+  if (!rf) {
+    if (st.lateRefreshIds.delete(id)) {
+      rewriteServerLine(st, line); // the store still learns the newer data
+      return null;
+    }
+    return rewriteServerLine(st, line);
+  }
+  st.refreshes.delete(id);
+  const before = st.context.getByCall(rf.tool, rf.argsKey)?.putSeq ?? 0;
+  const failure = refreshFailure(line);
+  rewriteServerLine(st, line);
+  const after = st.context.getByCall(rf.tool, rf.argsKey);
+  let res: VirtualToolResult;
+  if (failure) {
+    st.refreshStats.failed++;
+    res = answerWithFreshness(st, rf.name, rf.args, failure, "refresh_failed");
+  } else if (!after || (after.putSeq ?? 0) <= before) {
+    st.refreshStats.failed++;
+    res = answerWithFreshness(st, rf.name, rf.args, "the new result could not be read as a table", "refresh_failed");
+  } else {
+    st.refreshStats.refreshed++;
+    const extra = after.handle !== rf.handle ? { handle_changed: { from: rf.handle, to: after.handle } } : {};
+    res = answerWithFreshness(st, rf.name, { ...rf.args, handle: after.handle }, undefined, "refreshed", extra);
+  }
+  if (res.verified) st.routes.virtualQueryVerified++;
+  return replyLine(rf.jsonrpc, rf.clientId, res);
+}
+
+/** Refreshes past their time: each waiting jdogo_ctx call is answered from the retained snapshot. */
+export function expireRefreshes(st: ProxyState): string[] {
+  const out: string[] = [];
+  const limit = st.config.refreshTimeoutMillis ?? DEFAULT_REFRESH_TIMEOUT_MILLIS;
+  const now = st.clock();
+  for (const [id, rf] of [...st.refreshes]) {
+    if (now - rf.started < limit) continue;
+    st.refreshes.delete(id);
+    st.lateRefreshIds.add(id);
+    if (st.lateRefreshIds.size > 256) st.lateRefreshIds.delete(st.lateRefreshIds.values().next().value as string);
+    st.refreshStats.timedOut++;
+    const res = answerWithFreshness(st, rf.name, rf.args, `no reply from ${rf.tool} within ${Math.round(limit / 1000)} s`, "refresh_failed");
+    out.push(replyLine(rf.jsonrpc, rf.clientId, res));
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ server side
@@ -383,7 +631,7 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
           // and only on the last page (no nextCursor) to avoid duplicates during pagination.
           if (st.lazyEnabled && !obj.result.nextCursor) {
             let added = false;
-            for (const vt of VIRTUAL_TOOLS) {
+            for (const vt of ((st.config.refreshTools?.size ?? 0) > 0 ? VIRTUAL_TOOLS_REFRESH : VIRTUAL_TOOLS)) {
               if (!existing.has(vt.name)) {
                 obj.result.tools.push(vt as unknown as { name?: string });
                 added = true;
@@ -512,7 +760,8 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
             jsonTokens >= st.config.lazyThresholdTokens &&
             extracted.rows.length >= st.config.lazyMinRows
           ) {
-            const lazyText = cand.kept + formatLazyHandle(entry, st.config.mode, pagedArgs) + (cand.tail ? "\n" + cand.tail : "");
+            const fresh = st.freshnessEnabled ? cardFreshnessLine(entry, st.refreshable(tool, argsKey)) : undefined;
+            const lazyText = cand.kept + formatLazyHandle(entry, st.config.mode, pagedArgs, fresh) + (cand.tail ? "\n" + cand.tail : "");
             const lazyTokens = countTokens(lazyText);
             if (lazyTokens < Math.min(jsonTokens, sentTokens)) {
               replacement = lazyText;
@@ -1057,6 +1306,45 @@ export function interceptClientMessage(st: ProxyState, message: Uint8Array): Uin
   out.set(body);
   out.set(termBytes, body.length);
   return out;
+}
+
+function withTerminator(text: string, message: Uint8Array): Uint8Array {
+  const term = terminatorLength(message);
+  const body = enc.encode(text);
+  const termBytes = term > 0 ? message.subarray(message.length - term) : enc.encode("\n");
+  const out = new Uint8Array(body.length + termBytes.length);
+  out.set(body);
+  out.set(termBytes, body.length);
+  return out;
+}
+
+/** Byte-level routeClientLine: an answer for the client, a call for the server, or null to forward the message. */
+export function routeClientMessage(st: ProxyState, message: Uint8Array): { toClient?: Uint8Array; toServer?: Uint8Array } | null {
+  if (!st.adaptiveEnabled || st.config.dryRun || !contains(message, TOOLS_CALL)) return null;
+  const text = strictText(message, message.length - terminatorLength(message));
+  if (text === null) return null;
+  const r = routeClientLine(st, text);
+  if (!r) return null;
+  if (r.upstream !== undefined) return { toServer: withTerminator(r.upstream, message) };
+  if (r.reply !== undefined) return { toClient: withTerminator(r.reply, message) };
+  return null;
+}
+
+/** Byte-level routeServerLine: the bytes for the client, or null to send nothing. */
+export function routeServerMessage(st: ProxyState, message: Uint8Array): Uint8Array | null {
+  if (st.refreshes.size === 0 && st.lateRefreshIds.size === 0) return rewriteServerMessage(st, message);
+  const term = terminatorLength(message);
+  const text = strictText(message, message.length - term);
+  if (text === null) return message;
+  const out = routeServerLine(st, text);
+  if (out === null) return null;
+  if (out === text) return message;
+  return withTerminator(out, message);
+}
+
+/** Byte-level expireRefreshes. */
+export function expireRefreshMessages(st: ProxyState): Uint8Array[] {
+  return expireRefreshes(st).map((t) => enc.encode(t + "\n"));
 }
 
 export type { JsonObject };

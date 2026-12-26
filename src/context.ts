@@ -47,6 +47,8 @@ export interface VersionSnapshot {
   /** Why the rows are not the whole source (e.g. lines that could not be read); query results then say incomplete. */
   incomplete?: string;
   createdAt: number;
+  /** When the source last returned exactly this data (an UNCHANGED reply confirms it again); createdAt until then. */
+  confirmedAt?: number;
 }
 
 export interface ContextEntry {
@@ -68,6 +70,8 @@ export interface ContextEntry {
   createdAt: number;
   lastAccessedAt: number;
   schemaSummary: string;
+  /** Which put last touched this entry (store-wide counter), so a caller can tell whether a result was stored. */
+  putSeq?: number;
 }
 
 export interface RouteMetrics {
@@ -133,6 +137,28 @@ export const VIRTUAL_TOOLS = [
         maxRows: { type: "integer", minimum: 1, maximum: 2000 },
       },
       required: ["op", "handle"],
+    },
+  },
+] as const;
+
+/**
+ * The jdogo_ctx tool with the opt-in refresh parameters, offered only when --refresh-tools names tools the proxy may
+ * call again (the default schema, and its token budget, stay as they are).
+ */
+export const VIRTUAL_TOOLS_REFRESH = [
+  {
+    ...VIRTUAL_TOOLS[0],
+    inputSchema: {
+      ...VIRTUAL_TOOLS[0].inputSchema,
+      properties: {
+        ...VIRTUAL_TOOLS[0].inputSchema.properties,
+        freshness: {
+          type: "string",
+          enum: ["snapshot", "latest", "max_age"],
+          description: "snapshot (default): the retained data. latest: call the source tool again first. max_age: only when older than max_age_seconds.",
+        },
+        max_age_seconds: { type: "integer", minimum: 0 },
+      },
     },
   },
 ] as const;
@@ -247,6 +273,7 @@ export class ContextStore {
   private readonly entries = new Map<string, ContextEntry>();
   private readonly byCallKey = new Map<string, string>(); // `${sessionId}\0${tool}\0${argsKey}` -> handle
   private totalBytes = 0;
+  private putCount = 0;
   /** Handle files this store wrote or loaded: the disk quota evicts only these, never another client's handles. */
   private readonly ownFiles = new Set<string>();
   /** When each own file's modification time was last moved forward on a read (see touchPersisted). */
@@ -510,6 +537,9 @@ export class ContextStore {
           totalRows: rows.length,
         };
         prev.lastAccessedAt = now;
+        const cur = prev.versions.get(prev.version);
+        if (cur) cur.confirmedAt = now;
+        prev.putSeq = ++this.putCount;
         return { entry: prev, delta };
       }
       version = prev.version + 1;
@@ -567,6 +597,7 @@ export class ContextStore {
       createdAt: prev ? prev.createdAt : now,
       lastAccessedAt: now,
       schemaSummary: summary,
+      putSeq: ++this.putCount,
     };
 
     this.entries.delete(handle);
@@ -662,7 +693,12 @@ export function compactFieldTypes(rows: Record<string, unknown>[]): string {
 }
 
 /** Formats an ultra-compact Lazy Context Handle card (~70-110 tokens) — full schemaCard available via jdogo_describe. */
-export function formatLazyHandle(entry: ContextEntry, mode: "readable" | "compact", pagedArgs?: string): string {
+export function formatLazyHandle(
+  entry: ContextEntry,
+  mode: "readable" | "compact",
+  pagedArgs?: string,
+  freshnessLine?: string, // experimental (--freshness-info): says the card is a retained snapshot
+): string {
   const sample = entry.rows.slice(0, 1);
   let sampleEncoded = "";
   try {
@@ -682,6 +718,7 @@ export function formatLazyHandle(entry: ContextEntry, mode: "readable" | "compac
       `Note: upstream call used ${pagedArgs}; this handle holds only that page — call ${entry.tool || "the tool"} without limit/offset if you need the full dataset.`,
     );
   }
+  if (freshnessLine) lines.push(freshnessLine);
   lines.push(`Use \`jdogo_ctx\` (handle="${entry.handle}", op=query|lookup|slice|diff|describe|snapshot|release).`);
   return lines.join("\n");
 }
