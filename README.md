@@ -128,6 +128,15 @@ npx -y @jdogo/mcp-proxy --adaptive -- <your MCP server command>
   `query` (count, `count distinct(col)`, sum, avg, min, max, median, `where`, `group by`, `top N`), `lookup`,
   `slice`, `diff`, `describe`, `snapshot` and `release`. A `group by` answer lists the leading groups with their values (`groups`, `total_groups`) and is recounted by an independent check (4.0.1). Ties in a `group by` are returned as ties; non-numeric
   values are skipped by numeric aggregates and counted in `skipped_non_numeric`.
+  A query may also do arithmetic between columns (`count where errors / requests > 0.01`, `avg(price * qty)`) or
+  compare two columns (`count where errors > threshold`): the proxy computes each such expression per row as a
+  derived column and runs the query over it, so the usual checks still apply. The answer keeps the query as asked and
+  adds `rewritten_expr` and `derived_columns` (each formula, and how many rows have no value because an operand is
+  missing or not a number, or a divisor is 0; those rows match no comparison and are left out of aggregates).
+  A query without an aggregate lists the matching rows: `order_id where status = "refunded"`, `select name, cpu_m
+  where cpu_m > 1500`, `all where errors / requests > 0.01`, or a bare condition. One column comes back as `values`,
+  several as `columns` plus `rows`. You get 100 rows by default and at most 200 a call (`limit N`, `offset N`,
+  `next_offset`), and the number of rows found is checked against the grammar's own count with the same filter.
 - **Delta sync:** when a tool is called again, the model gets `UNCHANGED` or a patch of added, changed and removed
   rows, and earlier versions stay available to `diff`.
 - **`--context-dir`** keeps handles on disk (folder and files readable only by you; each proxy removes its own oldest
