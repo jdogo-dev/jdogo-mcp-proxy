@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // npx @jdogo/mcp-proxy [options] -- <server command> [args...]
 // Same options, rules and report as the Java proxy (java -jar jdogo-cli.jar mcp proxy).
-import { writeFileSync } from "fs";
+import { readFileSync, writeFileSync } from "fs";
 import { spawnServer } from "./spawn";
 import {
   DEFAULT_MAX_BLOCK_CHARS, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_PENDING_CALLS, DEFAULT_PENDING_TTL_MILLIS,
@@ -51,6 +51,12 @@ Options:
   --refresh-tools <a,b>          Experimental: tools the proxy may call again, with the client's own arguments,
                                  when jdogo_ctx asks for freshness "latest" or "max_age" (implies --freshness-info)
   --refresh-timeout-seconds <N>  How long a refresh may take before the answer uses the retained snapshot (default: 30)
+  --refresh-policy <t=max_age:S,...>
+                                 Experimental: the proxy refreshes these tools itself before a jdogo_ctx answer when
+                                 the last source observation is older than S seconds; explicit historical queries are
+                                 kept (each tool must be in --refresh-tools)
+  --refresh-rate-limit <N>       Most refreshes per tool per minute with --refresh-policy (default: 6)
+  --clock-file <path>            Testing: read the clock for data ages from this file (milliseconds since 1970)
   --context-dir <path>           Keep context handles on disk (files 0600, oldest evicted past --context-max-mb)
   --session-id <id>              Session for context handles; give the same id with --context-dir to reload
                                  handles after a restart (default: a new random id per process)
@@ -67,7 +73,7 @@ Token counts use OpenAI's tokenizers. For other models (Claude, Gemini, ...) the
 the savings are real, the exact numbers differ.
 `;
 
-export interface Parsed { config: ProxyConfig; report: boolean; insightsJson?: string; record?: string; name?: string; command: string[] }
+export interface Parsed { config: ProxyConfig; report: boolean; insightsJson?: string; record?: string; name?: string; clockFile?: string; command: string[] }
 
 /** Parses the options; prints help or an error to stderr and returns null when the proxy should not start. */
 export function parseArgs(args: string[], err: (s: string) => void = (s) => process.stderr.write(s)): Parsed | null {
@@ -82,6 +88,8 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
   let insightsJson: string | undefined;
   let record: string | undefined;
   let nameOpt: string | undefined;
+  let clockFile: string | undefined;
+  let policyText: string | undefined;
   const value = (i: number, name: string): [string, number] | null => {
     const a = args[i];
     if (a.includes("=")) return [a.slice(a.indexOf("=") + 1), i];
@@ -140,6 +148,17 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
       const n = /^\d+$/.test(v[0]) ? Number(v[0]) : -1;
       if (n <= 0 || n > 600) { err(`Error: --refresh-timeout-seconds needs a whole number from 1 to 600: ${v[0]}\n`); return null; }
       cfg.refreshTimeoutMillis = n * 1000;
+    } else if (name === "--refresh-policy") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      policyText = v[0];
+    } else if (name === "--refresh-rate-limit") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      const n = /^\d+$/.test(v[0]) ? Number(v[0]) : -1;
+      if (n <= 0 || n > 1000) { err(`Error: --refresh-rate-limit needs a whole number from 1 to 1000: ${v[0]}\n`); return null; }
+      cfg.refreshRateLimit = n;
+    } else if (name === "--clock-file") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      clockFile = v[0];
     }
     else if (name === "--lazy-threshold") {
       const v = value(i, name); if (!v) return null; i = v[1];
@@ -183,7 +202,18 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
     } else if (a === "-h" || a === "--help" || a === "help") { err(HELP); return null; }
     else { err(`Error: Unknown proxy option: ${a}\n${HELP}`); return null; }
   }
-  return { config: cfg, report, insightsJson, record, name: nameOpt, command: args.slice(sep + 1) };
+  if (policyText !== undefined) {
+    const policy = new Map<string, number>();
+    for (const part of policyText.split(",").map((p) => p.trim()).filter(Boolean)) {
+      const m = /^([\w.\/:-]{1,128})=max_age:(\d{1,6})$/.exec(part);
+      if (!m) { err(`Error: --refresh-policy entries look like tool=max_age:SECONDS: ${part}\n`); return null; }
+      if (!cfg.refreshTools?.has(m[1])) { err(`Error: --refresh-policy names ${m[1]}, which is not in --refresh-tools\n`); return null; }
+      policy.set(m[1], Number(m[2]) * 1000);
+    }
+    if (policy.size === 0) { err("Error: --refresh-policy needs at least one tool=max_age:SECONDS\n"); return null; }
+    cfg.refreshPolicy = policy;
+  }
+  return { config: cfg, report, insightsJson, record, name: nameOpt, clockFile, command: args.slice(sep + 1) };
 }
 
 /**
@@ -262,9 +292,35 @@ export function insightsSummary(st: ProxyState): Record<string, unknown> {
         info: true,
         refreshTools: [...(st.config.refreshTools ?? [])],
         refreshes: { ...st.refreshStats },
+        ...(st.policyEnabled ? { policy: policySummary(st) } : {}),
       },
     } : {}),
     tools,
+  };
+}
+
+/** D3 counters: refreshes by trigger, deduplicated and rate-limited asks, unchanged replies, bytes and latency. */
+function policySummary(st: ProxyState): Record<string, unknown> {
+  const { latencyMs, ...counts } = st.policyStats;
+  const sorted = [...latencyMs].sort((a, b) => a - b);
+  const at = (q: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : null);
+  return {
+    rules: Object.fromEntries([...(st.config.refreshPolicy ?? [])].map(([t, ms]) => [t, ms / 1000])),
+    rateLimitPerMinute: st.config.refreshRateLimit ?? 6,
+    ...counts,
+    latency: { n: sorted.length, medianMs: at(0.5), p90Ms: at(0.9), maxMs: sorted.length ? sorted[sorted.length - 1] : null },
+  };
+}
+
+/** Testing clock: milliseconds read from a file (a benchmark writes it between turns); the wall clock when unreadable. */
+function fileClock(path: string): () => number {
+  return () => {
+    try {
+      const n = Number(readFileSync(path, "utf8").trim());
+      return Number.isFinite(n) && n > 0 ? n : Date.now();
+    } catch {
+      return Date.now();
+    }
   };
 }
 
@@ -349,7 +405,9 @@ export function main(args: string[]): void {
   const parsed = parseArgs(args);
   if (!parsed) { process.exitCode = 1; return; }
   setEncoding(parsed.config.tokenizer);
-  const st = new ProxyState(parsed.config);
+  const clockFile = parsed.clockFile;
+  const clock = clockFile ? fileClock(clockFile) : () => Date.now();
+  const st = new ProxyState(parsed.config, clock, () => Date.now());
   if (parsed.record) {
     st.recorder = new Recorder(parsed.record, st.context.sessionId, parsed.name ?? serverNameFromCommand(parsed.command));
     st.recorder.write(startEvent(st));
@@ -375,6 +433,7 @@ export function main(args: string[]): void {
         toClient(routed.toClient);
         return;
       }
+      if (routed?.absorbed) return; // a refresh for the same source is already on its way; its reply answers this call
       if (routed?.toServer) {
         // experimental refresh: the client's original call to the source tool, under the proxy's own id
         if (!child.stdin!.write(routed.toServer) && !process.stdin.isPaused()) {

@@ -24,7 +24,7 @@
   },
   "scripts": {
     "build": "tsc && node scripts/vendor-tokenizer.js",
-    "test": "node tests/vectors.test.js && node tests/python.test.js && node tests/process.test.js && node tests/spawn.test.js && node tests/backpressure.test.js && node tests/adaptive.test.js && node tests/arith.test.js && node tests/listing.test.js && node tests/freshness.test.js && node tests/freshness-cli.test.js && node tests/context-dir.test.js && node tests/lens.test.js && node tests/init.test.js && node tests/doctor.test.js && node tests/registry.test.js",
+    "test": "node tests/vectors.test.js && node tests/python.test.js && node tests/process.test.js && node tests/spawn.test.js && node tests/backpressure.test.js && node tests/adaptive.test.js && node tests/arith.test.js && node tests/listing.test.js && node tests/freshness.test.js && node tests/freshness-cli.test.js && node tests/freshness-policy.test.js && node tests/freshness-policy-cli.test.js && node tests/context-dir.test.js && node tests/lens.test.js && node tests/init.test.js && node tests/doctor.test.js && node tests/registry.test.js",
     "prepublishOnly": "node scripts/check-publishable.js"
   },
   "dependencies": {
