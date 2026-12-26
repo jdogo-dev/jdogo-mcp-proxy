@@ -133,6 +133,10 @@ npx -y @jdogo/mcp-proxy --adaptive -- <your MCP server command>
   derived column and runs the query over it, so the usual checks still apply. The answer keeps the query as asked and
   adds `rewritten_expr` and `derived_columns` (each formula, and how many rows have no value because an operand is
   missing or not a number, or a divisor is 0; those rows match no comparison and are left out of aggregates).
+  A query without an aggregate lists the matching rows: `order_id where status = "refunded"`, `select name, cpu_m
+  where cpu_m > 1500`, `all where errors / requests > 0.01`, or a bare condition. One column comes back as `values`,
+  several as `columns` plus `rows`. You get 100 rows by default and at most 200 a call (`limit N`, `offset N`,
+  `next_offset`), and the number of rows found is checked against the grammar's own count with the same filter.
 - **Delta sync:** when a tool is called again, the model gets `UNCHANGED` or a patch of added, changed and removed
   rows, and earlier versions stay available to `diff`.
 - **`--context-dir`** keeps handles on disk (folder and files readable only by you; each proxy removes its own oldest
