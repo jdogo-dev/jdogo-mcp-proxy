@@ -261,7 +261,8 @@ the four session pairs and 42% lower in the fourth. Codex had no stale answers w
 list tools again on its own. When it relied on the handle instead (one list call, then the proxy refreshed), it was
 much cheaper; when it both called the list tool again every turn and queried the handle, it paid for both. With such
 agents, expect better answers rather than lower cost. Two seeds cannot separate a 5–15% cost difference from the
-run-to-run variation (the same session cost $0.63 in one run and $0.95 in another).
+run-to-run variation (the same session cost $0.63 in one run and $0.95 in another). The refresh policy has not been
+tested with Gemini.
 [Report](https://github.com/jdogo-dev/jdogo/blob/bench/long-session/scripts/bench/long_session/results/l2/RC44_CODEX_REPORT.md).
 `--clock-file` (data ages read from a file) exists for those benchmarks and tests only; the proxy warns when it is set.
 
