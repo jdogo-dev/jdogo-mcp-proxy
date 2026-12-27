@@ -171,6 +171,83 @@ not know `--adaptive`, is never picked.
 | `--insights-json <path>` | none | Write a JSON summary of what the session saved on exit |
 | `--price-per-m <N>` | `3.00` | USD per million input tokens for that summary |
 
+## Fresh answers in long sessions (experimental, 4.4)
+
+A handle is a snapshot. In a long session an agent tends to keep querying the handle it already has, even after the
+data behind it changed, and answers from old data. These options make the age of every answer visible and let the
+proxy, or you, decide when the source is called again. **All of them are off by default**; without them the proxy
+answers byte for byte as before (checked by a recorded transcript in the test suite). To turn refresh off again,
+remove the options: no reinstall, nothing else changes.
+
+```bash
+npx -y @jdogo/mcp-proxy --adaptive \
+  --refresh-tools pods_list,events_list \
+  --refresh-policy pods_list=max_age:30 \
+  -- <your MCP server command>
+```
+
+- **`--freshness-info`:** every `jdogo_ctx` answer says which version it used, when the source returned that data,
+  how old it is, and that it is not live (`"freshness": {"status": "unverified", "observed_at": ..., "age_seconds": ...}`,
+  or a first `Freshness:` line for text answers). The handle card says it is a snapshot.
+- **`--refresh-tools <a,b>`** (implies `--freshness-info`): tools the proxy may call **again, with the agent's own
+  arguments**. The agent can then pass `freshness: "latest"` (call the source now), `"max_age"` with
+  `max_age_seconds` (only if the data is older), or `"snapshot"` (never). The answer says `refreshed`, or
+  `refresh_failed` with the reason (error reply, timeout after `--refresh-timeout-seconds`, default 30, rate limit,
+  tool not allowed); it is never labelled current when it is not.
+- **`--refresh-policy <tool=max_age:S,...>`:** the proxy refreshes on its own before answering from such a tool's
+  handle when the last source observation is older than S seconds, whatever the agent asked (`describe` too, so new
+  columns are seen). At most `--refresh-rate-limit` refreshes per tool per minute (default 6); asks for the same
+  source while a refresh is on its way share it.
+- **Historical questions stay historical.** A query that names a `version` (or a `diff` with `toVersion`) is never
+  refreshed and is labelled `historical`. Asking for a version **and** `freshness: "latest"` is a contradiction and
+  gets the error `CONFLICTING_FRESHNESS_REQUEST`, so the agent chooses.
+- **No call for a query that cannot work.** A query with a parse error or a missing parameter is answered with the
+  error before any refresh; the source is not contacted. An unknown column still refreshes (new data may add it).
+  An error reply after a refresh starts with a `Freshness:` line that says so.
+
+**Which tools may be refreshed.** A refresh repeats a call the agent made, without asking the agent, so list only
+tools that **read** data. The proxy also checks the server's own tool list: a listed tool is refreshed only when the
+server offers it and does not declare it as writing (`readOnlyHint: false`) or destructive (`destructiveHint: true`);
+there is no option to override that. A tool the server does not mark `readOnlyHint: true` also needs your explicit
+confirmation with `--refresh-read-only <a,b>`. Annotations are hints from the server and can only take permission
+away, never grant it. When the server says its tools changed (`notifications/tools/list_changed`) or a new session
+starts, refresh waits for the next tool list, and a new session also forgets the calls the proxy could repeat.
+
+**Paged and windowed results.** A refresh sends exactly the original arguments again, so it refreshes exactly what
+that call returned:
+- a **page** (`limit`/`offset`, `page`, `per_page`, `first`/`last`, `top`, `max_results`): the same page again. When
+  rows are added or removed, other rows can move into or out of that page. Such a handle and every answer from it are
+  marked `partial` (with `paging_args`), and it is never a copy of the whole dataset;
+- a **cursor** continuation: the same cursor again. The proxy does not follow cursors itself; if the server no longer
+  accepts the cursor, the answer is `refresh_failed`;
+- a **time window**: an absolute window (`since: "2026-12-01T00:00Z"`) gives the same window with any late data; a
+  relative one (`last: "1h"`) moves with the clock, so the refreshed rows cover a later period;
+- the **whole table** (no paging arguments): the whole table again.
+To keep a whole dataset fresh, list a tool call that returns all of it.
+
+**What the operator sees.** Each refresh decision is one event, metadata only (no rows, no argument values, no
+response text): tool, handle, trigger (`agent`, `policy`, `schema`), the policy rule, `status` (`success`, `failed`,
+`timeout`, `late`, `joined`, `rate_limited`, `rejected`, `invalid_query`), previous and new version, whether the data
+changed, duration and reply size. Events go to the `--record` file (`"t": "refresh"`) and are summed in
+`--insights-json`, so the counters always agree with the versions the proxy kept. Example:
+
+```json
+{"t":"refresh","event":"refresh","tool":"pods_list","trigger":"policy","rule":"max_age:30s","status":"success","previousVersion":12,"newVersion":13,"changed":true,"durationMs":84,"replyChars":20481,"waiters":1}
+```
+
+`init --server <one server> --refresh-tools ... [--refresh-read-only ...] [--refresh-policy ...]` writes these
+options for one server; `doctor` checks them. `lens` file handles are not refreshed in 4.4: `lens` refuses these
+options, and `freshness: "latest"` on a lens handle is an `Unsupported operation` error (open the file again).
+
+**Measured, with limits.** In two long-session benchmarks (Claude Haiku, 24 turns each, simulated Kubernetes, orders
+and service-statistics data that change every turn, compaction at turn 16; three seeds each), handles with the
+refresh policy answered 316 of 432 questions correctly against 182 of 432 with raw JSON, at about half the cost per
+correct answer. That is one model on simulated workloads, not a production measurement. One pre-registered goal was
+not met: after compaction, answers pinned to an old version stayed stale more often than the target. Reports:
+[L2d](https://github.com/jdogo-dev/jdogo/blob/bench/long-session/scripts/bench/long_session/results/l2/L2D_REPORT.md),
+[L2e](https://github.com/jdogo-dev/jdogo/blob/bench/long-session/scripts/bench/long_session/results/l2/L2E_REPORT.md).
+`--clock-file` (data ages read from a file) exists for those benchmarks and tests only; the proxy warns when it is set.
+
 ## Data files as handles: `lens` (4.1)
 
 `lens` is an MCP server of its own, for CSV, TSV, JSON and JSONL files on disk. Instead of reading a file into the
@@ -317,6 +394,7 @@ printed. Both commands take `--json`. `doctor` exits with 1 when a check finds a
 - **100% lossless verification:** Every rewritten block is verified to round-trip back to the exact original values. Non-JSON Python values (`tuple`, `Decimal`, `datetime`, `nan`), duplicate keys, or imprecise decimals pass through untouched.
 - **Handles real-world server quirks:** Python `str()` lists/dicts and up to 3 leading text lines before JSON (3.1.0+); truncated array windows (`head`/`tail`/`max_length`) and the `structuredContent` copies Claude Code reads (3.2.0+).
 - **Bounded memory & time:** Never parses frames > 8 MiB, skips blocks > 1,000,000 chars, and expires pending call IDs after 10 minutes / 1,024 calls.
+- **Refresh only when you allow it (4.4, off by default):** the proxy calls a source again only for tools you list, only when the server's tool list does not mark them as writing or destructive, never for a question about a past version, at most `--refresh-rate-limit` times a minute per tool, and never for a query that cannot run. Every refresh decision is logged as metadata only.
 - **Spec 2.4 conformance:** Verified byte-for-byte against the Java proxy (`jdogo-cli mcp proxy`) on 74 recorded sessions.
 
 ---
@@ -337,6 +415,14 @@ printed. Both commands take `--json`. `doctor` exits with 1 when a check finds a
 | `--max-block-chars <N>` | `1000000` | Skip rewriting larger text blocks |
 | `--record [path]` | off | Append one line per tool call to a local usage record for `report` and `doctor` (counts only, no payloads; default `~/.jdogo/mcp-proxy-record.jsonl`) |
 | `--name <label>` | from the command | The server's name in the record |
+| `--adaptive` | off | Lazy context handles, `jdogo_ctx` and delta sync (4.0) |
+| `--freshness-info` | off | Experimental: answers say which snapshot they use and how old it is |
+| `--refresh-tools <a,b>` | none | Experimental: read-only tools the proxy may call again with the agent's own arguments |
+| `--refresh-read-only <a,b>` | none | Of those, tools you checked only read data (needed when the server gives no `readOnlyHint`) |
+| `--refresh-policy <t=max_age:S,...>` | none | Experimental: refresh these tools before answering when their data is older than S seconds |
+| `--refresh-rate-limit <N>` | `6` | Most refreshes per tool per minute |
+| `--refresh-timeout-seconds <N>` | `30` | After this, answer from the retained snapshot (`refresh_failed`) |
+| `--clock-file <path>` | none | Tests and benchmarks only: read data ages from a file |
 
 ---
 
