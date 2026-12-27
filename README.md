@@ -130,7 +130,14 @@ npx -y @jdogo/mcp-proxy --adaptive -- <your MCP server command>
   values are skipped by numeric aggregates and counted in `skipped_non_numeric`.
   A query may also do arithmetic between columns (`count where errors / requests > 0.01`, `avg(price * qty)`) or
   compare two columns (`count where errors > threshold`): the proxy computes each such expression per row as a
-  derived column and runs the query over it, so the usual checks still apply. The answer keeps the query as asked and
+  derived column and runs the query over it, so the usual checks still apply. Derived values are exact fractions of the
+  values as written, compared exactly with columns and numbers, and sums or averages of repeating decimals (1/3) are
+  recounted exactly (unreleased; 4.4.0 used floating point, so `sum(price * qty)` could end in `...00000014` and a
+  `price * qty > total` comparison could match rows that are exactly right). An answer that cannot be exact (a value
+  with more than 17 significant digits, one beyond the number range, or a query shape that cannot be recounted) is
+  `not checked`, never `passed`. With more than 200 distinct denominators a sum is taken at 40 decimal places and
+  labelled `value_rounding`. `sum(x) group by g` over repeating decimals is `not checked`; write
+  `top N group by g with sum(x)` for an exact answer. The answer keeps the query as asked and
   adds `rewritten_expr` and `derived_columns` (each formula, and how many rows have no value because an operand is
   missing or not a number, or a divisor is 0; those rows match no comparison and are left out of aggregates).
   A query without an aggregate lists the matching rows: `order_id where status = "refunded"`, `select name, cpu_m

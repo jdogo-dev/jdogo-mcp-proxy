@@ -87,7 +87,7 @@ const stats = [
 {
   const r = q(stats, "endpoint_id where errors / requests > 0.01");
   assert.deepStrictEqual(r.values, ["e1", "e2"]);
-  assert.strictEqual(r.rewritten_expr, "endpoint_id where __expr1 > 0.01");
+  assert.strictEqual(r.rewritten_expr, "endpoint_id where __expr2 = 1");
   assert.strictEqual(r.derived_columns[0].formula, "errors / requests");
   const all = q(stats, "all where (errors / requests) > 0.01");
   assert.deepStrictEqual(all.columns, ["endpoint_id", "errors", "requests"], "derived columns are not listed in all");
