@@ -245,6 +245,10 @@ export class ContextStore {
   private readonly entries = new Map<string, ContextEntry>();
   private readonly byCallKey = new Map<string, string>(); // `${sessionId}\0${tool}\0${argsKey}` -> handle
   private totalBytes = 0;
+  /** Bytes charged against maxBytes: every retained version of every entry. */
+  get bytesInUse(): number {
+    return this.totalBytes;
+  }
   /** Handle files this store wrote or loaded: the disk quota evicts only these, never another client's handles. */
   private readonly ownFiles = new Set<string>();
   /** When each own file's modification time was last moved forward on a read (see touchPersisted). */
@@ -382,7 +386,7 @@ export class ContextStore {
       const entry: ContextEntry = { ...raw, lastAccessedAt: lastUse, versions: new Map(raw.versions) };
       this.ownFiles.add(p);
       this.entries.set(handle, entry);
-      this.totalBytes += entry.rawBytes;
+      this.totalBytes += entryBytes(entry);
       this.byCallKey.set(`${entry.sessionId}\0${entry.tool}\0${entry.argsKey}`, handle);
       return entry;
     } catch {
@@ -408,7 +412,7 @@ export class ContextStore {
     }
     if (!e) return false;
     this.entries.delete(handle);
-    this.totalBytes -= e.rawBytes;
+    this.totalBytes -= entryBytes(e);
     const callKey = `${e.sessionId}\0${e.tool}\0${e.argsKey}`;
     if (this.byCallKey.get(callKey) === handle) this.byCallKey.delete(callKey);
     return true;
@@ -527,7 +531,7 @@ export class ContextStore {
           };
         }
       }
-      this.totalBytes -= prev.rawBytes;
+      this.totalBytes -= entryBytes(prev);
     } else {
       handle = generateOpaqueHandle();
       versions = new Map();
@@ -570,11 +574,22 @@ export class ContextStore {
     this.entries.delete(handle);
     this.entries.set(handle, entry);
     this.byCallKey.set(`${this.sessionId}\0${tool}\0${argsKey}`, handle);
-    this.totalBytes += rawBytes;
+    this.totalBytes += entryBytes(entry);
     if (opts.persist !== false) this.persistEntry(entry);
     this.enforceBudget();
     return { entry, delta };
   }
+}
+
+/**
+ * Bytes an entry holds in memory: every retained version, not only the current one. maxBytes counts these, so
+ * the version history a handle keeps cannot grow past the store's limit unseen.
+ */
+export function entryBytes(e: { rawBytes: number; versions?: Map<number, VersionSnapshot> }): number {
+  if (!e.versions || e.versions.size === 0) return e.rawBytes;
+  let n = 0;
+  for (const v of e.versions.values()) n += v.rawBytes;
+  return n;
 }
 
 /** Why a keyed diff could not be expressed as a patch. */
