@@ -1329,7 +1329,9 @@ function withDerivedColumns(
       const outcome = exactAggregate(payload, String(payload.expr ?? rewritten), d.rows, d.exact, d.inexact);
       if (outcome.kind === "mismatch") fail(`mismatch: ${outcome.reason}`);
       else if (outcome.kind === "unsupported") fail(`not checked: ${outcome.reason}`);
+      // exact_recount is true only when the recount was exact; a fixed-point sum says so in value_rounding
       else if (outcome.kind === "recounted") payload.exact_recount = true;
+      else if (outcome.kind === "rounded") payload.exact_recount = false;
     }
   }
   const out: Record<string, unknown> = {};

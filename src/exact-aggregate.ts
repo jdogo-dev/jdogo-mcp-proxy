@@ -15,7 +15,8 @@ type Row = Record<string, unknown>;
 
 export type ExactOutcome =
   | { kind: "none" } // nothing aggregated is inexact: compute's answer stands
-  | { kind: "recounted" }
+  | { kind: "recounted" } // exact
+  | { kind: "rounded" } // recounted, but a sum was taken in fixed point (value_rounding)
   | { kind: "unsupported"; reason: string }
   | { kind: "mismatch"; reason: string };
 
@@ -166,7 +167,7 @@ export function exactAggregate(
     if (a.err) {
       payload.value = roundedValue(a.v).value;
       payload.value_rounding = ROUNDING_NOTE;
-      return { kind: "recounted" };
+      return { kind: "rounded" };
     }
     const out = exactValue(a.v);
     payload.value = out.value;
@@ -227,7 +228,7 @@ export function exactAggregate(
       g.value = out.value;
       if (out.fraction) (g as Record<string, unknown>).value_fraction = out.fraction;
     }
-    if (rounded) payload.value_rounding = ROUNDING_NOTE;
+    if (rounded) { payload.value_rounding = ROUNDING_NOTE; return { kind: "rounded" }; }
     return { kind: "recounted" };
   }
 

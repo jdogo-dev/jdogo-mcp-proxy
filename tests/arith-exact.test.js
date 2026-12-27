@@ -130,13 +130,14 @@ assert.ok(/^exact/.test(r.arithmetic));
   const ms = Date.now() - t0;
   assert.ok(ms < 3000, `4,000 distinct denominators took ${ms} ms`);
   assert.ok(/fixed point/.test(r.value_rounding), JSON.stringify(r).slice(0, 300));
+  assert.strictEqual(r.exact_recount, false, "a fixed-point sum is not reported as an exact recount");
   assert.strictEqual(r.value_fraction, undefined, "a rounded value has no fraction");
   let want = 0; // a float sum is close enough to check the 30-place value against
   for (const x of many) want += x.a / x.b;
   assert.ok(Math.abs(Number(r.value) - want) < 1e-9, `${r.value} vs ${want}`);
   r = ask(many, "top 2 group by g with sum(a / b)");
   assert.ok(r.verified === "passed" || /^mismatch|^not checked/.test(r.verified), r.verified);
-  if (r.verified === "passed") assert.ok(/fixed point/.test(r.value_rounding));
+  if (r.verified === "passed") { assert.ok(/fixed point/.test(r.value_rounding)); assert.strictEqual(r.exact_recount, false); }
   // the documented limitation: `sum(x) group by g` is not recounted, so it is never "passed" over repeating decimals
   r = ask([{ g: "x", a: 1, b: 3 }, { g: "x", a: 2, b: 3 }], "sum(a / b) group by g");
   if (!r.error) assert.notStrictEqual(r.verified, "passed", JSON.stringify(r).slice(0, 200));
