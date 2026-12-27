@@ -2,7 +2,7 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
-## Unreleased
+## 4.4.1 - 2026-12-27
 
 - **Arithmetic between columns is exact, and so is its check.** 4.4.0 computed derived columns (`price * qty`, `errors / requests`) in floating point and checked the answer against those same values, so `sum(price * qty)` over prices 0.1 and 0.2 with quantity 3 returned `0.90000000000000014`, and `count where price * qty > total` counted rows whose total was exactly right, both marked `verified: "passed"`. Now:
   - Derived values are exact fractions of the values as written (a number by its shortest text, so 0.1 is one tenth); `+`, `-`, `*` and `/` are exact, so 0.1 * 3 = 0.3, 1/3 = 2/6 and 10 / 3 * 3 = 10.

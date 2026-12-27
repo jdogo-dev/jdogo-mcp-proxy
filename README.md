@@ -132,7 +132,7 @@ npx -y @jdogo/mcp-proxy --adaptive -- <your MCP server command>
   compare two columns (`count where errors > threshold`): the proxy computes each such expression per row as a
   derived column and runs the query over it, so the usual checks still apply. Derived values are exact fractions of the
   values as written, compared exactly with columns and numbers, and sums or averages of repeating decimals (1/3) are
-  recounted exactly (unreleased; 4.4.0 used floating point, so `sum(price * qty)` could end in `...00000014` and a
+  recounted exactly (since 4.4.1; 4.4.0 used floating point, so `sum(price * qty)` could end in `...00000014` and a
   `price * qty > total` comparison could match rows that are exactly right). An answer that cannot be exact (a value
   with more than 17 significant digits, one beyond the number range, or a query shape that cannot be recounted) is
   `not checked`, never `passed`. With more than 200 distinct denominators a sum is taken at 40 decimal places and
