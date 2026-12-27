@@ -143,6 +143,41 @@ assert.ok(/^exact/.test(r.arithmetic));
   if (!r.error) assert.notStrictEqual(r.verified, "passed", JSON.stringify(r).slice(0, 200));
 }
 
+// ---- the 200-denominator boundary: exact at 200, bounded precision (and labelled so) at 201 ----------------------
+{
+  // a / b with a = 1 and b = 1001, 1002, ...: one distinct denominator per row; groups g0..g3 split them
+  const rowsOf = (n) => Array.from({ length: n }, (_, i) => ({ a: 1, b: 1001 + i, g: `g${i % 4}` }));
+  const at200 = ask(rowsOf(200), "sum(a / b)");
+  assert.strictEqual(at200.verified, "passed");
+  assert.strictEqual(at200.exact_recount, true, "200 distinct denominators: exact");
+  assert.ok(at200.value_fraction && at200.value_rounding === undefined && at200.value_error_bound === undefined);
+  assert.ok(/^exact/.test(at200.arithmetic), at200.arithmetic);
+  const at201 = ask(rowsOf(201), "sum(a / b)");
+  assert.strictEqual(at201.verified, "passed", "passed within the stated bound");
+  assert.strictEqual(at201.exact_recount, false, "201 distinct denominators: fixed point");
+  assert.ok(/fixed point/.test(at201.value_rounding));
+  assert.strictEqual(at201.value_error_bound, "1e-30");
+  assert.strictEqual(at201.value_fraction, undefined);
+  assert.ok(/^bounded precision/.test(at201.arithmetic) && !/^exact/.test(at201.arithmetic), at201.arithmetic);
+  // the 201-row value is within its bound of the exact sum (computed here with BigInt fractions)
+  let n = 0n, d = 1n;
+  for (let i = 0; i < 201; i++) { const b = BigInt(1001 + i); n = n * b + d; d = d * b; }
+  const scaled = (n * 10n ** 32n) / d; // exact value to 32 places, truncated
+  const [ip, fp = ""] = String(at201.value).split(".");
+  const shown = BigInt(ip + fp.padEnd(32, "0")); // to 32 places (trailing zeros may be trimmed)
+  const diff = scaled > shown ? scaled - shown : shown - scaled;
+  assert.ok(diff <= 100n, `shown ${at201.value} is within 1e-30 of the exact sum`);
+  // the same boundary in a grouped answer: groups of 50 vs groups with 51 distinct denominators do not cross it,
+  // so use one group per row set
+  const g200 = ask(rowsOf(200).map((r) => ({ ...r, g: "all" })), "top 1 group by g with sum(a / b)");
+  assert.strictEqual(g200.exact_recount, true);
+  assert.ok(/^exact/.test(g200.arithmetic));
+  const g201 = ask(rowsOf(201).map((r) => ({ ...r, g: "all" })), "top 1 group by g with sum(a / b)");
+  assert.strictEqual(g201.exact_recount, false);
+  assert.strictEqual(g201.value_error_bound, "1e-30");
+  assert.ok(/^bounded precision/.test(g201.arithmetic), g201.arithmetic);
+}
+
 // ---- randomized: answers against a separate exact implementation (written here, not shared with src/) -------------
 {
   const gcd = (a, b) => { a = a < 0n ? -a : a; b = b < 0n ? -b : b; while (b) [a, b] = [b, a % b]; return a; };

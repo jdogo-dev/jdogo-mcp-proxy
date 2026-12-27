@@ -1344,7 +1344,10 @@ function withDerivedColumns(
         ...d,
         note: d.null_rows > 0 ? `${d.null_rows === 1 ? "1 row has" : `${d.null_rows} rows have`} no value (an operand is missing or not a number, or a divisor is 0); they match no comparison and are left out of aggregates` : undefined,
       }));
-      out.arithmetic = "exact (values as written; comparisons and sums exact; a repeating decimal such as 1/3 is shown to 30 places with value_fraction)";
+      // the description follows what this answer did: exact, or a fixed-point sum within value_error_bound
+      out.arithmetic = payload.exact_recount === false
+        ? `bounded precision (values as written and comparisons exact; this sum was taken in fixed point, see value_rounding; the value shown is within ${String(payload.value_error_bound)} of the exact value)`
+        : "exact (values as written; comparisons and sums exact; a repeating decimal such as 1/3 is shown to 30 places with value_fraction)";
     }
   }
   return { ...inner, verified: verifiedOk, text: JSON.stringify(out) };

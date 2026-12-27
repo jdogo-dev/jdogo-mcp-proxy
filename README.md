@@ -136,7 +136,7 @@ npx -y @jdogo/mcp-proxy --adaptive -- <your MCP server command>
   `price * qty > total` comparison could match rows that are exactly right). An answer that cannot be exact (a value
   with more than 17 significant digits, one beyond the number range, or a query shape that cannot be recounted) is
   `not checked`, never `passed`. With more than 200 distinct denominators a sum is taken at 40 decimal places and
-  labelled `value_rounding`. `sum(x) group by g` over repeating decimals is `not checked`; write
+  labelled `value_rounding`, with `value_error_bound` (`passed` then means correct within that bound). `sum(x) group by g` over repeating decimals is `not checked`; write
   `top N group by g with sum(x)` for an exact answer. The answer keeps the query as asked and
   adds `rewritten_expr` and `derived_columns` (each formula, and how many rows have no value because an operand is
   missing or not a number, or a divisor is 0; those rows match no comparison and are left out of aggregates).

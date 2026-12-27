@@ -133,6 +133,16 @@ function roundedValue(v: Dec): { value: number | string } {
 
 const ROUNDING_NOTE = `more than ${EXACT_DENOMINATOR_LIMIT} distinct denominators: summed in fixed point at ${FIXED_PLACES} decimal places (each denominator's share rounded once), shown to 30 places`;
 
+/**
+ * The bound on |shown value - exact value| for a fixed-point result: its own error plus rounding to 30 places
+ * (half a unit in the 30th place). Written as a power of ten at or above the bound, e.g. "1e-30".
+ */
+function errorBound(err: Dec): string {
+  const total = add(err, { n: BigInt(5), d: BigInt(10) ** BigInt(31) });
+  for (let k = 30; k > 0; k--) if (cmp(total, { n: BigInt(1), d: BigInt(10) ** BigInt(k) }) <= 0) return `1e-${k}`;
+  return decToText(total).text;
+}
+
 /** Relative agreement, so two small values that differ by a factor of two never count as equal. */
 const close = (a: number, b: number) => a === b || Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b));
 
@@ -167,6 +177,7 @@ export function exactAggregate(
     if (a.err) {
       payload.value = roundedValue(a.v).value;
       payload.value_rounding = ROUNDING_NOTE;
+      payload.value_error_bound = errorBound(a.err);
       return { kind: "rounded" };
     }
     const out = exactValue(a.v);
@@ -221,14 +232,20 @@ export function exactAggregate(
       }
     }
     let rounded = false;
+    let worst: Dec | undefined;
     for (const g of listed) {
       const a = score.get(String(g.group))!;
-      if (a.err) { g.value = roundedValue(a.v).value; rounded = true; continue; }
+      if (a.err) {
+        g.value = roundedValue(a.v).value;
+        rounded = true;
+        if (!worst || cmp(a.err, worst) > 0) worst = a.err;
+        continue;
+      }
       const out = exactValue(a.v);
       g.value = out.value;
       if (out.fraction) (g as Record<string, unknown>).value_fraction = out.fraction;
     }
-    if (rounded) { payload.value_rounding = ROUNDING_NOTE; return { kind: "rounded" }; }
+    if (rounded) { payload.value_rounding = ROUNDING_NOTE; payload.value_error_bound = errorBound(worst!); return { kind: "rounded" }; }
     return { kind: "recounted" };
   }
 
