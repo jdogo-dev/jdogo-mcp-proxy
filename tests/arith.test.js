@@ -28,7 +28,9 @@ const rows = [
   const r = q(rows, "count where errors / requests > 0.01");
   assert.strictEqual(r.value, 3); // a 0.02, b 0.05, g 0.02; c divides by 0, d/e/f have no number
   assert.strictEqual(r.expr, "count where errors / requests > 0.01", "the query as asked is kept");
-  assert.strictEqual(r.rewritten_expr, "count where __expr1 > 0.01");
+  // 4.4.1: a derived value compared with a number becomes an exact 0/1 column, so compute never compares a rounded number
+  assert.strictEqual(r.rewritten_expr, "count where __expr2 = 1");
+  assert.strictEqual(r.derived_columns[1].formula, "(errors / requests) > 0.01");
   assert.strictEqual(r.derived_columns[0].formula, "errors / requests");
   assert.strictEqual(r.derived_columns[0].null_rows, 4);
   assert.ok(/4 rows have no value/.test(r.derived_columns[0].note));

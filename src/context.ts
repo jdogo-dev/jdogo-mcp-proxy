@@ -13,7 +13,8 @@ import { encode } from "jdogo";
 import { encodeVerbatim } from "jdogo/prompt";
 import { runCompute, verifyResult, schemaCard } from "jdogo/compute";
 import { GroupAccumulator, computeRows, groupSpec, pickGroups } from "./aggregate";
-import { deriveArithmetic } from "./arith";
+import { deriveArithmetic, Derivation } from "./arith";
+import { exactAggregate } from "./exact-aggregate";
 import { listRows, parseListing } from "./listing";
 
 export const DEFAULT_LAZY_MIN_ROWS = 20;
@@ -1299,12 +1300,40 @@ function withDerivedColumns(
   inner: VirtualToolResult,
   asked: string,
   rewritten: string,
-  derived: { column: string; formula: string; null_rows: number }[],
+  derived: { column: string; formula: string; null_rows: number; rounded_rows?: number; mismatch_rows?: number; overflow_rows?: number }[],
+  d?: Derivation,
 ): VirtualToolResult {
   const how = derived.map((d) => `${d.column} = ${d.formula}`).join("; ");
   if (inner.isError) return { ...inner, text: `${inner.text} (query rewritten as "${rewritten}" with ${how})` };
   let payload: Record<string, unknown>;
   try { payload = JSON.parse(inner.text); } catch { return inner; }
+  // 4.4.1: an answer over derived values is checked only when every value was exact and the floating-point recount
+  // agreed (arith.ts). A mismatch is a fault and says so; rounded values make the answer unchecked, not wrong.
+  // Order: a recount that disagrees is a fault; values beyond the number range were left out (incomplete); values with
+  // more than 17 significant digits reach the aggregation rounded; otherwise sums, averages, medians and extremes of
+  // repeating decimals are recounted on the exact fractions (exact-aggregate.ts).
+  const mismatch = derived.reduce((n, x) => n + (x.mismatch_rows ?? 0), 0);
+  const overflow = derived.reduce((n, x) => n + (x.overflow_rows ?? 0), 0);
+  const rounded = derived.reduce((n, x) => n + (x.rounded_rows ?? 0), 0);
+  let verifiedOk = inner.verified;
+  if (overflow > 0) {
+    payload.complete = false;
+    payload.incomplete_reason = `${overflow} derived value(s) are beyond the number range (about 1.8e308) and were left out`;
+  }
+  if (typeof payload.verified === "string" && payload.verified.startsWith("passed")) {
+    const fail = (text: string) => { payload.verified = text; verifiedOk = false; };
+    if (mismatch > 0) fail(`mismatch: ${mismatch} derived value(s) disagree with an independent recount`);
+    else if (overflow > 0) fail(`not checked: ${payload.incomplete_reason}`);
+    else if (rounded > 0) fail(`not checked: ${rounded} derived value(s) have more than 17 significant digits and reach the aggregation rounded`);
+    else if (d) {
+      const outcome = exactAggregate(payload, String(payload.expr ?? rewritten), d.rows, d.exact, d.inexact);
+      if (outcome.kind === "mismatch") fail(`mismatch: ${outcome.reason}`);
+      else if (outcome.kind === "unsupported") fail(`not checked: ${outcome.reason}`);
+      // exact_recount is true only when the recount was exact; a fixed-point sum says so in value_rounding
+      else if (outcome.kind === "recounted") payload.exact_recount = true;
+      else if (outcome.kind === "rounded") payload.exact_recount = false;
+    }
+  }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(payload)) {
     out[k] = v;
@@ -1315,9 +1344,13 @@ function withDerivedColumns(
         ...d,
         note: d.null_rows > 0 ? `${d.null_rows === 1 ? "1 row has" : `${d.null_rows} rows have`} no value (an operand is missing or not a number, or a divisor is 0); they match no comparison and are left out of aggregates` : undefined,
       }));
+      // the description follows what this answer did: exact, or a fixed-point sum within value_error_bound
+      out.arithmetic = payload.exact_recount === false
+        ? `bounded precision (values as written and comparisons exact; this sum was taken in fixed point, see value_rounding; the value shown is within ${String(payload.value_error_bound)} of the exact value)`
+        : "exact (values as written; comparisons and sums exact; a repeating decimal such as 1/3 is shown to 30 places with value_fraction)";
     }
   }
-  return { ...inner, text: JSON.stringify(out) };
+  return { ...inner, verified: verifiedOk, text: JSON.stringify(out) };
 }
 
 /**
@@ -1346,7 +1379,7 @@ export function queryRows(
   // are not in jdogo/compute's grammar: run the query again over derived columns (see arith.ts).
   if (!res.ok && args[DERIVED_ARG] !== true) {
     const d = deriveArithmetic(rawExpr, rows);
-    if (d) return withDerivedColumns(queryRows(ctx, d.rows, { ...args, expr: d.expr, [DERIVED_ARG]: true, [DERIVED_COLS_ARG]: d.derived.map((x) => x.column) }), rawExpr, d.expr, d.derived);
+    if (d) return withDerivedColumns(queryRows(ctx, d.rows, { ...args, expr: d.expr, [DERIVED_ARG]: true, [DERIVED_COLS_ARG]: d.derived.map((x) => x.column) }), rawExpr, d.expr, d.derived, d);
   }
   if (!res.ok) {
     const normalized = normalizeQueryExpr(rawExpr);

@@ -712,11 +712,17 @@ console.log("✓ lens 4.3.1: every accepted group-by spelling gets the same grou
       assert.strictEqual(answer.verified, "passed");
       assert.strictEqual(!!answer.streamed, lens === streamed);
     }
-    // a query that fails still returns the handle, so the agent can retry with jdogo_ctx
-    const bad = inMemory.call("lens_open", { path: "small.json", query: "frobnicate(v)" });
-    assert.ok(!bad.isError);
-    assert.match(bad.text, /ctx_[0-9a-f]{16}/);
-    assert.match(bad.text, /\nError: /);
+    // a query that fails still returns the handle, so the agent can retry with jdogo_ctx; since 4.4.1 the failure is
+    // also a tool-level error with a parseable status line (an unknown column used to look like a success)
+    for (const q of ["frobnicate(v)", "sum(nope)"]) {
+      const bad = inMemory.call("lens_open", { path: "small.json", query: q });
+      assert.strictEqual(bad.isError, true, bad.text);
+      const h = bad.text.match(/ctx_[0-9a-f]{16}/)[0];
+      assert.match(bad.text, /\nError: /);
+      const st = JSON.parse(bad.text.slice(bad.text.indexOf("Query status: ") + 14));
+      assert.deepStrictEqual([st.opened, st.handle, st.handle_open, st.query_ok], [true, h, true, false]);
+      assert.ok(!inMemory.call("jdogo_ctx", { op: "query", handle: h, expr: "count" }).isError, "the handle is still open");
+    }
     // without query, as before; an unknown file is still an error
     assert.ok(!/Query:/.test(inMemory.call("lens_open", { path: "small.json" }).text));
     assert.ok(inMemory.call("lens_open", { path: "nope.csv", query: "count" }).isError);

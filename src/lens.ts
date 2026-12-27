@@ -202,7 +202,11 @@ export class Lens {
       // open and answer in one call: every call is a model round trip, and the agent benchmark showed most of an
       // agent's tokens go to resending its context on each one
       const answer = this.call("jdogo_ctx", { op: "query", handle, expr: query });
-      return { text: `${opened.text}\n\nQuery: ${query}\n${answer.isError ? "Error: " : ""}${answer.text}` };
+      if (!answer.isError) return { text: `${opened.text}\n\nQuery: ${query}\n${answer.text}` };
+      // 4.4.1: the file opened but the query failed. Say so at the tool level (isError) and in a status line a
+      // client can parse, so automated recovery does not mistake the card for an answer; the handle stays open.
+      const status = JSON.stringify({ opened: true, handle, handle_open: true, query_ok: false, error: answer.text });
+      return { isError: true, text: `${opened.text}\n\nQuery: ${query}\nError: ${answer.text}\nThe file is open: retry with jdogo_ctx on ${handle}.\nQuery status: ${status}` };
     }
     if (VIRTUAL_TOOL_NAMES.has(name)) {
       if (args.freshness === "latest" || args.freshness === "max_age") {
