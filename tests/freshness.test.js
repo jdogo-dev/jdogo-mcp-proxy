@@ -16,6 +16,7 @@ function session(opts = {}) {
   let now = 1_700_000_000_000;
   const cfg = defaultConfig({ lazyThresholdTokens: 10, lazyMinRows: 1, deltaSync: true, minChars: 10, ...opts });
   const st = new ProxyState(cfg, () => now);
+  if (!opts.noToolList) listTools(st);
   let id = 1;
   const s = {
     st,
@@ -49,6 +50,12 @@ function session(opts = {}) {
 function tryJson(t) { try { return JSON.parse(t); } catch { return null; } }
 function handleOf(card) { return /ctx_[A-Za-z0-9_-]+/.exec(card)[0]; }
 const rowsResult = (rows) => ({ result: { content: [{ type: "text", text: JSON.stringify(rows) }] } });
+
+/** 4.4: the server lists its tools first (as every MCP session does); the read-only gate needs that list. */
+function listTools(st, tools = [{ name: "list_pods", annotations: { readOnlyHint: true } }, { name: "list_orders", annotations: { readOnlyHint: true } }]) {
+  trackClientLine(st, '{"jsonrpc":"2.0","id":"tl-1","method":"tools/list"}');
+  routeServerLine(st, JSON.stringify({ jsonrpc: "2.0", id: "tl-1", result: { tools: tools.map((t) => ({ inputSchema: { type: "object" }, ...t })) } }));
+}
 
 let checks = 0;
 function check(name, fn) { fn(); checks++; }

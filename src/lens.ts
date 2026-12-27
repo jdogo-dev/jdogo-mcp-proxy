@@ -205,6 +205,9 @@ export class Lens {
       return { text: `${opened.text}\n\nQuery: ${query}\n${answer.isError ? "Error: " : ""}${answer.text}` };
     }
     if (VIRTUAL_TOOL_NAMES.has(name)) {
+      if (args.freshness === "latest" || args.freshness === "max_age") {
+        return { isError: true, text: `Unsupported operation: freshness "${String(args.freshness)}" on a lens file handle. Lens file handles are not refreshed in 4.4; call lens_open again for the file's current contents.` };
+      }
       const handle = typeof args.handle === "string" ? args.handle.trim() : "";
       const t = this.streams.get(handle);
       if (t) {
@@ -360,6 +363,11 @@ export function parseLensArgs(args: string[]): LensConfig | string {
     else if (a === "--max-memory-mb" && v && Number(v) > 0) { maxMemMb = Number(v); i++; }
     else if (a === "--context-dir" && v) { contextDir = v; i++; }
     else if (a === "--session-id" && v && /^[A-Za-z0-9_.-]{1,64}$/.test(v)) { sessionId = v; i++; }
+    else if (/^--(refresh-(tools|policy|read-only|rate-limit|timeout-seconds)|freshness-info|clock-file)(=|$)/.test(a)) {
+      // 4.4: refreshing file-backed handles (replaced or half-written files, schema changes, moved links) needs its
+      // own design; lens handles are not refreshed in this release.
+      return `Unsupported operation: ${a.split("=")[0]} does not apply to lens. Lens file handles are not refreshed in 4.4; open the file again with lens_open for current contents.`;
+    }
     else return `Unknown or incomplete option: ${a}`;
   }
   if (!roots.length) return "lens needs at least one --root <folder>";

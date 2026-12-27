@@ -268,6 +268,7 @@ export function checkConfigServers(servers: ConfigServer[], env: DoctorEnv): Fin
         action: `Add \`required = true\` under [mcp_servers.${s.name}] (\`init\` does this for servers it wraps). Codex then waits for the server, and does not start if the server fails to.`,
       });
     }
+    out.push(...checkRefreshOptions(s));
     const dir = optionValue(s.proxyArgs, "--context-dir");
     if (dir) out.push(checkContextDir(s.name, dir));
     else if (s.proxyArgs.includes("--session-id")) {
@@ -545,4 +546,40 @@ export async function runDoctor(
   };
   out(parsed.json ? JSON.stringify(result, null, 2) + "\n" : formatDoctor(result));
   return result.errors ? 1 : 0;
+}
+
+/** 4.4: refresh options in a wrapped server's proxy arguments (and the test-only clock). */
+export function checkRefreshOptions(s: Pick<ConfigServer, "name" | "proxyArgs" | "lens">): Finding[] {
+  const out: Finding[] = [];
+  const a = s.proxyArgs;
+  if (a.includes("--clock-file")) {
+    out.push({ level: "warn", area: "config", server: s.name, message: `${s.name} runs with --clock-file: data ages come from a file, not the system clock. It is for tests and benchmarks.`, action: "Remove --clock-file outside tests." });
+  }
+  const refreshFlags = a.filter((x) => /^--refresh-(tools|policy|read-only|rate-limit|timeout-seconds)$/.test(x) || x === "--freshness-info");
+  if (s.lens) {
+    if (refreshFlags.length) out.push({ level: "error", area: "config", server: s.name, message: `lens ${s.name} has ${refreshFlags.join(", ")}: lens file handles are not refreshed in 4.4, and lens refuses to start with these.`, action: "Remove the refresh options from the lens entry." });
+    return out;
+  }
+  const tools = (optionValue(a, "--refresh-tools") ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+  if (!tools.length) {
+    if (refreshFlags.some((f) => f !== "--freshness-info")) out.push({ level: "error", area: "config", server: s.name, message: `${s.name} has refresh options without --refresh-tools; the proxy refuses to start.`, action: "Add --refresh-tools <read-only tools>, or remove the refresh options." });
+    return out;
+  }
+  if (!a.includes("--adaptive") && !a.includes("--lazy-threshold")) {
+    out.push({ level: "warn", area: "config", server: s.name, message: `${s.name} lists --refresh-tools but runs without --adaptive, so there are no handles to refresh.`, action: "Add --adaptive." });
+  }
+  const policy = (optionValue(a, "--refresh-policy") ?? "").split(",").map((p) => p.trim()).filter(Boolean);
+  for (const p of policy) {
+    const t = p.split("=")[0];
+    if (!tools.includes(t)) out.push({ level: "error", area: "config", server: s.name, message: `${s.name}: --refresh-policy names ${t}, which is not in --refresh-tools; the proxy refuses to start.`, action: `Add ${t} to --refresh-tools or remove it from --refresh-policy.` });
+  }
+  const confirmed = (optionValue(a, "--refresh-read-only") ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+  out.push({
+    level: "info", area: "config", server: s.name,
+    message: `${s.name} may refresh ${tools.join(", ")}${policy.length ? ` (policy: ${policy.join(", ")})` : " (when the agent asks)"}. `
+      + `A tool is refreshed only if the server's tool list offers it and does not mark it as writing or destructive`
+      + (confirmed.length ? `; confirmed read-only by you: ${confirmed.join(", ")}.` : "; a tool without a readOnlyHint also needs --refresh-read-only."),
+    action: "List only tools that read data. The proxy repeats the agent's own call to them without asking the agent.",
+  });
+  return out;
 }

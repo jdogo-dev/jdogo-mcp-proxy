@@ -13,7 +13,7 @@ rl.on("line", (line) => {
   process.stderr.write("REQ " + line + "\\n");
   if (m.id === undefined) return;
   let result = { content: [] };
-  if (m.method === "tools/list") result = { tools: [{ name: "pods", inputSchema: { type: "object" } }] };
+  if (m.method === "tools/list") result = { tools: [{ name: "pods", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }] };
   if (m.method === "tools/call" && m.params.name === "pods") {
     calls++;
     const rows = Array.from({ length: 40 }, (_, i) => ({ id: "p" + i, phase: i < calls ? "CrashLoop" : "Running", cpu: 0.25 }));

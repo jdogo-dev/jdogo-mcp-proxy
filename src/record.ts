@@ -4,6 +4,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "fs";
 import { homedir } from "os";
 import { basename, dirname, join } from "path";
+import type { RefreshEvent } from "./freshness";
 
 export const RECORD_VERSION = 1;
 /** A record file past this size is moved to `<file>.1` (one older file is kept), so the record stays bounded. */
@@ -106,7 +107,10 @@ export interface EndEvent {
   cancelledCalls: number;
 }
 
-export type RecordBody = CallEvent | CtxEvent | SessionEvent | EndEvent;
+/** 4.4: one refresh decision (see RefreshEvent in freshness.ts); metadata only. */
+export type RefreshRecord = { t: "refresh" } & RefreshEvent;
+
+export type RecordBody = CallEvent | CtxEvent | SessionEvent | EndEvent | RefreshRecord;
 export type RecordEvent = RecordBody & { v: number; ts: string; session: string; server: string };
 
 /** Maps a `verified` value of a jdogo_ctx answer to one outcome. */

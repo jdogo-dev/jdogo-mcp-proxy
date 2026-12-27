@@ -15,6 +15,7 @@ import { EndEvent, Recorder, SessionEvent, defaultRecordPath, proxyVersion, serv
 import { runReport } from "./report";
 import { runDoctor } from "./doctor";
 import { setEncoding } from "./tokens";
+import { summarizeRefreshEvents } from "./freshness";
 
 const HELP = `JDogo MCP Optimization Proxy
 Usage:
@@ -56,7 +57,11 @@ Options:
                                  the last source observation is older than S seconds; explicit historical queries are
                                  kept (each tool must be in --refresh-tools)
   --refresh-rate-limit <N>       Most refreshes per tool per minute with --refresh-policy (default: 6)
-  --clock-file <path>            Testing: read the clock for data ages from this file (milliseconds since 1970)
+  --refresh-read-only <a,b>      Tools in --refresh-tools you have checked only read data. Needed for a tool the
+                                 server does not mark readOnlyHint; a tool it marks as writing or destructive is
+                                 never refreshed
+  --clock-file <path>            Tests and benchmarks only: read the clock for data ages from this file
+                                 (milliseconds since 1970); never in production
   --context-dir <path>           Keep context handles on disk (files 0600, oldest evicted past --context-max-mb)
   --session-id <id>              Session for context handles; give the same id with --context-dir to reload
                                  handles after a restart (default: a new random id per process)
@@ -89,6 +94,7 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
   let record: string | undefined;
   let nameOpt: string | undefined;
   let clockFile: string | undefined;
+  let readOnlyTools: string[] | undefined;
   let policyText: string | undefined;
   const value = (i: number, name: string): [string, number] | null => {
     const a = args[i];
@@ -143,6 +149,11 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
       if (tools.length === 0 || !tools.every((t) => /^[\w.\/:-]{1,128}$/.test(t))) { err(`Error: --refresh-tools needs a comma-separated list of tool names: ${v[0]}\n`); return null; }
       cfg.refreshTools = new Set(tools);
       cfg.freshnessInfo = true;
+    } else if (name === "--refresh-read-only") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      const tools = v[0].split(",").map((t) => t.trim()).filter(Boolean);
+      if (tools.length === 0 || !tools.every((t) => /^[\w.\/:-]{1,128}$/.test(t))) { err(`Error: --refresh-read-only needs a comma-separated list of tool names: ${v[0]}\n`); return null; }
+      readOnlyTools = tools;
     } else if (name === "--refresh-timeout-seconds") {
       const v = value(i, name); if (!v) return null; i = v[1];
       const n = /^\d+$/.test(v[0]) ? Number(v[0]) : -1;
@@ -201,6 +212,10 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
       cfg.contextMaxDiskBytes = Math.floor(n * 1024 * 1024);
     } else if (a === "-h" || a === "--help" || a === "help") { err(HELP); return null; }
     else { err(`Error: Unknown proxy option: ${a}\n${HELP}`); return null; }
+  }
+  if (readOnlyTools) {
+    for (const t of readOnlyTools) if (!cfg.refreshTools?.has(t)) { err(`Error: --refresh-read-only names ${t}, which is not in --refresh-tools\n`); return null; }
+    cfg.refreshReadOnly = new Set(readOnlyTools);
   }
   if (policyText !== undefined) {
     const policy = new Map<string, number>();
@@ -292,6 +307,8 @@ export function insightsSummary(st: ProxyState): Record<string, unknown> {
         info: true,
         refreshTools: [...(st.config.refreshTools ?? [])],
         refreshes: { ...st.refreshStats },
+        readOnlyGate: Object.fromEntries([...(st.config.refreshTools ?? [])].map((t) => [t, st.refreshVerdicts.get(t) ?? "not_listed_by_server"])),
+        events: summarizeRefreshEvents(st.refreshEvents, st.refreshEventsDropped),
         ...(st.policyEnabled ? { policy: policySummary(st) } : {}),
       },
     } : {}),
@@ -408,6 +425,10 @@ export function main(args: string[]): void {
   const clockFile = parsed.clockFile;
   const clock = clockFile ? fileClock(clockFile) : () => Date.now();
   const st = new ProxyState(parsed.config, clock, () => Date.now());
+  if (clockFile) process.stderr.write(`jdogo-mcp-proxy: --clock-file is for tests and benchmarks: data ages come from ${clockFile}, not the system clock. Do not use it in production.\n`);
+  if ((parsed.config.refreshTools?.size ?? 0) > 0 && !st.adaptiveEnabled) {
+    process.stderr.write("jdogo-mcp-proxy: --refresh-tools has no effect without --adaptive (or --lazy-threshold): there are no handles to refresh.\n");
+  }
   if (parsed.record) {
     st.recorder = new Recorder(parsed.record, st.context.sessionId, parsed.name ?? serverNameFromCommand(parsed.command));
     st.recorder.write(startEvent(st));
