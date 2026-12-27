@@ -577,11 +577,23 @@ export class ContextStore {
   }
 }
 
+/** Why a keyed diff could not be expressed as a patch. */
+export const DIFF_LOSSY_REMOVED_FIELD = "removed_field";
+
+/**
+ * Keyed row diff for delta sync. Returns null when a patch cannot represent the change losslessly, and the caller
+ * sends a full result instead:
+ * - too many rows touched (unless `allowLarge`);
+ * - a row lost a property it had before. A patch can set a field (to a value or to null) but has no way to say
+ *   "this property is gone", so the client would keep the old value or read it as null. Missing and null are
+ *   different JSON, so such a change is never sent as a patch. `onLossy` (if given) is told why.
+ */
 export function diffKeyedRows(
   prevRows: Record<string, unknown>[],
   nextRows: Record<string, unknown>[],
   idField: string,
   allowLarge = false,
+  onLossy?: (reason: string) => void,
 ): {
   added: Record<string, unknown>[];
   changed: Array<{ id: unknown; before: Record<string, unknown>; after: Record<string, unknown> }>;
@@ -611,6 +623,10 @@ export function diffKeyedRows(
         const afterDiff: Record<string, unknown> = {};
         const allKeys = new Set([...Object.keys(old.row), ...Object.keys(r)]);
         for (const k of allKeys) {
+          if (Object.prototype.hasOwnProperty.call(old.row, k) && !Object.prototype.hasOwnProperty.call(r, k)) {
+            onLossy?.(DIFF_LOSSY_REMOVED_FIELD);
+            return null;
+          }
           if (stableStringify(old.row[k]) !== stableStringify(r[k])) {
             beforeDiff[k] = old.row[k];
             afterDiff[k] = r[k];
@@ -1102,7 +1118,14 @@ export function executeVirtualTool(
     if (!entry.idField) {
       return { isError: true, text: `Cannot compute keyed diff for ${handle}: dataset has no unique identifier column.` };
     }
-    const d = diffKeyedRows(a.rows, b.rows, entry.idField, true)!;
+    const d = diffKeyedRows(a.rows, b.rows, entry.idField, true);
+    if (!d) {
+      return {
+        text:
+          `Cannot show ${handle} v${fromV} -> v${toV} as a patch: some rows lost a property they had in v${fromV}, ` +
+          `and a patch cannot express a removed property. Use op=snapshot with version=${toV} for the exact rows.`,
+      };
+    }
     return {
       text: formatDeltaSync({
         kind: "patch", handle, fromVersion: fromV, toVersion: toV,
