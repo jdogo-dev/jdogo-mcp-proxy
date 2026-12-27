@@ -8,13 +8,13 @@
     "source": "github"
   },
   "websiteUrl": "https://jdogo.dev/docs/mcp",
-  "version": "4.3.1",
+  "version": "4.4.0",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@jdogo/mcp-proxy",
-      "version": "4.3.1",
+      "version": "4.4.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
