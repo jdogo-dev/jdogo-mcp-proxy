@@ -165,6 +165,32 @@ const q = (h) => ({ op: "query", handle: h, expr: 'count where phase = "CrashLoo
     assert.strictEqual(r.insights.freshness.events.byStatus.rejected, 1);
   }
 
+  // F. isolation: two clients, each with its own proxy and its own server (its own credentials), share handles
+  // through the same --context-dir and --session-id. Neither replays the other's call, and refreshes are never
+  // shared across processes: each refresh goes to the server of the client that asked.
+  {
+    const ctxDir = path.join(dir, "ctx-shared");
+    const args = ["--context-dir", ctxDir, "--session-id", "shared-1"];
+    const a = start(args), b = start(args);
+    await a.list();
+    await b.list();
+    const h = /ctx_[\w-]+/.exec(await a.fetch())[0];
+    await sleep(1200);
+    const fromB = await b.ask(q(h));
+    assert.strictEqual(fromB.freshness.status, "refresh_failed", "B cannot repeat A's call");
+    assert.match(fromB.freshness.note, /original call is not known in this session/);
+    await b.fetch(); // B makes the same call on its own server
+    await sleep(1200);
+    const [ra, rb] = await Promise.all([a.ask(q(h)), b.ask(q(h))]);
+    assert.strictEqual(ra.freshness.status, "refreshed");
+    assert.strictEqual(rb.freshness.status, "refreshed");
+    const [ca, cb] = await Promise.all([a.close(), b.close()]);
+    assert.strictEqual(ca.podCalls, 2, "A's server saw only A's fetch and A's refresh");
+    assert.strictEqual(cb.podCalls, 2, "B's server saw only B's fetch and B's refresh");
+    assert.strictEqual(ca.insights.freshness.events.byStatus.joined ?? 0, 0);
+    assert.strictEqual(cb.insights.freshness.events.byStatus.joined ?? 0, 0);
+  }
+
   fs.rmSync(dir, { recursive: true, force: true });
-  console.log("refresh-realclock: boundaries, concurrency, timeout, late reply, rate limit and restart passed");
+  console.log("refresh-realclock: boundaries, concurrency, timeout, late reply, rate limit, restart and isolation passed");
 })().catch((e) => { console.error(e); process.exit(1); });

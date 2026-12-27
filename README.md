@@ -212,6 +212,9 @@ there is no option to override that. A tool the server does not mark `readOnlyHi
 confirmation with `--refresh-read-only <a,b>`. Annotations are hints from the server and can only take permission
 away, never grant it. When the server says its tools changed (`notifications/tools/list_changed`) or a new session
 starts, refresh waits for the next tool list, and a new session also forgets the calls the proxy could repeat.
+Refresh never crosses clients: a proxy repeats only calls its own client made, through its own server connection
+(and so with that server's credentials). Clients that share handles through `--context-dir` and `--session-id` still
+refresh separately; one client's call is never repeated for another.
 
 **Paged and windowed results.** A refresh sends exactly the original arguments again, so it refreshes exactly what
 that call returned:
