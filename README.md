@@ -253,6 +253,16 @@ correct answer. That is one model on simulated workloads, not a production measu
 not met: after compaction, answers pinned to an old version stayed stale more often than the target. Reports:
 [L2d](https://github.com/jdogo-dev/jdogo/blob/bench/long-session/scripts/bench/long_session/results/l2/L2D_REPORT.md),
 [L2e](https://github.com/jdogo-dev/jdogo/blob/bench/long-session/scripts/bench/long_session/results/l2/L2E_REPORT.md).
+
+With Codex (`gpt-6.1-terra`, the same harness on this release's code, k8s and orders, two seeds, 8 sessions), the
+policy answered 90 of 96 questions correctly against 76 of 96 with raw JSON, with no errors and 30 refreshes all
+checked correct. Cost per correct answer was about the same ($0.046 vs $0.047), not lower. It was higher in three of
+the four session pairs and 42% lower in the fourth. Codex had no stale answers with raw JSON, because it calls the
+list tools again on its own. When it relied on the handle instead (one list call, then the proxy refreshed), it was
+much cheaper; when it both called the list tool again every turn and queried the handle, it paid for both. With such
+agents, expect better answers rather than lower cost. Two seeds cannot separate a 5–15% cost difference from the
+run-to-run variation (the same session cost $0.63 in one run and $0.95 in another).
+[Report](https://github.com/jdogo-dev/jdogo/blob/bench/long-session/scripts/bench/long_session/results/l2/RC44_CODEX_REPORT.md).
 `--clock-file` (data ages read from a file) exists for those benchmarks and tests only; the proxy warns when it is set.
 
 ## Data files as handles: `lens` (4.1)
