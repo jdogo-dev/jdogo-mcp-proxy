@@ -17,6 +17,7 @@ function session(opts = {}, policy = { [TOOL]: 30 }) {
     refreshPolicy: policy ? new Map(Object.entries(policy).map(([t, s]) => [t, s * 1000])) : undefined,
     ...opts,
   });
+  if (cfg.refreshTools && !opts.refreshReadOnly) cfg.refreshReadOnly = new Set(cfg.refreshTools); // the CLI requires it
   const st = new ProxyState(cfg, () => now, () => timer);
   if (!opts.noToolList) listTools(st);
   let id = 1;

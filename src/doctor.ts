@@ -574,11 +574,15 @@ export function checkRefreshOptions(s: Pick<ConfigServer, "name" | "proxyArgs" |
     if (!tools.includes(t)) out.push({ level: "error", area: "config", server: s.name, message: `${s.name}: --refresh-policy names ${t}, which is not in --refresh-tools; the proxy refuses to start.`, action: `Add ${t} to --refresh-tools or remove it from --refresh-policy.` });
   }
   const confirmed = (optionValue(a, "--refresh-read-only") ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+  const unconfirmed = tools.filter((t) => !confirmed.includes(t));
+  if (unconfirmed.length) {
+    out.push({ level: "error", area: "config", server: s.name, message: `${s.name}: ${unconfirmed.join(", ")} ${unconfirmed.length > 1 ? "are" : "is"} in --refresh-tools but not confirmed with --refresh-read-only; the proxy refuses to start.`, action: `Check that ${unconfirmed.join(", ")} only read data, then add them to --refresh-read-only.` });
+    return out;
+  }
   out.push({
     level: "info", area: "config", server: s.name,
     message: `${s.name} may refresh ${tools.join(", ")}${policy.length ? ` (policy: ${policy.join(", ")})` : " (when the agent asks)"}. `
-      + `A tool is refreshed only if the server's tool list offers it and does not mark it as writing or destructive`
-      + (confirmed.length ? `; confirmed read-only by you: ${confirmed.join(", ")}.` : "; a tool without a readOnlyHint also needs --refresh-read-only."),
+      + `You confirmed ${tools.length > 1 ? "they" : "it"} only read data; each is refreshed only while the server's tool list offers it and does not mark it as writing or destructive.`,
     action: "List only tools that read data. The proxy repeats the agent's own call to them without asking the agent.",
   });
   return out;

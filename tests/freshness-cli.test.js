@@ -3,6 +3,9 @@
 const assert = require("assert");
 const path = require("path");
 const { spawn } = require("child_process");
+// A test whose proxy exits early would leave its promises pending and end with code 0: count that as a failure.
+let finished = false;
+process.on("exit", (code) => { if (!finished && code === 0) { console.error("test did not finish (did the proxy exit?)"); process.exitCode = 1; } });
 
 // A server whose pods table changes on every call: call n has n pods in CrashLoop. It logs what it was asked.
 const serverSrc = `
@@ -24,7 +27,7 @@ rl.on("line", (line) => {
 
 const proxy = spawn(process.execPath, [
   path.join(__dirname, "..", "dist", "cli.js"), "--adaptive", "--lazy-threshold", "10", "--lazy-min-rows", "1",
-  "--min-chars", "10", "--refresh-tools", "pods", "--", process.execPath, "-e", serverSrc,
+  "--min-chars", "10", "--refresh-tools", "pods", "--refresh-read-only", "pods", "--", process.execPath, "-e", serverSrc,
 ], { stdio: ["pipe", "pipe", "pipe"] });
 
 let out = "";
@@ -71,5 +74,6 @@ const send = (m) => new Promise((res) => { waiters.push(res); proxy.stdin.write(
   assert.match(podCalls[1], /"arguments":\{"ns":"prod","cpu_min":0\.10\}/, "the original arguments, as written");
   assert.ok(!reqs.some((l) => l.includes("jdogo_ctx")), "jdogo_ctx never reaches the server");
   assert.strictEqual(out, "", "nothing else was sent to the client");
+  finished = true;
   console.log("freshness-cli: refresh through the proxy process passed");
 })().catch((e) => { console.error(e); console.error(err); proxy.kill(); process.exit(1); });

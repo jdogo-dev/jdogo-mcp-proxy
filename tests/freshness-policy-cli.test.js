@@ -3,6 +3,9 @@
 const assert = require("assert");
 const path = require("path");
 const { spawn } = require("child_process");
+// A test whose proxy exits early would leave its promises pending and end with code 0: count that as a failure.
+let finished = false;
+process.on("exit", (code) => { if (!finished && code === 0) { console.error("test did not finish (did the proxy exit?)"); process.exitCode = 1; } });
 
 // A server whose pods table changes on every call: call n has n pods in CrashLoop. It logs what it was asked.
 const serverSrc = `
@@ -30,7 +33,7 @@ const insights = path.join(dir, "insights.json");
 fs.writeFileSync(clock, String(1_700_000_000_000));
 const proxy = spawn(process.execPath, [
   path.join(__dirname, "..", "dist", "cli.js"), "--adaptive", "--lazy-threshold", "10", "--lazy-min-rows", "1",
-  "--min-chars", "10", "--refresh-tools", "pods", "--refresh-policy", "pods=max_age:30", "--clock-file", clock,
+  "--min-chars", "10", "--refresh-tools", "pods", "--refresh-read-only", "pods", "--refresh-policy", "pods=max_age:30", "--clock-file", clock,
   "--insights-json", insights, "--", process.execPath, "-e", serverSrc,
 ], { stdio: ["pipe", "pipe", "pipe"] });
 
@@ -87,5 +90,6 @@ const send = (m) => new Promise((res) => { waiters.push(res); proxy.stdin.write(
   assert.ok(pol.upstreamBytes > 0);
   assert.deepStrictEqual(pol.rules, { pods: 30 });
   fs.rmSync(dir, { recursive: true, force: true });
+  finished = true;
   console.log("freshness-policy-cli: policy refresh through the proxy process passed");
 })().catch((e) => { console.error(e); console.error(err); proxy.kill(); process.exit(1); });

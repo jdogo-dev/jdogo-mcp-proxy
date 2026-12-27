@@ -182,6 +182,7 @@ remove the options: no reinstall, nothing else changes.
 ```bash
 npx -y @jdogo/mcp-proxy --adaptive \
   --refresh-tools pods_list,events_list \
+  --refresh-read-only pods_list,events_list \
   --refresh-policy pods_list=max_age:30 \
   -- <your MCP server command>
 ```
@@ -205,12 +206,14 @@ npx -y @jdogo/mcp-proxy --adaptive \
   error before any refresh; the source is not contacted. An unknown column still refreshes (new data may add it).
   An error reply after a refresh starts with a `Freshness:` line that says so.
 
-**Which tools may be refreshed.** A refresh repeats a call the agent made, without asking the agent, so list only
-tools that **read** data. The proxy also checks the server's own tool list: a listed tool is refreshed only when the
-server offers it and does not declare it as writing (`readOnlyHint: false`) or destructive (`destructiveHint: true`);
-there is no option to override that. A tool the server does not mark `readOnlyHint: true` also needs your explicit
-confirmation with `--refresh-read-only <a,b>`. Annotations are hints from the server and can only take permission
-away, never grant it. When the server says its tools changed (`notifications/tools/list_changed`) or a new session
+**Which tools may be refreshed.** A refresh repeats a call the agent made, without asking the agent, so it needs two
+things from you: `--refresh-tools <a,b>` gives permission to refresh those tools, and `--refresh-read-only <a,b>` is
+your statement that repeating each of them is safe because it only reads data. Every tool in `--refresh-tools` must
+also be in `--refresh-read-only`; the proxy, `init` and `doctor` refuse a configuration where it is not. A server that
+marks a tool `readOnlyHint: true` does not replace your confirmation. The proxy also checks the server's own tool
+list: a listed tool is refreshed only while the server offers it and does not declare it as writing
+(`readOnlyHint: false`) or destructive (`destructiveHint: true`); there is no option to override that. Server
+annotations can take permission away, never grant it. When the server says its tools changed (`notifications/tools/list_changed`) or a new session
 starts, refresh waits for the next tool list, and a new session also forgets the calls the proxy could repeat.
 Refresh never crosses clients: a proxy repeats only calls its own client made, through its own server connection
 (and so with that server's credentials). Clients that share handles through `--context-dir` and `--session-id` still
@@ -238,7 +241,7 @@ changed, duration and reply size. Events go to the `--record` file (`"t": "refre
 {"t":"refresh","event":"refresh","tool":"pods_list","trigger":"policy","rule":"max_age:30s","status":"success","previousVersion":12,"newVersion":13,"changed":true,"durationMs":84,"replyChars":20481,"waiters":1}
 ```
 
-`init --server <one server> --refresh-tools ... [--refresh-read-only ...] [--refresh-policy ...]` writes these
+`init --server <one server> --refresh-tools ... --refresh-read-only ... [--refresh-policy ...]` writes these
 options for one server; `doctor` checks them. `lens` file handles are not refreshed in 4.4: `lens` refuses these
 options, and `freshness: "latest"` on a lens handle is an `Unsupported operation` error (open the file again).
 
@@ -397,7 +400,7 @@ printed. Both commands take `--json`. `doctor` exits with 1 when a check finds a
 - **100% lossless verification:** Every rewritten block is verified to round-trip back to the exact original values. Non-JSON Python values (`tuple`, `Decimal`, `datetime`, `nan`), duplicate keys, or imprecise decimals pass through untouched.
 - **Handles real-world server quirks:** Python `str()` lists/dicts and up to 3 leading text lines before JSON (3.1.0+); truncated array windows (`head`/`tail`/`max_length`) and the `structuredContent` copies Claude Code reads (3.2.0+).
 - **Bounded memory & time:** Never parses frames > 8 MiB, skips blocks > 1,000,000 chars, and expires pending call IDs after 10 minutes / 1,024 calls.
-- **Refresh only when you allow it (4.4, off by default):** the proxy calls a source again only for tools you list, only when the server's tool list does not mark them as writing or destructive, never for a question about a past version, at most `--refresh-rate-limit` times a minute per tool, and never for a query that cannot run. Every refresh decision is logged as metadata only.
+- **Refresh only when you allow it (4.4, off by default):** the proxy calls a source again only for tools you list and confirm as read-only, only when the server's tool list does not mark them as writing or destructive, never for a question about a past version, at most `--refresh-rate-limit` times a minute per tool, and never for a query that cannot run. Every refresh decision is logged as metadata only.
 - **Spec 2.4 conformance:** Verified byte-for-byte against the Java proxy (`jdogo-cli mcp proxy`) on 74 recorded sessions.
 
 ---
@@ -421,7 +424,7 @@ printed. Both commands take `--json`. `doctor` exits with 1 when a check finds a
 | `--adaptive` | off | Lazy context handles, `jdogo_ctx` and delta sync (4.0) |
 | `--freshness-info` | off | Experimental: answers say which snapshot they use and how old it is |
 | `--refresh-tools <a,b>` | none | Experimental: read-only tools the proxy may call again with the agent's own arguments |
-| `--refresh-read-only <a,b>` | none | Of those, tools you checked only read data (needed when the server gives no `readOnlyHint`) |
+| `--refresh-read-only <a,b>` | none | Your confirmation that each refreshed tool only reads data; required for every tool in `--refresh-tools` |
 | `--refresh-policy <t=max_age:S,...>` | none | Experimental: refresh these tools before answering when their data is older than S seconds |
 | `--refresh-rate-limit <N>` | `6` | Most refreshes per tool per minute |
 | `--refresh-timeout-seconds <N>` | `30` | After this, answer from the retained snapshot (`refresh_failed`) |

@@ -57,9 +57,9 @@ Options:
                                  the last source observation is older than S seconds; explicit historical queries are
                                  kept (each tool must be in --refresh-tools)
   --refresh-rate-limit <N>       Most refreshes per tool per minute with --refresh-policy (default: 6)
-  --refresh-read-only <a,b>      Tools in --refresh-tools you have checked only read data. Needed for a tool the
-                                 server does not mark readOnlyHint; a tool it marks as writing or destructive is
-                                 never refreshed
+  --refresh-read-only <a,b>      Your confirmation that repeating these tools is safe (they only read data).
+                                 Required for every tool in --refresh-tools, whatever the server declares; a tool
+                                 the server marks as writing or destructive is never refreshed
   --clock-file <path>            Tests and benchmarks only: read the clock for data ages from this file
                                  (milliseconds since 1970); never in production
   --context-dir <path>           Keep context handles on disk (files 0600, oldest evicted past --context-max-mb)
@@ -216,6 +216,13 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
   if (readOnlyTools) {
     for (const t of readOnlyTools) if (!cfg.refreshTools?.has(t)) { err(`Error: --refresh-read-only names ${t}, which is not in --refresh-tools\n`); return null; }
     cfg.refreshReadOnly = new Set(readOnlyTools);
+  }
+  if (cfg.refreshTools) {
+    const unconfirmed = [...cfg.refreshTools].filter((t) => !cfg.refreshReadOnly?.has(t));
+    if (unconfirmed.length) {
+      err(`Error: confirm that ${unconfirmed.join(", ")} only read data: add --refresh-read-only ${[...cfg.refreshTools].join(",")} (every tool in --refresh-tools must be confirmed; server annotations are not enough)\n`);
+      return null;
+    }
   }
   if (policyText !== undefined) {
     const policy = new Map<string, number>();

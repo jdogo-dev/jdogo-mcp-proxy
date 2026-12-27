@@ -6,6 +6,9 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
+// A test whose proxy exits early would leave its promises pending and end with code 0: count that as a failure.
+let finished = false;
+process.on("exit", (code) => { if (!finished && code === 0) { console.error("test did not finish (did the proxy exit?)"); process.exitCode = 1; } });
 
 // pods: call n has n pods in CrashLoop. SLOW_CALL=k makes call k answer after SLOW_MS. Logs every request.
 const serverSrc = `
@@ -35,7 +38,7 @@ function start(extra, env = {}) {
   const insights = path.join(dir, `insights-${Math.random().toString(36).slice(2)}.json`);
   const p = spawn(process.execPath, [
     path.join(__dirname, "..", "dist", "cli.js"), "--adaptive", "--lazy-threshold", "10", "--lazy-min-rows", "1",
-    "--min-chars", "10", "--refresh-tools", "pods", "--refresh-policy", "pods=max_age:1", "--insights-json", insights,
+    "--min-chars", "10", "--refresh-tools", "pods", "--refresh-read-only", "pods", "--refresh-policy", "pods=max_age:1", "--insights-json", insights,
     ...extra, "--", process.execPath, "-e", serverSrc,
   ], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...env } });
   let out = "", err = "";
@@ -192,5 +195,6 @@ const q = (h) => ({ op: "query", handle: h, expr: 'count where phase = "CrashLoo
   }
 
   fs.rmSync(dir, { recursive: true, force: true });
+  finished = true;
   console.log("refresh-realclock: boundaries, concurrency, timeout, late reply, rate limit, restart and isolation passed");
 })().catch((e) => { console.error(e); process.exit(1); });

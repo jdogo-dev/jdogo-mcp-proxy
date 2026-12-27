@@ -26,6 +26,7 @@ function session({ policy = 30, list = READ_ONLY, cfg = {} } = {}) {
     refreshTimeoutMillis: 2_000,
     ...cfg,
   });
+  if (!cfg.refreshReadOnly) config.refreshReadOnly = new Set(config.refreshTools); // the CLI requires it
   const st = new ProxyState(config, () => now, () => timer);
   const warnings = [];
   st.warn = (s) => warnings.push(s);
@@ -256,8 +257,9 @@ check("H4: events go to the usage record when --record is on", () => {
 
 // ---------------------------------------------------------------- S1 read-only gate
 
-check("S1: verdicts from annotations (hints can only take permission away)", () => {
-  assert.strictEqual(refreshVerdict({ readOnlyHint: true }, false), "allowed");
+check("S1: verdicts: the operator's confirmation is always needed; hints can only take permission away", () => {
+  assert.strictEqual(refreshVerdict({ readOnlyHint: true }, false), "needs_read_only_confirmation");
+  assert.strictEqual(refreshVerdict({ readOnlyHint: true }, true), "allowed");
   assert.strictEqual(refreshVerdict({ readOnlyHint: true, destructiveHint: true }, true), "destructive");
   assert.strictEqual(refreshVerdict({ readOnlyHint: false }, true), "write_capable");
   assert.strictEqual(refreshVerdict({ destructiveHint: true }, true), "destructive");
@@ -287,8 +289,16 @@ check("S1: a destructive tool is never refreshed", () => {
   refusedPolicyRefresh(s, /destructive/);
 });
 
+check("S1: a server that declares the tool read-only is not enough: refused until the operator confirms", () => {
+  refusedPolicyRefresh(session({ cfg: { refreshReadOnly: new Set() } }), /not confirmed read-only by the operator/);
+  const ok = session({ cfg: { refreshReadOnly: new Set([TOOL]) } });
+  const h = handleOf(ok.fetch(pods(20)));
+  ok.advance(31);
+  assert.ok(ok.ctx({ op: "query", handle: h, expr: "count" }).upstream);
+});
+
 check("S1: no annotations: refused until the operator confirms read-only", () => {
-  refusedPolicyRefresh(session({ list: [{ name: TOOL }] }), /--refresh-read-only/);
+  refusedPolicyRefresh(session({ list: [{ name: TOOL }], cfg: { refreshReadOnly: new Set() } }), /--refresh-read-only/);
   const ok = session({ list: [{ name: TOOL }], cfg: { refreshReadOnly: new Set([TOOL]) } });
   const h = handleOf(ok.fetch(pods(20)));
   ok.advance(31);

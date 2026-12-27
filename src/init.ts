@@ -51,8 +51,8 @@ Options:
                                           \`report\` and \`doctor\`; default path ${defaultRecordPath()})
   --refresh-tools <a,b>                   Experimental, with --server naming one server: tools the proxy may call
                                           again for fresh answers (read-only tools only)
-  --refresh-read-only <a,b>               Of those, tools you checked only read data (needed when the server
-                                          gives no readOnlyHint)
+  --refresh-read-only <a,b>               Your confirmation that each of those only reads data (required
+                                          for every tool in --refresh-tools)
   --refresh-policy <t=max_age:S,...>      The proxy refreshes these tools itself past S seconds
   --refresh-rate-limit <N>                Most refreshes per tool per minute (default 6)
                                           (a server that is already wrapped: unwrap it first, then init again)
@@ -586,6 +586,8 @@ export function refreshOptionsError(refresh: Map<string, string>, opts: Pick<Ini
   if (tools.length === 0) return "--refresh-read-only, --refresh-policy and --refresh-rate-limit need --refresh-tools";
   if (!tools.every((t) => TOOL_NAME.test(t))) return `--refresh-tools needs a comma-separated list of tool names: ${refresh.get("--refresh-tools")}`;
   for (const t of list("--refresh-read-only")) if (!tools.includes(t)) return `--refresh-read-only names ${t}, which is not in --refresh-tools`;
+  const unconfirmed = tools.filter((t) => !list("--refresh-read-only").includes(t));
+  if (unconfirmed.length) return `confirm that ${unconfirmed.join(", ")} only read data with --refresh-read-only (required for every tool in --refresh-tools)`;
   if (refresh.has("--refresh-policy")) {
     const parts = list("--refresh-policy");
     if (parts.length === 0) return "--refresh-policy needs at least one tool=max_age:SECONDS";

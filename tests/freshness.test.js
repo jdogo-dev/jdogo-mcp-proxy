@@ -15,6 +15,7 @@ function pods(n, restartsOf = () => 0) {
 function session(opts = {}) {
   let now = 1_700_000_000_000;
   const cfg = defaultConfig({ lazyThresholdTokens: 10, lazyMinRows: 1, deltaSync: true, minChars: 10, ...opts });
+  if (cfg.refreshTools && !opts.refreshReadOnly) cfg.refreshReadOnly = new Set(cfg.refreshTools); // the CLI requires it
   const st = new ProxyState(cfg, () => now);
   if (!opts.noToolList) listTools(st);
   let id = 1;

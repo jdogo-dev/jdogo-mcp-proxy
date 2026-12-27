@@ -89,8 +89,8 @@ export function cardFreshnessLine(entry: ContextEntry, refreshable: boolean): st
 /**
  * Whether the proxy may call a listed tool again on its own. Annotations from a server are hints (MCP says not to
  * trust them from an untrusted server), so they can only take permission away: a tool is refreshed only when the
- * operator listed it, the server offers it, and nothing says it writes. A tool without a readOnlyHint also needs the
- * operator's explicit read-only confirmation (--refresh-read-only).
+ * operator listed it, the server offers it, and nothing says it writes. Every tool also needs the operator's explicit
+ * read-only confirmation (--refresh-read-only); a server's readOnlyHint true never replaces it.
  */
 export type RefreshVerdict = "allowed" | "write_capable" | "destructive" | "needs_read_only_confirmation";
 
@@ -98,7 +98,7 @@ export function refreshVerdict(annotations: unknown, operatorConfirmedReadOnly: 
   const a = annotations && typeof annotations === "object" && !Array.isArray(annotations) ? annotations as Record<string, unknown> : {};
   if (a.destructiveHint === true) return "destructive";
   if (a.readOnlyHint === false) return "write_capable";
-  if (a.readOnlyHint === true) return "allowed";
+  // 4.4: a server's readOnlyHint true is not enough; every refreshable tool needs the operator's own confirmation.
   return operatorConfirmedReadOnly ? "allowed" : "needs_read_only_confirmation";
 }
 
@@ -107,7 +107,7 @@ export function verdictReason(tool: string, v: RefreshVerdict | undefined): stri
   switch (v) {
     case "write_capable": return `${tool} is declared as able to change data (readOnlyHint false); it is never refreshed automatically`;
     case "destructive": return `${tool} is declared destructive; it is never refreshed automatically`;
-    case "needs_read_only_confirmation": return `${tool} has no read-only annotation; the operator must confirm it with --refresh-read-only`;
+    case "needs_read_only_confirmation": return `${tool} is not confirmed read-only by the operator; every refreshed tool must also be listed in --refresh-read-only`;
     case undefined: return `${tool} is not in the server's current tool list; refresh waits until the server lists it`;
     default: return "";
   }

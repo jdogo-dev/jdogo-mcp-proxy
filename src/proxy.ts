@@ -75,8 +75,8 @@ export interface ProxyConfig {
   /** Refreshes per tool per minute while a refresh policy is set (default 6); more are answered from the snapshot. */
   refreshRateLimit?: number;
   /**
-   * 4.4: tools in refreshTools the operator has checked only read data. Needed for a tool whose server gives no
-   * readOnlyHint; a tool the server declares as writing or destructive is never refreshed, listed here or not.
+   * 4.4: tools in refreshTools the operator has checked only read data. Required for every refreshed tool, whatever
+   * the server declares; a tool the server declares as writing or destructive is never refreshed, listed here or not.
    */
   refreshReadOnly?: Set<string>;
 }
