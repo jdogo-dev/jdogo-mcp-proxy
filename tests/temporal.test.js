@@ -103,6 +103,14 @@ check("last_before answers from the last observation and says the moment itself 
   assert.ok(/was not observed/.test(a.json.temporal.warning));
 });
 
+check("an identical re-read at the same instant is one observation, not two", () => {
+  const { s, h } = timeline();
+  s.toMinute(3);
+  s.fetch(pods(20, 3)); // the client calls the source again in the minute the policy already refreshed it
+  const hist = s.ctx({ op: "history", handle: h }).reply;
+  assert.ok(/v3: observed 10:02, 10:03 \(current\)/.test(hist), hist);
+});
+
 check("tolerance_seconds widens an exact match, within bounds", () => {
   const { s, h } = timeline();
   const a = s.ctx({ op: "query", handle: h, expr: pending, at: { as_of: at(1, 20), tolerance_seconds: 30 } });

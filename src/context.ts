@@ -594,7 +594,9 @@ export class ContextStore {
         const cur = prev.versions.get(prev.version);
         if (cur) {
           cur.confirmedAt = now;
-          cur.observations = [...(cur.observations ?? [cur.createdAt]), now].slice(-MAX_OBSERVATIONS_PER_VERSION);
+          const seen = cur.observations ?? [cur.createdAt];
+          // a second identical reply at the same instant is the same observation, not a new one
+          if (seen[seen.length - 1] !== now) cur.observations = [...seen, now].slice(-MAX_OBSERVATIONS_PER_VERSION);
         }
         prev.putSeq = ++this.putCount;
         return { entry: prev, delta };
