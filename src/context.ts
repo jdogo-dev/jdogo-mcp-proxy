@@ -274,6 +274,10 @@ export class ContextStore {
   private readonly byCallKey = new Map<string, string>(); // `${sessionId}\0${tool}\0${argsKey}` -> handle
   private totalBytes = 0;
   private putCount = 0;
+  /** Bytes charged against maxBytes: every retained version of every entry. */
+  get bytesInUse(): number {
+    return this.totalBytes;
+  }
   /** Handle files this store wrote or loaded: the disk quota evicts only these, never another client's handles. */
   private readonly ownFiles = new Set<string>();
   /** When each own file's modification time was last moved forward on a read (see touchPersisted). */
@@ -411,7 +415,7 @@ export class ContextStore {
       const entry: ContextEntry = { ...raw, lastAccessedAt: lastUse, versions: new Map(raw.versions) };
       this.ownFiles.add(p);
       this.entries.set(handle, entry);
-      this.totalBytes += entry.rawBytes;
+      this.totalBytes += entryBytes(entry);
       this.byCallKey.set(`${entry.sessionId}\0${entry.tool}\0${entry.argsKey}`, handle);
       return entry;
     } catch {
@@ -437,7 +441,7 @@ export class ContextStore {
     }
     if (!e) return false;
     this.entries.delete(handle);
-    this.totalBytes -= e.rawBytes;
+    this.totalBytes -= entryBytes(e);
     const callKey = `${e.sessionId}\0${e.tool}\0${e.argsKey}`;
     if (this.byCallKey.get(callKey) === handle) this.byCallKey.delete(callKey);
     return true;
@@ -559,7 +563,7 @@ export class ContextStore {
           };
         }
       }
-      this.totalBytes -= prev.rawBytes;
+      this.totalBytes -= entryBytes(prev);
     } else {
       handle = generateOpaqueHandle();
       versions = new Map();
@@ -603,18 +607,41 @@ export class ContextStore {
     this.entries.delete(handle);
     this.entries.set(handle, entry);
     this.byCallKey.set(`${this.sessionId}\0${tool}\0${argsKey}`, handle);
-    this.totalBytes += rawBytes;
+    this.totalBytes += entryBytes(entry);
     if (opts.persist !== false) this.persistEntry(entry);
     this.enforceBudget();
     return { entry, delta };
   }
 }
 
+/**
+ * Bytes an entry holds in memory: every retained version, not only the current one. maxBytes counts these, so
+ * the version history a handle keeps cannot grow past the store's limit unseen.
+ */
+export function entryBytes(e: { rawBytes: number; versions?: Map<number, VersionSnapshot> }): number {
+  if (!e.versions || e.versions.size === 0) return e.rawBytes;
+  let n = 0;
+  for (const v of e.versions.values()) n += v.rawBytes;
+  return n;
+}
+
+/** Why a keyed diff could not be expressed as a patch. */
+export const DIFF_LOSSY_REMOVED_FIELD = "removed_field";
+
+/**
+ * Keyed row diff for delta sync. Returns null when a patch cannot represent the change losslessly, and the caller
+ * sends a full result instead:
+ * - too many rows touched (unless `allowLarge`);
+ * - a row lost a property it had before. A patch can set a field (to a value or to null) but has no way to say
+ *   "this property is gone", so the client would keep the old value or read it as null. Missing and null are
+ *   different JSON, so such a change is never sent as a patch. `onLossy` (if given) is told why.
+ */
 export function diffKeyedRows(
   prevRows: Record<string, unknown>[],
   nextRows: Record<string, unknown>[],
   idField: string,
   allowLarge = false,
+  onLossy?: (reason: string) => void,
 ): {
   added: Record<string, unknown>[];
   changed: Array<{ id: unknown; before: Record<string, unknown>; after: Record<string, unknown> }>;
@@ -644,6 +671,10 @@ export function diffKeyedRows(
         const afterDiff: Record<string, unknown> = {};
         const allKeys = new Set([...Object.keys(old.row), ...Object.keys(r)]);
         for (const k of allKeys) {
+          if (Object.prototype.hasOwnProperty.call(old.row, k) && !Object.prototype.hasOwnProperty.call(r, k)) {
+            onLossy?.(DIFF_LOSSY_REMOVED_FIELD);
+            return null;
+          }
           if (stableStringify(old.row[k]) !== stableStringify(r[k])) {
             beforeDiff[k] = old.row[k];
             afterDiff[k] = r[k];
@@ -1141,7 +1172,14 @@ export function executeVirtualTool(
     if (!entry.idField) {
       return { isError: true, text: `Cannot compute keyed diff for ${handle}: dataset has no unique identifier column.` };
     }
-    const d = diffKeyedRows(a.rows, b.rows, entry.idField, true)!;
+    const d = diffKeyedRows(a.rows, b.rows, entry.idField, true);
+    if (!d) {
+      return {
+        text:
+          `Cannot show ${handle} v${fromV} -> v${toV} as a patch: some rows lost a property they had in v${fromV}, ` +
+          `and a patch cannot express a removed property. Use op=snapshot with version=${toV} for the exact rows.`,
+      };
+    }
     return {
       text: formatDeltaSync({
         kind: "patch", handle, fromVersion: fromV, toVersion: toV,

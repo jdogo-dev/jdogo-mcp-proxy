@@ -1,0 +1,15 @@
+{
+  "note": "Minimal case from the long-session benchmark (L1): row B loses its 'tag' property between versions. @jdogo/mcp-proxy 4.3.1 sent it in a patch as tag=null.",
+  "versions": [
+    [
+      {"id": "A", "status": "ok", "tag": "x"},
+      {"id": "B", "status": "ok", "tag": "y"},
+      {"id": "C", "status": "warn", "tag": "z"}
+    ],
+    [
+      {"id": "A", "status": "ok", "tag": "x"},
+      {"id": "B", "status": "ok"},
+      {"id": "C", "status": "warn", "tag": "z"}
+    ]
+  ]
+}
