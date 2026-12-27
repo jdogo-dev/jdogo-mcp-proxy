@@ -5,7 +5,8 @@ import { writeFileSync } from "fs";
 import { spawnServer } from "./spawn";
 import {
   DEFAULT_MAX_BLOCK_CHARS, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_PENDING_CALLS, DEFAULT_PENDING_TTL_MILLIS,
-  ProxyConfig, ProxyState, defaultConfig, interceptClientMessage, rewriteServerMessage, trackClientMessage,
+  ProxyConfig, ProxyState, defaultConfig, routeClientMessage, routeServerMessage, expireRefreshMessages, trackClientMessage,
+  DEFAULT_REFRESH_TIMEOUT_MILLIS,
 } from "./proxy";
 import { DEFAULT_ADAPTIVE_LAZY_THRESHOLD_TOKENS, DEFAULT_LAZY_MIN_ROWS, SESSION_ID_RE } from "./context";
 import { runInitCli } from "./init";
@@ -45,6 +46,11 @@ Options:
   --lazy-threshold <N>           Offload tabular results >= N JSON tokens to a Lazy Context Handle (default: 0, off)
   --lazy-min-rows <N>            Minimum rows required for a Lazy Context Handle (default: ${DEFAULT_LAZY_MIN_ROWS})
   --delta-sync                   Enable cross-turn Delta Sync (UNCHANGED / typed row patches)
+  --freshness-info               Experimental: handle answers say which snapshot they use, when it was observed,
+                                 and that it is not live
+  --refresh-tools <a,b>          Experimental: tools the proxy may call again, with the client's own arguments,
+                                 when jdogo_ctx asks for freshness "latest" or "max_age" (implies --freshness-info)
+  --refresh-timeout-seconds <N>  How long a refresh may take before the answer uses the retained snapshot (default: 30)
   --context-dir <path>           Keep context handles on disk (files 0600, oldest evicted past --context-max-mb)
   --session-id <id>              Session for context handles; give the same id with --context-dir to reload
                                  handles after a restart (default: a new random id per process)
@@ -122,6 +128,19 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
       if (cfg.lazyThresholdTokens === 0) cfg.lazyThresholdTokens = DEFAULT_ADAPTIVE_LAZY_THRESHOLD_TOKENS;
       cfg.deltaSync = true;
     } else if (a === "--delta-sync") cfg.deltaSync = true;
+    else if (a === "--freshness-info") cfg.freshnessInfo = true;
+    else if (name === "--refresh-tools") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      const tools = v[0].split(",").map((t) => t.trim()).filter(Boolean);
+      if (tools.length === 0 || !tools.every((t) => /^[\w.\/:-]{1,128}$/.test(t))) { err(`Error: --refresh-tools needs a comma-separated list of tool names: ${v[0]}\n`); return null; }
+      cfg.refreshTools = new Set(tools);
+      cfg.freshnessInfo = true;
+    } else if (name === "--refresh-timeout-seconds") {
+      const v = value(i, name); if (!v) return null; i = v[1];
+      const n = /^\d+$/.test(v[0]) ? Number(v[0]) : -1;
+      if (n <= 0 || n > 600) { err(`Error: --refresh-timeout-seconds needs a whole number from 1 to 600: ${v[0]}\n`); return null; }
+      cfg.refreshTimeoutMillis = n * 1000;
+    }
     else if (name === "--lazy-threshold") {
       const v = value(i, name); if (!v) return null; i = v[1];
       if (!/^\d+$/.test(v[0])) { err(`Error: Invalid number for --lazy-threshold: ${v[0]}\n`); return null; }
@@ -238,6 +257,13 @@ export function insightsSummary(st: ProxyState): Record<string, unknown> {
     },
     routes: { ...st.routes },
     cachedDatasets: st.context.size,
+    ...(st.freshnessEnabled ? {
+      freshness: {
+        info: true,
+        refreshTools: [...(st.config.refreshTools ?? [])],
+        refreshes: { ...st.refreshStats },
+      },
+    } : {}),
     tools,
   };
 }
@@ -344,9 +370,19 @@ export function main(args: string[]): void {
   // client -> server: virtual JDogo 4.0 tools are answered directly; all other messages are forwarded as received
   const fromClient = new Framer(parsed.config.maxFrameBytes, (m, partial) => {
     if (!partial) {
-      const virtualReply = interceptClientMessage(st, m);
-      if (virtualReply !== null) {
-        toClient(virtualReply);
+      const routed = routeClientMessage(st, m);
+      if (routed?.toClient) {
+        toClient(routed.toClient);
+        return;
+      }
+      if (routed?.toServer) {
+        // experimental refresh: the client's original call to the source tool, under the proxy's own id
+        if (!child.stdin!.write(routed.toServer) && !process.stdin.isPaused()) {
+          process.stdin.pause();
+          child.stdin!.once("drain", () => process.stdin.resume());
+        }
+        const wait = (st.config.refreshTimeoutMillis ?? DEFAULT_REFRESH_TIMEOUT_MILLIS) + 50;
+        setTimeout(() => { for (const b of expireRefreshMessages(st)) toClient(b); }, wait).unref();
         return;
       }
       trackClientMessage(st, m);
@@ -371,7 +407,8 @@ export function main(args: string[]): void {
       return;
     }
     inOversized = false;
-    toClient(rewriteServerMessage(st, m));
+    const out = routeServerMessage(st, m);
+    if (out !== null) toClient(out);
   });
   child.stdout!.on("data", (b: Buffer) => fromServer.push(b));
   child.stdout!.on("end", () => fromServer.end());
