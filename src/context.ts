@@ -49,7 +49,18 @@ export interface VersionSnapshot {
   createdAt: number;
   /** When the source last returned exactly this data (an UNCHANGED reply confirms it again); createdAt until then. */
   confirmedAt?: number;
+  /** Experimental (temporal): every time the source returned exactly this data, oldest first (at most 64). */
+  observations?: number[];
 }
+
+/** Experimental (temporal): what is still known about a version after it was evicted (no rows). */
+export interface EvictedVersion {
+  version: number;
+  observations: number[];
+}
+
+export const MAX_OBSERVATIONS_PER_VERSION = 64;
+export const MAX_EVICTED_RECORDS = 64;
 
 export interface ContextEntry {
   handle: string;
@@ -72,6 +83,10 @@ export interface ContextEntry {
   schemaSummary: string;
   /** Which put last touched this entry (store-wide counter), so a caller can tell whether a result was stored. */
   putSeq?: number;
+  /** Experimental (temporal): checkpoint label -> version, set by jdogo_ctx op=checkpoint. */
+  labels?: Record<string, number>;
+  /** Experimental (temporal): versions evicted from this handle, with their observation times only. */
+  evicted?: EvictedVersion[];
 }
 
 export interface RouteMetrics {
@@ -158,6 +173,41 @@ export const VIRTUAL_TOOLS_REFRESH = [
           description: "snapshot (default): the retained data. latest: call the source tool again first. max_age: only when older than max_age_seconds.",
         },
         max_age_seconds: { type: "integer", minimum: 0 },
+      },
+    },
+  },
+] as const;
+
+/**
+ * Experimental (--temporal): jdogo_ctx with snapshot selectors, history and checkpoints. Offered only with the flag,
+ * so the default schema and its token budget stay as they are.
+ */
+const SELECTOR_SCHEMA = {
+  type: "object",
+  description: 'One of {"as_of": "<ISO time with zone>", "match": "exact"|"last_before"}, {"label": "<checkpoint>"}, {"version": N}.',
+  properties: {
+    as_of: { type: "string" },
+    match: { type: "string", enum: ["exact", "last_before"] },
+    tolerance_seconds: { type: "integer", minimum: 0, maximum: 3600 },
+    label: { type: "string" },
+    version: { type: "integer", minimum: 1 },
+  },
+} as const;
+
+export const VIRTUAL_TOOLS_TEMPORAL = [
+  {
+    ...VIRTUAL_TOOLS_REFRESH[0],
+    description: VIRTUAL_TOOLS[0].description
+      + " Past data: history (when each retained snapshot was observed, and labels), checkpoint (label a snapshot), and `at` on query/lookup/slice/describe/snapshot or from/to on diff to answer from the snapshot observed at a time or labelled earlier. The proxy only knows the moments it observed; other times are reported as unknown, never guessed.",
+    inputSchema: {
+      ...VIRTUAL_TOOLS_REFRESH[0].inputSchema,
+      properties: {
+        ...VIRTUAL_TOOLS_REFRESH[0].inputSchema.properties,
+        op: { type: "string", enum: ["query", "lookup", "slice", "diff", "describe", "snapshot", "release", "history", "checkpoint"] },
+        at: SELECTOR_SCHEMA,
+        from: SELECTOR_SCHEMA,
+        to: SELECTOR_SCHEMA,
+        label: { type: "string", description: "For checkpoint: the name to give the current snapshot (or the one `at` names)." },
       },
     },
   },
@@ -542,7 +592,10 @@ export class ContextStore {
         };
         prev.lastAccessedAt = now;
         const cur = prev.versions.get(prev.version);
-        if (cur) cur.confirmedAt = now;
+        if (cur) {
+          cur.confirmedAt = now;
+          cur.observations = [...(cur.observations ?? [cur.createdAt]), now].slice(-MAX_OBSERVATIONS_PER_VERSION);
+        }
         prev.putSeq = ++this.putCount;
         return { entry: prev, delta };
       }
@@ -569,11 +622,15 @@ export class ContextStore {
       versions = new Map();
     }
 
-    versions.set(version, { version, rows, data, rawBytes, jsonTokens, fingerprint, pagedArgs, incomplete, createdAt: now });
+    versions.set(version, { version, rows, data, rawBytes, jsonTokens, fingerprint, pagedArgs, incomplete, createdAt: now, observations: [now] });
+    const evicted = prev?.evicted ?? [];
     while (versions.size > this.maxVersionsPerHandle) {
       const oldestV = versions.keys().next().value as number;
+      const old = versions.get(oldestV);
+      if (old) evicted.push({ version: oldestV, observations: old.observations ?? [old.createdAt] });
       versions.delete(oldestV);
     }
+    if (evicted.length > MAX_EVICTED_RECORDS) evicted.splice(0, evicted.length - MAX_EVICTED_RECORDS);
 
     let summary = "";
     try {
@@ -602,6 +659,8 @@ export class ContextStore {
       lastAccessedAt: now,
       schemaSummary: summary,
       putSeq: ++this.putCount,
+      ...(prev?.labels ? { labels: prev.labels } : {}),
+      ...(evicted.length ? { evicted } : {}),
     };
 
     this.entries.delete(handle);

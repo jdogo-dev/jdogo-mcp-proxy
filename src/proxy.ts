@@ -8,11 +8,12 @@ import { pythonToJson } from "./python";
 import {
   ContextStore, DEFAULT_LAZY_MIN_ROWS, DEFAULT_PRICE_PER_MILLION_TOKENS,
   DELTA_SESSION_NOTE, LAZY_SESSION_NOTE, RouteDecision, RouteMetrics,
-  VIRTUAL_TOOLS, VIRTUAL_TOOLS_REFRESH, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows,
+  VIRTUAL_TOOLS, VIRTUAL_TOOLS_REFRESH, VIRTUAL_TOOLS_TEMPORAL, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows,
   formatDeltaSync, formatLazyHandle, sha256, VirtualToolResult,
 } from "./context";
 import { FreshnessStatus, cardFreshnessLine, freshnessBlock, observedAt, withFreshness } from "./freshness";
 import { CallEvent, Recorder, verificationOf } from "./record";
+import { checkpoint, historyText, resolveSelector } from "./temporal";
 
 export const DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 // Smaller results (schemas, a few rows) save few tokens, and models read them best as they came (agent benchmark, run 4)
@@ -74,6 +75,8 @@ export interface ProxyConfig {
   refreshPolicy?: Map<string, number>;
   /** Refreshes per tool per minute while a refresh policy is set (default 6); more are answered from the snapshot. */
   refreshRateLimit?: number;
+  /** Experimental (--temporal): snapshot selectors by observation time and checkpoint label, op=history, op=checkpoint. */
+  temporal?: boolean;
 }
 
 export const DEFAULT_REFRESH_RATE_LIMIT = 6;
@@ -160,6 +163,8 @@ export class ProxyState {
   /** Refresh calls that timed out: their late replies update the store but are not sent to the client (at most 256). */
   readonly lateRefreshIds = new Set<string>();
   readonly refreshStats = { requested: 0, refreshed: 0, failed: 0, timedOut: 0, notAllowed: 0 };
+  /** Experimental (--temporal): selectors resolved, temporal ops answered, and requests refused with a reason. */
+  readonly temporalStats = { resolved: 0, answered: 0, refused: 0 };
   /** D3 counters, only reported while a refresh policy is set. */
   readonly policyStats = {
     agent: 0, policy: 0, schema: 0, deduplicated: 0, rateLimited: 0, unchanged: 0, historicalAsks: 0, upstreamBytes: 0, latencyMs: [] as number[],
@@ -413,6 +418,7 @@ function answerArgs(args: Record<string, unknown>, dropVersion: boolean): Record
   const out: Record<string, unknown> = { ...args };
   delete out.freshness;
   delete out.max_age_seconds;
+  delete out._temporal;
   if (dropVersion) delete out.version;
   return out;
 }
@@ -427,6 +433,7 @@ function answerWithFreshness(
   extra: Record<string, unknown> = {},
 ): VirtualToolResult {
   const op = opOf(name, args);
+  if (args._temporal !== undefined) extra = { ...extra, temporal: args._temporal };
   const latest = args.freshness === "latest" || args.freshness === "max_age" || status === "refreshed";
   const run = answerArgs(args, latest);
   const res = executeVirtualTool(st.context, name, run, st.config.mode);
@@ -508,6 +515,61 @@ function refreshPlan(st: ProxyState, name: string, args: Record<string, unknown>
   return { refresh: true, tool: entry.tool, argsKey: entry.argsKey, handle: entry.handle, pagedArgs: entry.pagedArgs, trigger: "agent" };
 }
 
+/**
+ * Experimental (--temporal): answers op=history and op=checkpoint, refuses conflicting freshness requests, and turns
+ * `at` (and diff `from`/`to`) into the retained version it names, carrying how it was resolved in `_temporal`. A
+ * selector that cannot be resolved is refused with its reason; no other data is substituted.
+ */
+function temporalPre(st: ProxyState, args: Record<string, unknown>): { reply: VirtualToolResult } | { args: Record<string, unknown> } {
+  const op = opOf("jdogo_ctx", args);
+  const handle = typeof args.handle === "string" ? args.handle.trim() : "";
+  const err = (text: string) => ({ reply: { text, isError: true } as VirtualToolResult });
+  const pinned = args.at !== undefined || (args.version !== undefined && args.version !== null)
+    || (op === "diff" && (args.to !== undefined || (args.toVersion !== undefined && args.toVersion !== null)));
+  if (pinned && (args.freshness === "latest" || args.freshness === "max_age")) {
+    return err("CONFLICTING_FRESHNESS_REQUEST: an explicit snapshot (at, version, to, toVersion) cannot be combined with "
+      + 'freshness "latest" or "max_age". Omit the snapshot for current data, or omit freshness for the historical one.');
+  }
+  const temporalOp = op === "history" || op === "checkpoint";
+  const needs = temporalOp || args.at !== undefined || (op === "diff" && (args.from !== undefined || args.to !== undefined));
+  if (!needs) return { args };
+  const entry = handle ? st.context.get(handle) : undefined;
+  if (!entry) {
+    const tool = st.handleTools.get(handle);
+    return err(`Handle ${handle || "(none)"} not found or expired.${tool ? ` Re-run ${tool} to get current data.` : ""}`);
+  }
+  const now = st.clock();
+  if (op === "history") return { reply: { text: historyText(entry, now) } as VirtualToolResult };
+  if (op === "checkpoint") {
+    const r = checkpoint(entry, args.label, args.at, now);
+    return r.ok ? { reply: { text: r.text } as VirtualToolResult } : err(r.text);
+  }
+  const out: Record<string, unknown> = { ...args };
+  const notes: Record<string, unknown> = {};
+  if (args.at !== undefined) {
+    if (op === "diff") return err('BAD_SELECTOR: diff takes "from" and "to", not "at".');
+    const r = resolveSelector(entry, args.at, now);
+    if (!r.ok) return err(r.text);
+    out.version = r.version;
+    Object.assign(notes, r.note);
+    delete out.at;
+    st.temporalStats.resolved++;
+  }
+  if (op === "diff") {
+    for (const side of ["from", "to"] as const) {
+      if (args[side] === undefined) continue;
+      const r = resolveSelector(entry, args[side], now);
+      if (!r.ok) return err(`${side}: ${r.text}`);
+      out[side === "from" ? "fromVersion" : "toVersion"] = r.version;
+      notes[side] = r.note;
+      delete out[side];
+      st.temporalStats.resolved++;
+    }
+  }
+  out._temporal = notes;
+  return { args: out };
+}
+
 function pendingFor(st: ProxyState, tool: string, argsKey: string): boolean {
   for (const rf of st.refreshes.values()) if (rf.tool === tool && rf.argsKey === argsKey) return true;
   return false;
@@ -548,12 +610,21 @@ export function routeClientLine(st: ProxyState, line: string, allowUpstream = tr
   const name = typeof params?.name === "string" ? params.name : "";
   if (!VIRTUAL_TOOL_NAMES.has(name)) return null;
   const rawArgs = params?.arguments;
-  const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+  const rawArgsObj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
     ? (rawArgs as Record<string, unknown>)
     : {};
   const jsonrpc = typeof parsed.jsonrpc === "string" ? parsed.jsonrpc : "2.0";
   st.routes.virtualToolCalls++;
   let res: VirtualToolResult;
+  let args = rawArgsObj;
+  if (st.config.temporal && name === "jdogo_ctx") {
+    const pre = temporalPre(st, args);
+    if ("reply" in pre) {
+      st.temporalStats[pre.reply.isError ? "refused" : "answered"]++;
+      return { reply: replyLine(jsonrpc, parsed.id, pre.reply) };
+    }
+    args = pre.args;
+  }
   if (st.freshnessEnabled) {
     const plan = refreshPlan(st, name, args);
     if (plan.refresh && allowUpstream) {
@@ -581,7 +652,7 @@ export function routeClientLine(st: ProxyState, line: string, allowUpstream = tr
     const why = plan.refresh ? "this caller cannot refresh" : plan.reason;
     res = answerWithFreshness(st, name, args, why, !plan.refresh && plan.required ? "refresh_failed" : undefined);
   } else {
-    res = executeVirtualTool(st.context, name, args, st.config.mode);
+    res = executeVirtualTool(st.context, name, answerArgs(args, false), st.config.mode);
   }
   if (res.verified) st.routes.virtualQueryVerified++;
   if (st.recorder) {
@@ -751,7 +822,7 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
           // and only on the last page (no nextCursor) to avoid duplicates during pagination.
           if (st.lazyEnabled && !obj.result.nextCursor) {
             let added = false;
-            for (const vt of ((st.config.refreshTools?.size ?? 0) > 0 ? VIRTUAL_TOOLS_REFRESH : VIRTUAL_TOOLS)) {
+            for (const vt of (st.config.temporal ? VIRTUAL_TOOLS_TEMPORAL : (st.config.refreshTools?.size ?? 0) > 0 ? VIRTUAL_TOOLS_REFRESH : VIRTUAL_TOOLS)) {
               if (!existing.has(vt.name)) {
                 obj.result.tools.push(vt as unknown as { name?: string });
                 added = true;

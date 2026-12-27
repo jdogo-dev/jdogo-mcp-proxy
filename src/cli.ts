@@ -56,6 +56,9 @@ Options:
                                  the last source observation is older than S seconds; explicit historical queries are
                                  kept (each tool must be in --refresh-tools)
   --refresh-rate-limit <N>       Most refreshes per tool per minute with --refresh-policy (default: 6)
+  --temporal                     Experimental: jdogo_ctx addresses retained snapshots by observation time and
+                                 checkpoint label (at={"as_of"|"label"|"version"}, op=history, op=checkpoint,
+                                 diff from/to); never substitutes data it did not observe (implies --freshness-info)
   --clock-file <path>            Testing: read the clock for data ages from this file (milliseconds since 1970)
   --context-dir <path>           Keep context handles on disk (files 0600, oldest evicted past --context-max-mb)
   --session-id <id>              Session for context handles; give the same id with --context-dir to reload
@@ -137,6 +140,7 @@ export function parseArgs(args: string[], err: (s: string) => void = (s) => proc
       cfg.deltaSync = true;
     } else if (a === "--delta-sync") cfg.deltaSync = true;
     else if (a === "--freshness-info") cfg.freshnessInfo = true;
+    else if (a === "--temporal") { cfg.temporal = true; cfg.freshnessInfo = true; }
     else if (name === "--refresh-tools") {
       const v = value(i, name); if (!v) return null; i = v[1];
       const tools = v[0].split(",").map((t) => t.trim()).filter(Boolean);
@@ -293,6 +297,7 @@ export function insightsSummary(st: ProxyState): Record<string, unknown> {
         refreshTools: [...(st.config.refreshTools ?? [])],
         refreshes: { ...st.refreshStats },
         ...(st.policyEnabled ? { policy: policySummary(st) } : {}),
+        ...(st.config.temporal ? { temporal: { ...st.temporalStats, bytesInUse: st.context.bytesInUse } } : {}),
       },
     } : {}),
     tools,
