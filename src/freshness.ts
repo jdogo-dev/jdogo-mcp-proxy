@@ -33,6 +33,7 @@ export function freshnessBlock(
   now: number,
   refreshable: boolean,
   reason?: string,
+  policy = false,
 ): FreshnessBlock | undefined {
   const at = observedAt(entry, version);
   if (at === undefined) return undefined;
@@ -40,7 +41,9 @@ export function freshnessBlock(
   const again = `call ${tool} again for current values${refreshable ? ', or pass freshness="latest"' : ""}`;
   let note: string;
   if (status === "refreshed") note = `${tool} was called again for this answer.`;
-  else if (status === "historical") note = `Historical version v${version} (latest retained: v${entry.version}); not live: ${again}.`;
+  else if (status === "historical") note = policy
+    ? `Historical version v${version}, NOT current: the latest retained is v${entry.version}. Omit version for current data.`
+    : `Historical version v${version} (latest retained: v${entry.version}); not live: ${again}.`;
   else if (status === "refresh_failed") note = `Refresh failed${reason ? ` (${reason})` : ""}; answered from the retained snapshot, not live: ${again}.`;
   else note = `Retained snapshot, not live data${reason ? ` (${reason})` : ""}: ${again}.`;
   return {
