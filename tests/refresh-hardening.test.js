@@ -329,15 +329,30 @@ check("S1: tools/list_changed suspends refresh until the server lists the tools 
   assert.ok(s.ctx({ op: "query", handle: h, expr: "count" }).upstream, "allowed again after the new list");
 });
 
-check("S1: a new initialize forgets replayable calls (another session may use other credentials)", () => {
+check("S1: the client reconnects (new initialize): no refresh until the tool list is checked again, then the kept call is repeated", () => {
   const s = session();
   const h = handleOf(s.fetch(pods(20)));
   trackClientLine(s.st, JSON.stringify({ jsonrpc: "2.0", id: "init-2", method: "initialize", params: {} }));
+  s.advance(31);
+  const before = s.ctx({ op: "query", handle: h, expr: "count" });
+  assert.ok(!before.upstream, "no refresh before the server's tool list is seen again");
+  assert.ok(/not in the server's current tool list/.test(before.json.freshness.note), before.json.freshness.note);
   s.listTools(READ_ONLY);
+  const after = s.ctx({ op: "query", handle: h, expr: "count" });
+  assert.ok(after.upstream, "the call made before the reconnect is repeated");
+  assert.strictEqual(after.upstream.params.name, TOOL);
+  assert.deepStrictEqual(after.upstream.params.arguments, ARGS, "with the client's own arguments");
+});
+
+check("S1: after a reconnect, a tool list that now declares the tool destructive stops the kept call from being repeated", () => {
+  const s = session();
+  const h = handleOf(s.fetch(pods(20)));
+  trackClientLine(s.st, JSON.stringify({ jsonrpc: "2.0", id: "init-2", method: "initialize", params: {} }));
+  s.listTools([{ name: TOOL, annotations: { readOnlyHint: true, destructiveHint: true } }]);
   s.advance(31);
   const r = s.ctx({ op: "query", handle: h, expr: "count" });
   assert.ok(!r.upstream);
-  assert.ok(/original call is not known/.test(r.json.freshness.note));
+  assert.ok(/destructive/.test(r.json.freshness.note), r.json.freshness.note);
 });
 
 // ---------------------------------------------------------------- clock

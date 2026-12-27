@@ -418,9 +418,9 @@ export function trackClientLine(st: ProxyState, line: string): void {
   if (method === "initialize") {
     const init = idKey(get(node, "id"));
     if (init !== null && st.initIds.size < 8) st.initIds.add(init);
-    // 4.4: a new session may run with other credentials: forget the calls the proxy could replay, and wait for the
-    // server's tool list again before any automatic refresh.
-    st.callArgs.clear();
+    // 4.4: a stdio proxy has one client, so a new initialize is that client reconnecting (CLIs that run one process
+    // per turn do this every turn). The calls it may repeat are kept, but no automatic refresh happens until the
+    // server's tool list has been checked again (read-only rule, write and destructive declarations).
     st.resetRefreshVerdicts("a new MCP session began");
     return;
   }

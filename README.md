@@ -214,7 +214,8 @@ marks a tool `readOnlyHint: true` does not replace your confirmation. The proxy 
 list: a listed tool is refreshed only while the server offers it and does not declare it as writing
 (`readOnlyHint: false`) or destructive (`destructiveHint: true`); there is no option to override that. Server
 annotations can take permission away, never grant it. When the server says its tools changed (`notifications/tools/list_changed`) or a new session
-starts, refresh waits for the next tool list, and a new session also forgets the calls the proxy could repeat.
+starts (the client reconnected; some CLIs reconnect every turn), refresh waits until the server's tool list has been
+checked again. The calls the proxy may repeat are kept across such a reconnect: a stdio proxy has only one client.
 Refresh never crosses clients: a proxy repeats only calls its own client made, through its own server connection
 (and so with that server's credentials). Clients that share handles through `--context-dir` and `--session-id` still
 refresh separately; one client's call is never repeated for another.
