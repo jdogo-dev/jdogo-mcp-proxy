@@ -23,6 +23,8 @@ export interface InitOptions {
   dryRun: boolean;
   /** 4.3: add --record <path> --name <server key> to each wrapped server, so `report` and `doctor` can tell them apart. */
   record?: string;
+  /** 4.4: refresh options for the one server named with --server (tool names belong to one server). */
+  refreshArgs?: string[];
 }
 
 export interface InitResult {
@@ -47,6 +49,13 @@ Options:
   --report                                Include --report in the wrapped proxy arguments
   --record [path]                         Include --record [path] --name <server> (a local usage record for
                                           \`report\` and \`doctor\`; default path ${defaultRecordPath()})
+  --refresh-tools <a,b>                   Experimental, with --server naming one server: tools the proxy may call
+                                          again for fresh answers (read-only tools only)
+  --refresh-read-only <a,b>               Your confirmation that each of those only reads data (required
+                                          for every tool in --refresh-tools)
+  --refresh-policy <t=max_age:S,...>      The proxy refreshes these tools itself past S seconds
+  --refresh-rate-limit <N>                Most refreshes per tool per minute (default 6)
+                                          (a server that is already wrapped: unwrap it first, then init again)
   --pkg <spec>                            Package spec for npx (default: this version and up, e.g. @jdogo/mcp-proxy@^4.0.0)
   --dry-run                               Show what would change without writing to disk
 `;
@@ -95,7 +104,7 @@ export function isWrappedEntry(command: string, args: string[], pkgSpec?: string
 export function wrapCommand(
   command: string,
   args: string[],
-  opts: Pick<InitOptions, "adaptive" | "report" | "pkgSpec" | "record">,
+  opts: Pick<InitOptions, "adaptive" | "report" | "pkgSpec" | "record" | "refreshArgs">,
   serverName?: string,
 ): { command: string; args: string[] } {
   const proxyArgs: string[] = ["-y", opts.pkgSpec];
@@ -106,6 +115,7 @@ export function wrapCommand(
     const name = serverName?.replace(/[^\w.@/:+-]/g, "_").slice(0, 80);
     if (name) proxyArgs.push("--name", name);
   }
+  if (opts.refreshArgs?.length) proxyArgs.push(...opts.refreshArgs);
   proxyArgs.push("--", command, ...args);
   return { command: "npx", args: proxyArgs };
 }
@@ -509,6 +519,7 @@ export function runInitCli(
     pkgSpec: defaultPkgSpec(),
     dryRun: false,
   };
+  const refresh = new Map<string, string>();
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--client" && i + 1 < args.length) {
@@ -532,11 +543,23 @@ export function runInitCli(
       if (action !== "init") { err(`Error: --record is an init option\n`); return 1; }
       opts.record = a.includes("=") ? a.slice(a.indexOf("=") + 1) : i + 1 < args.length && !args[i + 1].startsWith("--") ? args[++i] : defaultRecordPath();
       if (!opts.record) { err("Error: Missing value for --record\n"); return 1; }
+    } else if ((a === "--refresh-tools" || a === "--refresh-read-only" || a === "--refresh-policy" || a === "--refresh-rate-limit") && i + 1 < args.length) {
+      if (action !== "init") { err(`Error: ${a} is an init option\n`); return 1; }
+      refresh.set(a, args[++i]);
     } else if (a === "--dry-run") {
       opts.dryRun = true;
     } else {
       err(`Error: Unknown option for ${action}: ${a}\n${INIT_HELP}`);
       return 1;
+    }
+  }
+  if (refresh.size > 0) {
+    const bad = refreshOptionsError(refresh, opts);
+    if (bad) { err(`Error: ${bad}\n`); return 1; }
+    opts.refreshArgs = [];
+    for (const k of ["--refresh-tools", "--refresh-read-only", "--refresh-policy", "--refresh-rate-limit"]) {
+      const v = refresh.get(k);
+      if (v !== undefined) opts.refreshArgs.push(k, v);
     }
   }
   try {
@@ -550,4 +573,31 @@ export function runInitCli(
     err(`Error: ${(e as Error).message}\n`);
     return 1;
   }
+}
+
+const TOOL_NAME = /^[\w.\/:-]{1,128}$/;
+
+/** 4.4: the same rules the proxy applies to its refresh options, checked before a config is written. */
+export function refreshOptionsError(refresh: Map<string, string>, opts: Pick<InitOptions, "servers" | "adaptive">): string | undefined {
+  if (!opts.servers || opts.servers.size !== 1) return "refresh options need --server naming exactly one server (tool names belong to one server)";
+  if (!opts.adaptive) return "refresh options need adaptive mode (drop --no-adaptive)";
+  const list = (k: string) => (refresh.get(k) ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+  const tools = list("--refresh-tools");
+  if (tools.length === 0) return "--refresh-read-only, --refresh-policy and --refresh-rate-limit need --refresh-tools";
+  if (!tools.every((t) => TOOL_NAME.test(t))) return `--refresh-tools needs a comma-separated list of tool names: ${refresh.get("--refresh-tools")}`;
+  for (const t of list("--refresh-read-only")) if (!tools.includes(t)) return `--refresh-read-only names ${t}, which is not in --refresh-tools`;
+  const unconfirmed = tools.filter((t) => !list("--refresh-read-only").includes(t));
+  if (unconfirmed.length) return `confirm that ${unconfirmed.join(", ")} only read data with --refresh-read-only (required for every tool in --refresh-tools)`;
+  if (refresh.has("--refresh-policy")) {
+    const parts = list("--refresh-policy");
+    if (parts.length === 0) return "--refresh-policy needs at least one tool=max_age:SECONDS";
+    for (const part of parts) {
+      const m = /^([\w.\/:-]{1,128})=max_age:(\d{1,6})$/.exec(part);
+      if (!m) return `--refresh-policy entries look like tool=max_age:SECONDS: ${part}`;
+      if (!tools.includes(m[1])) return `--refresh-policy names ${m[1]}, which is not in --refresh-tools`;
+    }
+  }
+  const rl = refresh.get("--refresh-rate-limit");
+  if (rl !== undefined && !(/^\d+$/.test(rl) && Number(rl) >= 1 && Number(rl) <= 1000)) return `--refresh-rate-limit needs a whole number from 1 to 1000: ${rl}`;
+  return undefined;
 }

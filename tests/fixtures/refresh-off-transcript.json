@@ -1,0 +1,106 @@
+[
+ [
+  "client-forwarded",
+  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}"
+ ],
+ [
+  "server",
+  "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fake\"},\"instructions\":\"Results of this server's tools may arrive as JDogo: the same data as the JSON, written as a compact table. Such a result begins with a sentence that explains how to read it. It holds every value of the original, so calling the tool again returns the same data: read the table, do not fetch it again. When that sentence says the rows are one part of a larger result, the rows before or after them are in the other parts. A result is several times shorter than the same data as JSON, so a file that looks large by its size or its first lines often fits in one result: ask for the whole result first, and for parts only when the whole is refused. Large tables may arrive as a JDogo handle (ctx_*). Call `jdogo_ctx` with op=query|lookup|slice|diff|describe|snapshot|release (prefer diff over snapshot to inspect changes). Repeated calls may return a compact Delta Sync (UNCHANGED or +added/~changed/-removed patch); use `jdogo_ctx` op=diff to compare versions.\"}}"
+ ],
+ [
+  "client-forwarded",
+  "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+ ],
+ [
+  "server",
+  "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"pods\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"note\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"jdogo_ctx\",\"description\":\"Deterministic operations on a JDogo handle (ctx_*): query (count, count distinct(col), sum, avg, min, max, median, group by, where), lookup (exact field match), slice (paged rows), diff (exact changes between versions; prefer diff over snapshot), describe, snapshot (full recovery), release.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"query\",\"lookup\",\"slice\",\"diff\",\"describe\",\"snapshot\",\"release\"]},\"handle\":{\"type\":\"string\"},\"expr\":{\"type\":\"string\",\"description\":\"For query: e.g. 'count distinct(region)', 'sum(amount) where status = \\\"paid\\\"', 'top 5 group by region with sum(amount)'.\"},\"field\":{\"type\":\"string\",\"description\":\"For lookup: field or dot path.\"},\"value\":{\"description\":\"For lookup: exact match value.\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"version\":{\"type\":\"integer\",\"minimum\":1},\"fromVersion\":{\"type\":\"integer\",\"minimum\":1},\"toVersion\":{\"type\":\"integer\",\"minimum\":1},\"format\":{\"type\":\"string\",\"enum\":[\"jdogo\",\"json\"]},\"maxRows\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2000}},\"required\":[\"op\",\"handle\"]}}]}}"
+ ],
+ [
+  "client-forwarded",
+  "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"pods\",\"arguments\":{\"ns\":\"all\"}}}"
+ ],
+ [
+  "server",
+  "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"JDogo Lazy Context Handle: ctx_0000000000000001 (jcp/1.0 v1 tool=pods rows=30 key=id)\\nSchema: id:str,ns:str,phase:str,restarts:num\\nSample(1/30): @id,ns,phase,restarts\\np0,dev,CrashLoop,0\\nUse `jdogo_ctx` (handle=\\\"ctx_0000000000000001\\\", op=query|lookup|slice|diff|describe|snapshot|release).\",\"_meta\":{\"jdogo\":{\"jsonTokens\":544,\"jdogoTokens\":104,\"instructionTokens\":0,\"savedTokens\":440,\"tokenizer\":\"o200k_base\",\"route\":\"lazy_handle\",\"handle\":\"ctx_0000000000000001\"}}}]}}"
+ ],
+ [
+  "client-forwarded",
+  "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"pods\",\"arguments\":{\"ns\":\"all\"}}}"
+ ],
+ [
+  "server",
+  "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"JDogo Delta Sync [UNCHANGED]: ctx_0000000000000001 (v1 tool=pods rows=30) — identical to prior response.\",\"_meta\":{\"jdogo\":{\"jsonTokens\":544,\"jdogoTokens\":32,\"instructionTokens\":0,\"savedTokens\":512,\"tokenizer\":\"o200k_base\",\"route\":\"delta_unchanged\",\"handle\":\"ctx_0000000000000001\"}}}]}}"
+ ],
+ [
+  "client-forwarded",
+  "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"pods\",\"arguments\":{\"ns\":\"all\"}}}"
+ ],
+ [
+  "server",
+  "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"JDogo Delta Sync [PATCH]: ctx_0000000000000001 (v1->v2 key=id rows=30 +0 added, ~3 changed, -0 removed)\\n~@id,phase=CrashLoop\\np2\\np3\\np4\",\"_meta\":{\"jdogo\":{\"jsonTokens\":547,\"jdogoTokens\":55,\"instructionTokens\":0,\"savedTokens\":492,\"tokenizer\":\"o200k_base\",\"route\":\"delta_patch\",\"handle\":\"ctx_0000000000000001\"}}}]}}"
+ ],
+ [
+  "client-answered",
+  "{\"jsonrpc\":\"2.0\",\"id\":13,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"handle\\\":\\\"ctx_0000000000000001\\\",\\\"version\\\":2,\\\"expr\\\":\\\"count where phase = \\\\\\\"CrashLoop\\\\\\\"\\\",\\\"value\\\":5,\\\"matched_rows\\\":5,\\\"total_rows\\\":30,\\\"complete\\\":true,\\\"verified\\\":\\\"passed\\\",\\\"row_refs\\\":[\\\"p0\\\",\\\"p1\\\",\\\"p2\\\",\\\"p3\\\",\\\"p4\\\"],\\\"row_refs_total\\\":5}\"}]}}"
+ ],
+ [
+  "client-answered",
+  "{\"jsonrpc\":\"2.0\",\"id\":14,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"handle\\\":\\\"ctx_0000000000000001\\\",\\\"version\\\":2,\\\"expr\\\":\\\"top 1 group by ns with count\\\",\\\"value\\\":[\\\"dev\\\",\\\"prod\\\"],\\\"leaders\\\":[],\\\"tied\\\":true,\\\"tied_at_position\\\":1,\\\"cutoff_score\\\":15,\\\"tied_at_cutoff\\\":[\\\"dev\\\",\\\"prod\\\"],\\\"tied_at_cutoff_count\\\":2,\\\"groups\\\":[{\\\"group\\\":\\\"dev\\\",\\\"score\\\":15},{\\\"group\\\":\\\"prod\\\",\\\"score\\\":15}],\\\"total_rows\\\":30,\\\"verified\\\":\\\"not checked: group-by-tie\\\"}\"}]}}"
+ ],
+ [
+  "client-answered",
+  "{\"jsonrpc\":\"2.0\",\"id\":15,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"handle\\\":\\\"ctx_0000000000000001\\\",\\\"version\\\":2,\\\"expr\\\":\\\"avg(restarts) where ns = \\\\\\\"prod\\\\\\\"\\\",\\\"value\\\":2,\\\"matched_rows\\\":15,\\\"total_rows\\\":30,\\\"complete\\\":true,\\\"verified\\\":\\\"passed\\\",\\\"row_refs\\\":[\\\"p1\\\",\\\"p3\\\",\\\"p5\\\",\\\"p7\\\",\\\"p9\\\",\\\"p11\\\",\\\"p13\\\",\\\"p15\\\",\\\"p17\\\",\\\"p19\\\",\\\"p21\\\",\\\"p23\\\",\\\"p25\\\",\\\"p27\\\",\\\"p29\\\"],\\\"row_refs_total\\\":15}\"}]}}"
+ ],
+ [
+  "client-answered",
+  "{\"jsonrpc\":\"2.0\",\"id\":16,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"jdogo_query error on ctx_0000000000000001 (v2): Parse error: Unexpected token IDENT after query at pos 6\"}],\"isError\":true}}"
+ ],
+ [
+  "client-answered",
+  "{\"jsonrpc\":\"2.0\",\"id\":17,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"handle\\\":\\\"ctx_0000000000000001\\\",\\\"version\\\":1,\\\"expr\\\":\\\"count\\\",\\\"value\\\":30,\\\"matched_rows\\\":30,\\\"total_rows\\\":30,\\\"complete\\\":true,\\\"verified\\\":\\\"passed\\\",\\\"row_refs\\\":[\\\"p0\\\",\\\"p1\\\",\\\"p2\\\",\\\"p3\\\",\\\"p4\\\",\\\"p5\\\",\\\"p6\\\",\\\"p7\\\",\\\"p8\\\",\\\"p9\\\",\\\"p10\\\",\\\"p11\\\",\\\"p12\\\",\\\"p13\\\",\\\"p14\\\",\\\"p15\\\",\\\"p16\\\",\\\"p17\\\",\\\"p18\\\",\\\"p19\\\"],\\\"row_refs_total\\\":30}\"}]}}"
+ ],
+ [
+  "client-answered",
+  "{\"jsonrpc\":\"2.0\",\"id\":18,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"handle\\\":\\\"ctx_0000000000000001\\\",\\\"version\\\":1,\\\"expr\\\":\\\"count\\\",\\\"value\\\":30,\\\"matched_rows\\\":30,\\\"total_rows\\\":30,\\\"complete\\\":true,\\\"verified\\\":\\\"passed\\\",\\\"row_refs\\\":[\\\"p0\\\",\\\"p1\\\",\\\"p2\\\",\\\"p3\\\",\\\"p4\\\",\\\"p5\\\",\\\"p6\\\",\\\"p7\\\",\\\"p8\\\",\\\"p9\\\",\\\"p10\\\",\\\"p11\\\",\\\"p12\\\",\\\"p13\\\",\\\"p14\\\",\\\"p15\\\",\\\"p16\\\",\\\"p17\\\",\\\"p18\\\",\\\"p19\\\"],\\\"row_refs_total\\\":30}\"}]}}"
+ ],
+ [
+  "client-answered",
+  "{\"jsonrpc\":\"2.0\",\"id\":19,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ctx_0000000000000001 (v2) lookup id=\\\"p3\\\": showing 1 of 1 match(es)\\n@id,ns,phase,restarts\\np3,prod,CrashLoop,1\"}]}}"
+ ],
+ [
+  "client-answered",
+  "{\"jsonrpc\":\"2.0\",\"id\":20,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ctx_0000000000000001 (v2) slice: rows 1..3 of 30 (next offset: 3)\\n@id,ns,phase=CrashLoop,restarts\\np0,dev,0\\np1,prod,2\\np2,dev,4\"}]}}"
+ ],
+ [
+  "client-answered",
+  "{\"jsonrpc\":\"2.0\",\"id\":21,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"protocol\\\":\\\"jcp/1.0\\\",\\\"handle\\\":\\\"ctx_0000000000000001\\\",\\\"tool\\\":\\\"pods\\\",\\\"version\\\":2,\\\"availableVersions\\\":[1,2],\\\"recordCount\\\":30,\\\"idField\\\":\\\"id\\\",\\\"wrapperKey\\\":null,\\\"fields\\\":[\\\"id\\\",\\\"ns\\\",\\\"phase\\\",\\\"restarts\\\"],\\\"fingerprint\\\":\\\"bd985f4530d06527\\\",\\\"jsonTokens\\\":547,\\\"ttlSeconds\\\":1800,\\\"capabilities\\\":[\\\"describe\\\",\\\"query\\\",\\\"slice\\\",\\\"lookup\\\",\\\"snapshot\\\",\\\"diff\\\",\\\"release\\\"],\\\"schema\\\":\\\"Table: 30 rows\\\\nColumns:\\\\n- id (string): [\\\\\\\"p0\\\\\\\", \\\\\\\"p1\\\\\\\", \\\\\\\"p10\\\\\\\", \\\\\\\"p11\\\\\\\", \\\\\\\"p12\\\\\\\", \\\\\\\"p13\\\\\\\", \\\\\\\"p14\\\\\\\", \\\\\\\"p15\\\\\\\", \\\\\\\"p16\\\\\\\", \\\\\\\"p17\\\\\\\", \\\\\\\"p18\\\\\\\", \\\\\\\"p19\\\\\\\", \\\\\\\"p2\\\\\\\", \\\\\\\"p20\\\\\\\", \\\\\\\"p21\\\\\\\", \\\\\\\"p22\\\\\\\", \\\\\\\"p23\\\\\\\", \\\\\\\"p24\\\\\\\", \\\\\\\"p25\\\\\\\", \\\\\\\"p26\\\\\\\", \\\\\\\"p27\\\\\\\", \\\\\\\"p28\\\\\\\", \\\\\\\"p29\\\\\\\", \\\\\\\"p3\\\\\\\", \\\\\\\"p4\\\\\\\", \\\\\\\"p5\\\\\\\", \\\\\\\"p6\\\\\\\", \\\\\\\"p7\\\\\\\", \\\\\\\"p8\\\\\\\", \\\\\\\"p9\\\\\\\"]\\\\n- ns (string): [\\\\\\\"dev\\\\\\\", \\\\\\\"prod\\\\\\\"]\\\\n- phase (string): [\\\\\\\"CrashLoop\\\\\\\", \\\\\\\"Running\\\\\\\"]\\\\n- restarts (number): 0..4 [e.g. 0, 2, 4]\\\"}\"}]}}"
+ ],
+ [
+  "client-answered",
+  "{\"jsonrpc\":\"2.0\",\"id\":22,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"JDogo Delta Sync [PATCH]: ctx_0000000000000001 (v1->v2 key=id rows=30 +0 added, ~3 changed, -0 removed)\\n~@id,phase=CrashLoop\\np2\\np3\\np4\"}]}}"
+ ],
+ [
+  "client-answered",
+  "{\"jsonrpc\":\"2.0\",\"id\":23,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ctx_0000000000000001 snapshot (v1, 30 of 30 rows, format=json):\\n[{\\\"id\\\":\\\"p0\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"CrashLoop\\\",\\\"restarts\\\":0},{\\\"id\\\":\\\"p1\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"CrashLoop\\\",\\\"restarts\\\":2},{\\\"id\\\":\\\"p2\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":4},{\\\"id\\\":\\\"p3\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":1},{\\\"id\\\":\\\"p4\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":3},{\\\"id\\\":\\\"p5\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":0},{\\\"id\\\":\\\"p6\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":2},{\\\"id\\\":\\\"p7\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":4},{\\\"id\\\":\\\"p8\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":1},{\\\"id\\\":\\\"p9\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":3},{\\\"id\\\":\\\"p10\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":0},{\\\"id\\\":\\\"p11\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":2},{\\\"id\\\":\\\"p12\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":4},{\\\"id\\\":\\\"p13\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":1},{\\\"id\\\":\\\"p14\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":3},{\\\"id\\\":\\\"p15\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":0},{\\\"id\\\":\\\"p16\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":2},{\\\"id\\\":\\\"p17\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":4},{\\\"id\\\":\\\"p18\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":1},{\\\"id\\\":\\\"p19\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":3},{\\\"id\\\":\\\"p20\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":0},{\\\"id\\\":\\\"p21\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":2},{\\\"id\\\":\\\"p22\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":4},{\\\"id\\\":\\\"p23\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":1},{\\\"id\\\":\\\"p24\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":3},{\\\"id\\\":\\\"p25\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":0},{\\\"id\\\":\\\"p26\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":2},{\\\"id\\\":\\\"p27\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":4},{\\\"id\\\":\\\"p28\\\",\\\"ns\\\":\\\"dev\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":1},{\\\"id\\\":\\\"p29\\\",\\\"ns\\\":\\\"prod\\\",\\\"phase\\\":\\\"Running\\\",\\\"restarts\\\":3}]\"}]}}"
+ ],
+ [
+  "client-forwarded",
+  "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"note\",\"arguments\":{}}}"
+ ],
+ [
+  "server",
+  "{\"jsonrpc\":\"2.0\",\"id\":24,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"plain text, not a table\"}]}}"
+ ],
+ [
+  "client-forwarded",
+  "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{\"name\":\"pods\",\"arguments\":{\"ns\":\"x\"}}}"
+ ],
+ [
+  "server",
+  "{\"jsonrpc\":\"2.0\",\"id\":25,\"error\":{\"code\":-32000,\"message\":\"boom\"}}"
+ ],
+ [
+  "server",
+  "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}"
+ ]
+]

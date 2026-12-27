@@ -11,7 +11,7 @@ import {
   VIRTUAL_TOOLS, VIRTUAL_TOOLS_REFRESH, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows,
   formatDeltaSync, formatLazyHandle, sha256, VirtualToolResult,
 } from "./context";
-import { FreshnessStatus, cardFreshnessLine, freshnessBlock, observedAt, withFreshness } from "./freshness";
+import { FreshnessStatus, RefreshEvent, RefreshVerdict, cardFreshnessLine, freshnessBlock, observedAt, refreshVerdict, verdictReason, withFreshness } from "./freshness";
 import { CallEvent, Recorder, verificationOf } from "./record";
 
 export const DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
@@ -74,6 +74,11 @@ export interface ProxyConfig {
   refreshPolicy?: Map<string, number>;
   /** Refreshes per tool per minute while a refresh policy is set (default 6); more are answered from the snapshot. */
   refreshRateLimit?: number;
+  /**
+   * 4.4: tools in refreshTools the operator has checked only read data. Required for every refreshed tool, whatever
+   * the server declares; a tool the server declares as writing or destructive is never refreshed, listed here or not.
+   */
+  refreshReadOnly?: Set<string>;
 }
 
 export const DEFAULT_REFRESH_RATE_LIMIT = 6;
@@ -99,6 +104,10 @@ interface PendingRefresh {
   tool: string;
   argsKey: string;
   started: number; // timer clock
+  /** 4.4 event log: what started this refresh. */
+  trigger: RefreshTrigger;
+  rule?: string;
+  previousVersion?: number;
 }
 
 /**
@@ -159,6 +168,8 @@ export class ProxyState {
   readonly refreshes = new Map<string, PendingRefresh>();
   /** Refresh calls that timed out: their late replies update the store but are not sent to the client (at most 256). */
   readonly lateRefreshIds = new Set<string>();
+  /** 4.4: what each timed-out refresh was, so its late reply is logged (same bound as lateRefreshIds). */
+  readonly lateRefreshes = new Map<string, PendingRefresh>();
   readonly refreshStats = { requested: 0, refreshed: 0, failed: 0, timedOut: 0, notAllowed: 0 };
   /** D3 counters, only reported while a refresh policy is set. */
   readonly policyStats = {
@@ -166,6 +177,14 @@ export class ProxyState {
   };
   /** Per tool, when each recent refresh was sent (freshness clock), for the rate limit. */
   readonly refreshTimes = new Map<string, number[]>();
+  /** 4.4: per listed refresh tool, what the server's current tools/list says about it (absent: not listed yet). */
+  readonly refreshVerdicts = new Map<string, RefreshVerdict>();
+  /** 4.4: refresh decisions, metadata only (the last 1,024; older ones are counted in refreshEventsDropped). */
+  readonly refreshEvents: RefreshEvent[] = [];
+  refreshEventsDropped = 0;
+  /** Where operator warnings go (stderr in the CLI). */
+  warn: (s: string) => void = (s) => process.stderr.write(s);
+  private readonly warned = new Set<string>();
   private refreshSeq = 0;
   private readonly refreshNonce = Math.random().toString(36).slice(2, 10);
 
@@ -177,9 +196,56 @@ export class ProxyState {
     return !!this.config.freshnessInfo || (this.config.refreshTools?.size ?? 0) > 0;
   }
 
-  /** Whether the proxy may call this handle's source again: the operator named the tool and its arguments are known. */
+  /**
+   * Whether the proxy may call this handle's source again: the operator named the tool, the server's current tool
+   * list offers it and does not declare it as writing, and its arguments are known in this session.
+   */
   refreshable(tool: string, argsKey: string): boolean {
-    return !!this.config.refreshTools?.has(tool) && this.callArgs.has(`${tool}\0${argsKey}`);
+    return this.refreshAllowed(tool) && this.callArgs.has(`${tool}\0${argsKey}`);
+  }
+
+  /** 4.4 read-only gate: listed by the operator, and the server's current tools/list gives no reason to refuse it. */
+  refreshAllowed(tool: string): boolean {
+    return !!this.config.refreshTools?.has(tool) && this.refreshVerdicts.get(tool) === "allowed";
+  }
+
+  /** Why refreshAllowed is false for a listed tool. */
+  refreshRefusal(tool: string): string {
+    if (!this.config.refreshTools?.has(tool)) return `the proxy may not call ${tool || "this tool"} again`;
+    return verdictReason(tool, this.refreshVerdicts.get(tool));
+  }
+
+  /** Reads the server's tools/list page: each listed refresh tool gets a verdict from its annotations. */
+  noteToolList(tools: Array<{ name?: unknown; annotations?: unknown }>): void {
+    const listed = this.config.refreshTools;
+    if (!listed || listed.size === 0) return;
+    for (const t of tools) {
+      if (typeof t?.name !== "string" || !listed.has(t.name)) continue;
+      const v = refreshVerdict(t.annotations, !!this.config.refreshReadOnly?.has(t.name));
+      this.refreshVerdicts.set(t.name, v);
+      if (v !== "allowed") this.warnOnce(`verdict:${t.name}:${v}`, `jdogo-mcp-proxy: refresh of ${verdictReason(t.name, v)}.\n`);
+    }
+  }
+
+  /** The server's tools changed, or a new session began: no tool is refreshed until the server lists it again. */
+  resetRefreshVerdicts(why: string): void {
+    if (this.refreshVerdicts.size === 0) return;
+    this.refreshVerdicts.clear();
+    this.warnOnce(`reset:${why}`, `jdogo-mcp-proxy: ${why}; automatic refresh waits for the server's new tool list.\n`);
+  }
+
+  warnOnce(key: string, text: string): void {
+    if (this.warned.has(key)) return;
+    this.warned.add(key);
+    try { this.warn(text); } catch { /* never affects the session */ }
+  }
+
+  /** Keeps a refresh event and writes it to the usage record when --record is on. */
+  emitRefresh(ev: Omit<RefreshEvent, "event">): void {
+    const e: RefreshEvent = { event: "refresh", ...ev };
+    this.refreshEvents.push(e);
+    if (this.refreshEvents.length > 1024) { this.refreshEvents.shift(); this.refreshEventsDropped++; }
+    if (this.recorder) this.recorder.write({ t: "refresh", ...e });
   }
 
   get policyEnabled(): boolean {
@@ -352,6 +418,10 @@ export function trackClientLine(st: ProxyState, line: string): void {
   if (method === "initialize") {
     const init = idKey(get(node, "id"));
     if (init !== null && st.initIds.size < 8) st.initIds.add(init);
+    // 4.4: a stdio proxy has one client, so a new initialize is that client reconnecting (CLIs that run one process
+    // per turn do this every turn). The calls it may repeat are kept, but no automatic refresh happens until the
+    // server's tool list has been checked again (read-only rule, write and destructive declarations).
+    st.resetRefreshVerdicts("a new MCP session began");
     return;
   }
   if (method === "tools/list" && st.adaptiveEnabled) {
@@ -431,6 +501,20 @@ function answerWithFreshness(
   const run = answerArgs(args, latest);
   const res = executeVirtualTool(st.context, name, run, st.config.mode);
   const handle = typeof run.handle === "string" ? run.handle.trim() : "";
+  if (res.isError && (status === "refreshed" || status === "refresh_failed")) {
+    // 4.4 (H3): the call failed, but a refresh happened (or was tried) first: say so, so nobody has to infer it.
+    const entry = st.context.get(handle);
+    if (entry) {
+      const block = freshnessBlock(entry, entry.version, status, st.clock(), st.refreshable(entry.tool, entry.argsKey), reason, st.policyEnabled);
+      if (block) {
+        const trig = typeof extra.trigger === "string" ? `, trigger ${extra.trigger}` : "";
+        const line = status === "refreshed"
+          ? `Freshness: refreshed, v${block.version} of ${block.source} observed ${block.observed_at}${trig}. The call below failed on the refreshed data.`
+          : `Freshness: refresh_failed (${reason ?? "unknown reason"})${trig}; v${block.version} of ${block.source} observed ${block.observed_at} was used. The call below failed.`;
+        return { ...res, text: `${line}\n${res.text}` };
+      }
+    }
+  }
   if (res.isError) {
     const tool = st.handleTools.get(handle);
     if (tool && /not found or expired/.test(res.text)) {
@@ -450,8 +534,39 @@ function answerWithFreshness(
   return withFreshness(res, block, extra);
 }
 
+/**
+ * 4.4 (H1): a call that names an older version and also asks for current data contradicts itself. Before, the
+ * version was dropped and the answer was the current data, labelled refreshed; now the agent is asked to choose.
+ */
+export const CONFLICTING_FRESHNESS_REQUEST = "CONFLICTING_FRESHNESS_REQUEST";
+
+function conflictingFreshness(name: string, args: Record<string, unknown>): VirtualToolResult | undefined {
+  const mode = args.freshness;
+  if (mode !== "latest" && mode !== "max_age") return undefined;
+  const op = opOf(name, args);
+  if (!historicalAsk(op, args)) return undefined;
+  const field = op === "diff" ? "toVersion" : "version";
+  const v = op === "diff" ? args.toVersion : args.version;
+  return {
+    isError: true,
+    text: `jdogo_ctx error ${CONFLICTING_FRESHNESS_REQUEST}: ${field} ${JSON.stringify(v)} asks for a past snapshot and freshness "${String(mode)}" asks for current data. `
+      + `Send one of them: omit "${field}" for current data, or omit "freshness" to read that version.`,
+  };
+}
+
+/** Errors no data can fix: a parse error or a missing parameter. "Unknown column" is not one: new data may add it. */
+const INPUT_ERROR = /^(Missing required parameter|Unknown JDogo virtual tool)|^jdogo_query error on \S+ \(v\d+\): Parse error/;
+
+/** 4.4 (H2): runs the call on the retained data first; an input error is returned without contacting the source. */
+function invalidBeforeRefresh(st: ProxyState, name: string, args: Record<string, unknown>): VirtualToolResult | undefined {
+  const op = opOf(name, args);
+  if (op !== "query" && op !== "lookup") return undefined;
+  const res = executeVirtualTool(st.context, name, answerArgs(args, true), st.config.mode);
+  return res.isError && INPUT_ERROR.test(res.text) ? res : undefined;
+}
+
 type RefreshPlan =
-  | { refresh: true; tool: string; argsKey: string; handle: string; pagedArgs?: string; trigger: RefreshTrigger }
+  | { refresh: true; tool: string; argsKey: string; handle: string; pagedArgs?: string; trigger: RefreshTrigger; rule?: string }
   | { refresh: false; reason?: string; required?: boolean };
 
 /**
@@ -465,6 +580,9 @@ function refreshPlan(st: ProxyState, name: string, args: Record<string, unknown>
   const explicit = mode === "latest" || mode === "max_age";
   const handle = typeof args.handle === "string" ? args.handle.trim() : "";
   const entry = handle ? st.context.get(handle) : undefined;
+  const now = st.clock();
+  // An observation dated after now means the clock went back: the age is unknown, so it is treated as too old.
+  const youngerThan = (at: number | undefined, ms: number) => at !== undefined && at <= now && now - at <= ms;
   if (!explicit) {
     const maxAge = entry && st.config.refreshPolicy?.get(entry.tool);
     if (!entry || maxAge === undefined || !st.config.refreshTools?.has(entry.tool)) return { refresh: false };
@@ -473,37 +591,54 @@ function refreshPlan(st: ProxyState, name: string, args: Record<string, unknown>
       return { refresh: false };
     }
     if (mode === "snapshot" || !POLICY_OPS.has(op)) return { refresh: false };
-    const at = observedAt(entry, entry.version);
-    if (at !== undefined && st.clock() - at <= maxAge) return { refresh: false };
+    if (youngerThan(observedAt(entry, entry.version), maxAge)) return { refresh: false };
+    const trigger: RefreshTrigger = op === "describe" ? "schema" : "policy";
+    const base = { tool: entry.tool, handle: entry.handle, trigger, rule: `max_age:${Math.round(maxAge / 1000)}s`, previousVersion: entry.version };
+    if (!st.refreshAllowed(entry.tool)) {
+      st.refreshStats.notAllowed++;
+      const reason = st.refreshRefusal(entry.tool);
+      st.emitRefresh({ ...base, status: "rejected", reason });
+      return { refresh: false, reason, required: true };
+    }
     if (!st.callArgs.has(`${entry.tool}\0${entry.argsKey}`)) {
       st.refreshStats.notAllowed++;
-      return { refresh: false, reason: "the original call is not known in this session", required: true };
+      const reason = "the original call is not known in this session";
+      st.emitRefresh({ ...base, status: "rejected", reason });
+      return { refresh: false, reason, required: true };
     }
     if (!pendingFor(st, entry.tool, entry.argsKey) && !withinRateLimit(st, entry.tool)) {
       st.policyStats.rateLimited++;
-      return { refresh: false, reason: `rate limit of ${st.config.refreshRateLimit ?? DEFAULT_REFRESH_RATE_LIMIT} refreshes per minute for ${entry.tool} reached`, required: true };
+      const reason = `rate limit of ${st.config.refreshRateLimit ?? DEFAULT_REFRESH_RATE_LIMIT} refreshes per minute for ${entry.tool} reached`;
+      st.emitRefresh({ ...base, status: "rate_limited", reason });
+      return { refresh: false, reason, required: true };
     }
-    return { refresh: true, tool: entry.tool, argsKey: entry.argsKey, handle: entry.handle, pagedArgs: entry.pagedArgs, trigger: op === "describe" ? "schema" : "policy" };
+    return { refresh: true, tool: entry.tool, argsKey: entry.argsKey, handle: entry.handle, pagedArgs: entry.pagedArgs, trigger, rule: base.rule };
   }
   if (!REFRESH_OPS.has(op)) return { refresh: false };
   if (!entry) return { refresh: false };
-  if (!st.config.refreshTools?.has(entry.tool)) {
+  const base = { tool: entry.tool, handle: entry.handle, trigger: "agent" as const, previousVersion: entry.version };
+  if (!st.refreshAllowed(entry.tool)) {
     st.refreshStats.notAllowed++;
-    return { refresh: false, reason: `the proxy may not call ${entry.tool || "this tool"} again` };
+    const reason = st.refreshRefusal(entry.tool);
+    if (st.config.refreshTools?.has(entry.tool)) st.emitRefresh({ ...base, status: "rejected", reason });
+    return { refresh: false, reason };
   }
   if (!st.callArgs.has(`${entry.tool}\0${entry.argsKey}`)) {
     st.refreshStats.notAllowed++;
-    return { refresh: false, reason: "the original call is not known in this session" };
+    const reason = "the original call is not known in this session";
+    st.emitRefresh({ ...base, status: "rejected", reason });
+    return { refresh: false, reason };
   }
   if (mode === "max_age") {
     const max = typeof args.max_age_seconds === "number" && args.max_age_seconds >= 0 ? args.max_age_seconds : undefined;
     if (max === undefined) return { refresh: false, reason: "max_age needs max_age_seconds" };
-    const at = observedAt(entry, entry.version);
-    if (at !== undefined && st.clock() - at <= max * 1000) return { refresh: false, reason: `observed within ${max} s; not checked again` };
+    if (youngerThan(observedAt(entry, entry.version), max * 1000)) return { refresh: false, reason: `observed within ${max} s; not checked again` };
   }
   if (st.policyEnabled && !pendingFor(st, entry.tool, entry.argsKey) && !withinRateLimit(st, entry.tool)) {
     st.policyStats.rateLimited++;
-    return { refresh: false, reason: `rate limit of ${st.config.refreshRateLimit ?? DEFAULT_REFRESH_RATE_LIMIT} refreshes per minute for ${entry.tool} reached` };
+    const reason = `rate limit of ${st.config.refreshRateLimit ?? DEFAULT_REFRESH_RATE_LIMIT} refreshes per minute for ${entry.tool} reached`;
+    st.emitRefresh({ ...base, status: "rate_limited", reason });
+    return { refresh: false, reason };
   }
   return { refresh: true, tool: entry.tool, argsKey: entry.argsKey, handle: entry.handle, pagedArgs: entry.pagedArgs, trigger: "agent" };
 }
@@ -555,31 +690,46 @@ export function routeClientLine(st: ProxyState, line: string, allowUpstream = tr
   st.routes.virtualToolCalls++;
   let res: VirtualToolResult;
   if (st.freshnessEnabled) {
-    const plan = refreshPlan(st, name, args);
-    if (plan.refresh && allowUpstream) {
-      const waiter: RefreshWaiter = { clientId: parsed.id ?? null, jsonrpc, name, args, trigger: plan.trigger };
-      if (st.policyEnabled) {
-        st.policyStats[plan.trigger]++;
-        for (const rf of st.refreshes.values()) { // one call per source and arguments: later asks wait for it
-          if (rf.tool === plan.tool && rf.argsKey === plan.argsKey) {
-            rf.waiters.push(waiter);
-            st.policyStats.deduplicated++;
-            return { absorbed: true };
+    const conflict = conflictingFreshness(name, args);
+    if (conflict) res = conflict;
+    else {
+      const plan = refreshPlan(st, name, args);
+      const invalid = plan.refresh && allowUpstream ? invalidBeforeRefresh(st, name, args) : undefined;
+      if (plan.refresh && allowUpstream && invalid) {
+        // 4.4 (H2): a call that cannot run on any data is answered now; the source is not contacted for it.
+        st.emitRefresh({ tool: plan.tool, handle: plan.handle, trigger: plan.trigger, ...(plan.rule ? { rule: plan.rule } : {}), status: "invalid_query", reason: invalid.text.slice(0, 200) });
+        res = { ...invalid, text: `${invalid.text}\nNo refresh was made: the call is not valid on any data, so ${plan.tool} was not called again.` };
+      } else if (plan.refresh && allowUpstream) {
+        const waiter: RefreshWaiter = { clientId: parsed.id ?? null, jsonrpc, name, args, trigger: plan.trigger };
+        if (st.policyEnabled) {
+          st.policyStats[plan.trigger]++;
+          for (const rf of st.refreshes.values()) { // one call per source and arguments: later asks wait for it
+            if (rf.tool === plan.tool && rf.argsKey === plan.argsKey) {
+              rf.waiters.push(waiter);
+              st.policyStats.deduplicated++;
+              st.emitRefresh({ tool: plan.tool, handle: plan.handle, trigger: plan.trigger, ...(plan.rule ? { rule: plan.rule } : {}), status: "joined" });
+              return { absorbed: true };
+            }
           }
         }
+        const id = st.nextRefreshId();
+        const key = "s:" + id; // the form idKey gives the server's reply id
+        const prevVersion = st.context.get(plan.handle)?.version;
+        st.refreshes.set(key, {
+          waiters: [waiter], handle: plan.handle, tool: plan.tool, argsKey: plan.argsKey, started: st.timerClock(),
+          trigger: plan.trigger, rule: plan.rule, previousVersion: prevVersion,
+        });
+        st.addPending(key, plan.tool, plan.argsKey, plan.pagedArgs);
+        st.refreshStats.requested++;
+        const argText = st.callArgs.get(`${plan.tool}\0${plan.argsKey}`) ?? "";
+        const upstream = `{"jsonrpc":"2.0","id":${JSON.stringify(id)},"method":"tools/call","params":{"name":${JSON.stringify(plan.tool)}`
+          + (argText ? `,"arguments":${argText}` : "") + "}}";
+        return { upstream };
+      } else {
+        const why = plan.refresh ? "this caller cannot refresh" : plan.reason;
+        res = answerWithFreshness(st, name, args, why, !plan.refresh && plan.required ? "refresh_failed" : undefined);
       }
-      const id = st.nextRefreshId();
-      const key = "s:" + id; // the form idKey gives the server's reply id
-      st.refreshes.set(key, { waiters: [waiter], handle: plan.handle, tool: plan.tool, argsKey: plan.argsKey, started: st.timerClock() });
-      st.addPending(key, plan.tool, plan.argsKey, plan.pagedArgs);
-      st.refreshStats.requested++;
-      const argText = st.callArgs.get(`${plan.tool}\0${plan.argsKey}`) ?? "";
-      const upstream = `{"jsonrpc":"2.0","id":${JSON.stringify(id)},"method":"tools/call","params":{"name":${JSON.stringify(plan.tool)}`
-        + (argText ? `,"arguments":${argText}` : "") + "}}";
-      return { upstream };
     }
-    const why = plan.refresh ? "this caller cannot refresh" : plan.reason;
-    res = answerWithFreshness(st, name, args, why, !plan.refresh && plan.required ? "refresh_failed" : undefined);
   } else {
     res = executeVirtualTool(st.context, name, args, st.config.mode);
   }
@@ -604,6 +754,15 @@ export function routeClientLine(st: ProxyState, line: string, allowUpstream = tr
  */
 export function interceptClientLine(st: ProxyState, line: string): string | null {
   return routeClientLine(st, line, false)?.reply ?? null;
+}
+
+/** 4.4: the server says its tools changed; their annotations may have too, so refresh waits for the new list. */
+function noteServerNotification(st: ProxyState, line: string): void {
+  if (st.refreshVerdicts.size === 0 || !line.includes("notifications/tools/list_changed")) return;
+  try {
+    const o = JSON.parse(line) as { method?: unknown };
+    if (o && o.method === "notifications/tools/list_changed") st.resetRefreshVerdicts("the server's tool list changed");
+  } catch { /* not a message */ }
 }
 
 /** Why a refresh reply is not usable data: a JSON-RPC error or a tool error. */
@@ -635,13 +794,26 @@ function responseIdOf(line: string): string | null {
  * instead. null: send nothing (the reply to a refresh that already timed out).
  */
 export function routeServerLine(st: ProxyState, line: string): string | null {
+  noteServerNotification(st, line);
   if (st.refreshes.size === 0 && st.lateRefreshIds.size === 0) return rewriteServerLine(st, line);
   const id = responseIdOf(line);
   if (id === null) return rewriteServerLine(st, line);
   const rf = st.refreshes.get(id);
   if (!rf) {
+    const late = st.lateRefreshes.get(id);
     if (st.lateRefreshIds.delete(id)) {
+      const prevV = late ? st.context.getByCall(late.tool, late.argsKey)?.version : undefined;
       rewriteServerLine(st, line); // the store still learns the newer data
+      if (late) {
+        st.lateRefreshes.delete(id);
+        const now = st.context.getByCall(late.tool, late.argsKey);
+        const failure = refreshFailure(line);
+        st.emitRefresh({
+          tool: late.tool, handle: now?.handle ?? late.handle, trigger: late.trigger, ...(late.rule ? { rule: late.rule } : {}),
+          status: "late", previousVersion: prevV, ...(now && !failure ? { newVersion: now.version, changed: now.version !== prevV } : {}),
+          durationMs: st.timerClock() - late.started, replyChars: line.length, ...(failure ? { reason: failure } : {}),
+        });
+      }
       return null;
     }
     return rewriteServerLine(st, line);
@@ -662,6 +834,13 @@ export function routeServerLine(st: ProxyState, line: string): string | null {
   }
   if (failure || !ok) st.refreshStats.failed++;
   else st.refreshStats.refreshed++;
+  st.emitRefresh({
+    tool: rf.tool, handle: after?.handle ?? rf.handle, trigger: rf.trigger, ...(rf.rule ? { rule: rf.rule } : {}),
+    status: failure || !ok ? "failed" : "success", previousVersion: beforeVersion,
+    ...(ok ? { newVersion: after!.version, changed: !(after!.handle === rf.handle && after!.version === beforeVersion) } : {}),
+    durationMs: st.timerClock() - rf.started, replyChars: line.length, waiters: rf.waiters.length,
+    ...(failure ? { reason: failure } : !ok ? { reason: "the new result could not be read as a table" } : {}),
+  });
   const out: string[] = [];
   for (const w of rf.waiters) {
     let res: VirtualToolResult;
@@ -689,8 +868,18 @@ export function expireRefreshes(st: ProxyState): string[] {
     if (now - rf.started < limit) continue;
     st.refreshes.delete(id);
     st.lateRefreshIds.add(id);
-    if (st.lateRefreshIds.size > 256) st.lateRefreshIds.delete(st.lateRefreshIds.values().next().value as string);
+    st.lateRefreshes.set(id, rf);
+    if (st.lateRefreshIds.size > 256) {
+      const old = st.lateRefreshIds.values().next().value as string;
+      st.lateRefreshIds.delete(old);
+      st.lateRefreshes.delete(old);
+    }
     st.refreshStats.timedOut++;
+    st.emitRefresh({
+      tool: rf.tool, handle: rf.handle, trigger: rf.trigger, ...(rf.rule ? { rule: rf.rule } : {}), status: "timeout",
+      previousVersion: rf.previousVersion, durationMs: now - rf.started, waiters: rf.waiters.length,
+      reason: `no reply within ${Math.round(limit / 1000)} s`,
+    });
     for (const w of rf.waiters) {
       const trig = st.policyEnabled ? { trigger: w.trigger } : {};
       const res = answerWithFreshness(st, w.name, w.args, `no reply from ${rf.tool} within ${Math.round(limit / 1000)} s`, "refresh_failed", trig);
@@ -735,9 +924,10 @@ export function rewriteServerLine(st: ProxyState, line: string): string {
       if (!st.adaptiveEnabled || st.config.dryRun) return line;
       try {
         const obj = JSON.parse(line) as {
-          result?: { tools?: Array<{ name?: string; outputSchema?: unknown }>; nextCursor?: string };
+          result?: { tools?: Array<{ name?: string; outputSchema?: unknown; annotations?: unknown }>; nextCursor?: string };
         };
         if (obj?.result && Array.isArray(obj.result.tools)) {
+          st.noteToolList(obj.result.tools);
           const existing = new Set<string>();
           for (const t of obj.result.tools) {
             if (typeof t?.name === "string") {
@@ -1388,6 +1578,7 @@ const TOOLS_CALL = enc.encode("tools/call");
 const TOOLS_LIST = enc.encode("tools/list");
 const CANCELLED = enc.encode("notifications/cancelled");
 const INITIALIZE = enc.encode("initialize");
+const LIST_CHANGED = enc.encode("notifications/tools/list_changed");
 
 function contains(hay: Uint8Array, needle: Uint8Array): boolean {
   outer: for (let i = 0; i + needle.length <= hay.length; i++) {
@@ -1453,6 +1644,10 @@ export function routeClientMessage(st: ProxyState, message: Uint8Array): { toCli
 
 /** Byte-level routeServerLine: the bytes for the client, or null to send nothing. */
 export function routeServerMessage(st: ProxyState, message: Uint8Array): Uint8Array | null {
+  if (st.refreshVerdicts.size > 0 && contains(message, LIST_CHANGED)) {
+    const t = strictText(message, message.length - terminatorLength(message));
+    if (t !== null) noteServerNotification(st, t);
+  }
   if (st.refreshes.size === 0 && st.lateRefreshIds.size === 0) return rewriteServerMessage(st, message);
   const term = terminatorLength(message);
   const text = strictText(message, message.length - term);
