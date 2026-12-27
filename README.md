@@ -138,7 +138,8 @@ npx -y @jdogo/mcp-proxy --adaptive -- <your MCP server command>
   several as `columns` plus `rows`. You get 100 rows by default and at most 200 a call (`limit N`, `offset N`,
   `next_offset`), and the number of rows found is checked against the grammar's own count with the same filter.
 - **Delta sync:** when a tool is called again, the model gets `UNCHANGED` or a patch of added, changed and removed
-  rows, and earlier versions stay available to `diff`.
+  rows, and earlier versions stay available to `diff`. A change a patch cannot express exactly (a row losing a
+  property, or too many rows changed) gets a full result instead.
 - **`--context-dir`** keeps handles on disk (folder and files readable only by you; each proxy removes its own oldest
   handles past `--context-max-mb`, and any handle unused for 30 minutes). Handles belong to one session, and each proxy process starts a new one, so to use a handle
   again after a restart, give the same `--session-id` as well. Every client that uses that id can then read those
