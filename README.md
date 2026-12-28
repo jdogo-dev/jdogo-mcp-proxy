@@ -332,7 +332,7 @@ headers renamed.
 | `slice`, `snapshot` | Reads only the rows asked for |
 | `lookup` | One pass over the file, a run of rows at a time |
 | `describe` | From the index, no pass |
-| `query` | `count`, `sum`, `avg`, `min`, `max`, `count distinct` and `group by` one column (with `count`, `sum` or `avg`, `top`/`bottom`/`rank`/`having`), each with `where`, run in one pass over the file, 10,000 rows at a time, at any size: each part goes through the same evaluator and its independent recount, and the parts add up exactly. Other queries (`median`, `ratio`, group by several columns) run as in memory when the columns they name fit in half of `--max-memory-mb` and the file has at most 1,000,000 rows, and otherwise return an error naming the limit |
+| `query` | `count`, `sum`, `avg`, `min`, `max`, `count distinct` and `group by` one or more columns (with `count`, `sum` or `avg`, `top`/`bottom`/`rank`/`having`), each with `where`, run in one pass over the file, 10,000 rows at a time, at any size: each part goes through the same evaluator and its independent recount, and the parts add up exactly. Other queries (`median`, `ratio`) run as in memory when the columns they name fit in half of `--max-memory-mb` and the file has at most 1,000,000 rows, and otherwise return an error naming the limit |
 | `diff` | Not available: it needs two versions of every row in memory |
 
 Totals of parts are added as exact decimals, so a streamed `sum` or `avg` is the value one pass gives and is checked

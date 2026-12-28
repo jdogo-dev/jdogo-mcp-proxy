@@ -12,7 +12,7 @@ import { join } from "path";
 import { encode } from "jdogo";
 import { encodeVerbatim } from "jdogo/prompt";
 import { runCompute, verifyResult, schemaCard } from "jdogo/compute";
-import { GroupAccumulator, computeRows, groupSpec, pickGroups } from "./aggregate";
+import { GroupAccumulator, computeRows, groupSpec, pickGroups, tieAnswer } from "./aggregate";
 import { deriveArithmetic, Derivation } from "./arith";
 import { exactAggregate } from "./exact-aggregate";
 import { listRows, parseListing } from "./listing";
@@ -874,6 +874,74 @@ export function normalizeQueryExpr(raw: string): string {
  * Handles multi-column group-by expressions (e.g. `group by action, result with count where ...`)
  * by synthesizing a composite key `__jdogo_gb_key` and delegating filtering/aggregation to `runCompute`.
  */
+// ------------------------------------------------------------------ group by several columns (4.5A)
+
+const MULTI_GROUP = /^((?:rank\s+|(?:top|bottom)(?:\s+\d+)?\s+)?group\s+by\s+)([A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)+)(\s+with\s+.+)$/i;
+
+export interface MultiGroup {
+  /** The group columns, in the order written. */
+  cols: string[];
+  /** A column no row has, holding each row's group key. */
+  keyCol: string;
+  /** The query as a one-column group by over keyCol. */
+  expr: string;
+}
+
+/**
+ * `top 3 group by service, day with count where ...` as a one-column group by over a key column, so it gets the
+ * one-column path's answer, tie handling and independent check. Null when the query does not group by several columns.
+ */
+export function multiGroup(expr: string, taken: Iterable<string>): MultiGroup | null {
+  const m = MULTI_GROUP.exec(expr.trim());
+  if (!m) return null;
+  const cols = m[2].split(",").map((c) => c.trim());
+  if (new Set(cols).size !== cols.length) return null;
+  const used = new Set(taken);
+  let keyCol = "__jdogo_group";
+  for (let k = 2; used.has(keyCol); k++) keyCol = `__jdogo_group_${k}`;
+  return { cols, keyCol, expr: `${m[1]}${keyCol}${m[3]}` };
+}
+
+/** A row's group key: its group values as JSON, so 1 and "1", null and "null", and "a | b" stay apart. */
+export function groupKey(r: Record<string, unknown>, cols: string[]): string {
+  return JSON.stringify(cols.map((c) => {
+    const v = c.includes(".") ? getDotPath(r, c) : r[c];
+    return v === undefined ? null : v;
+  }));
+}
+
+/** An answer over the key column with each key turned back into its group values ({service, day}). */
+export function withGroupTuples(inner: VirtualToolResult, asked: string, mg: MultiGroup): VirtualToolResult {
+  let payload: Record<string, unknown>;
+  try { payload = JSON.parse(inner.text); } catch {
+    return { ...inner, text: inner.text.split(mg.keyCol).join(mg.cols.join(", ")) };
+  }
+  const tuple = (k: unknown): unknown => {
+    if (typeof k !== "string") return k;
+    let vals: unknown;
+    try { vals = JSON.parse(k); } catch { return k; }
+    if (!Array.isArray(vals) || vals.length !== mg.cols.length) return k;
+    return Object.fromEntries(mg.cols.map((c, i) => [c, vals[i]]));
+  };
+  const label = (k: unknown) => {
+    // JSON for every value, so "1" and 1 read differently: "payments" | "app/2026-12-24.jsonl", "x" | 1
+    try { return (JSON.parse(String(k)) as unknown[]).map((v) => JSON.stringify(v)).join(" | "); } catch { return String(k); }
+  };
+  const groupList = (xs: unknown) => Array.isArray(xs)
+    ? xs.map((g) => (g && typeof g === "object" && "group" in g ? { ...(g as object), group: tuple((g as { group: unknown }).group), key: label((g as { group: unknown }).group) } : tuple(g)))
+    : xs;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (k === "expr") { out.expr = asked; out.group_columns = mg.cols; continue; }
+    if (k === "value") out.value = Array.isArray(v) ? v.map(tuple) : tuple(v);
+    else if (k === "groups" || k === "leaders") out[k] = groupList(v);
+    else if (k === "tied_at_cutoff" || k === "tied_groups") out[k] = Array.isArray(v) ? v.map(tuple) : v;
+    else if (typeof v === "string") out[k] = v.split(mg.keyCol).join(mg.cols.join(", "));
+    else out[k] = v;
+  }
+  return { ...inner, text: JSON.stringify(out) };
+}
+
 function runMultiColumnGroupBy(
   expr: string,
   rows: Record<string, unknown>[],
@@ -999,6 +1067,10 @@ function resolveGroupByTie(
 const GROUP_CHECK_LIMIT = 1000;
 /** Groups listed in a group-by result. */
 const GROUPS_SHOWN = 10;
+/** Groups listed with their values: 10, or the N of `top N` up to 50 (an agent asking for 30 groups gets 30 values). */
+export function groupsShown(spec: { limit?: number }): number {
+  return Math.min(50, Math.max(GROUPS_SHOWN, spec.limit ?? 0));
+}
 
 /**
  * For a single-column group-by (`[top N | bottom N | rank] group by <col> with count|sum(x)|avg(x) [where <cond>]`),
@@ -1041,7 +1113,7 @@ function groupByDetails(
     const rank = runCompute(`rank group by ${spec.col} with ${spec.agg === "count" ? "count" : `${spec.agg}(${spec.aggCol})`}` + (spec.where ? ` where ${spec.where}` : ""), rows);
     if (!rank.ok || !Array.isArray(rank.value)) return null;
     const names = spec.order === "bottom" && !spec.rankAll ? [...(rank.value as unknown[])].reverse() : (rank.value as unknown[]);
-    const listed = names.slice(0, GROUPS_SHOWN);
+    const listed = names.slice(0, groupsShown(spec));
     const scored: Array<{ group: unknown; value: number }> = [];
     for (const g of listed) {
       const p = parts.get(g);
@@ -1063,7 +1135,7 @@ function groupByDetails(
     if ("error" in picked) verified = `mismatch: compute=${JSON.stringify(value)}, recount: ${picked.error}`;
     else if (JSON.stringify(picked.value) !== JSON.stringify(value)) verified = `mismatch: compute=${JSON.stringify(value)}, recount=${JSON.stringify(picked.value)}`;
   }
-  return { groups: ordered.slice(0, GROUPS_SHOWN).map((s) => ({ group: s.group, value: s.value })), total_groups: scores.length, verified };
+  return { groups: ordered.slice(0, groupsShown(spec)).map((s) => ({ group: s.group, value: s.value })), total_groups: scores.length, verified };
 }
 
 /**
@@ -1293,6 +1365,8 @@ export function executeVirtualTool(
 }
 
 const DERIVED_ARG = "__jdogo_derived";
+/** Set on the inner query of a multi-column group by, so it is not rewritten twice. */
+const MULTI_ARG = "__jdogo_multi";
 const DERIVED_COLS_ARG = "__jdogo_derived_columns";
 
 /** Labels a result computed over derived columns with the query as asked and how each column was made. */
@@ -1375,6 +1449,16 @@ export function queryRows(
     : {};
   let expr = rawExpr;
   let res = computeRows(expr, rows, { withRefs: true });
+  // group by several columns: a one-column group by over an exact key (checked, ties handled), keys mapped back
+  if (!res.ok && args[MULTI_ARG] !== true) {
+    const taken = new Set<string>();
+    for (const r of rows) for (const k in r) taken.add(k);
+    const mg = multiGroup(rawExpr, taken) ?? multiGroup(normalizeQueryExpr(rawExpr), taken);
+    if (mg) {
+      const keyed = rows.map((r) => ({ ...r, [mg.keyCol]: groupKey(r, mg.cols) }));
+      return withGroupTuples(queryRows(ctx, keyed, { ...args, expr: mg.expr, [MULTI_ARG]: true }), rawExpr, mg);
+    }
+  }
   // Arithmetic between columns (`errors / requests > 0.01`, `avg(price * qty)`) and comparisons between two columns
   // are not in jdogo/compute's grammar: run the query again over derived columns (see arith.ts).
   if (!res.ok && args[DERIVED_ARG] !== true) {
@@ -1412,6 +1496,24 @@ export function queryRows(
     }
   }
   if (!res.ok && res.error && /tie/i.test(res.error)) {
+    // exact scores for every group, then the same tie answer as a file read from disk
+    const spec = groupSpec(normalizeQueryExpr(expr));
+    if (spec && !spec.having && !spec.rankAll) {
+      const acc = new GroupAccumulator(spec, Infinity, GROUP_CHECK_LIMIT, true);
+      let scores: ReturnType<GroupAccumulator["scores"]> | null = null;
+      try { acc.add(rows, 0); scores = acc.scores(); } catch { scores = null; }
+      if (scores?.length) {
+        const reasons = incompleteReasons(ctx);
+        return {
+          text: JSON.stringify({
+            // the 4.3.1 shape (a frozen transcript pins it); `complete: false` only when rows are missing
+            handle, version: ctx.version, expr, ...tieAnswer(spec, scores), total_rows: rows.length,
+            ...(reasons.length ? { complete: false, incomplete: reasons.join("; ") } : {}), verified: "not checked: group-by-tie", ...partialFields,
+          }),
+          verified: false,
+        };
+      }
+    }
     const tie = resolveGroupByTie(normalizeQueryExpr(expr), res.error, rows);
     if (tie) {
       return {

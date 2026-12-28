@@ -450,6 +450,90 @@ try {
     assert.strictEqual(parseLensArgs(["--root", root]).queryTimeoutSeconds, 30);
   }
 
+  // ---- 13. group by several columns: checked, exact keys, ties, the same in memory and from disk ------------------------
+  {
+    // answers against counts made here from the generated rows
+    const key = (r) => `${r.service}|${r._file}`;
+    const counts = new Map();
+    for (const r of all) if (is5xx(r)) counts.set(key(r), (counts.get(key(r)) ?? 0) + 1);
+    const lenses = [["memory", new Lens(cfg)], ["disk", new Lens({ ...cfg, maxMemoryBytes: 200_000, streamUnions: true })]];
+    for (const [label, lens] of lenses) {
+      const h = handleOf(lens.call("lens_open", { path: "app/*.jsonl" }).text);
+      const a = ask(lens, h, "top 50 group by service, _file with count where status >= 500 and status <= 599");
+      assert.deepStrictEqual(a.group_columns, ["service", "_file"]);
+      assert.strictEqual(a.total_groups, counts.size, label);
+      assert.strictEqual(a.groups.length, Math.min(50, counts.size), `${label}: top 50 lists up to 50 groups`);
+      for (const g of a.groups) assert.strictEqual(g.value, counts.get(`${g.group.service}|${g.group._file}`), `${label} ${g.key}`);
+      const sorted = [...counts.values()].sort((x, y) => y - x);
+      const unique = sorted[0] !== sorted[1];
+      if (unique) {
+        assert.strictEqual(a.verified === "passed" || a.verified.startsWith("not checked: group-by-tie"), true, `${label}: ${a.verified}`);
+        const top = ask(lens, h, "top 1 group by service, _file with count where status >= 500 and status <= 599");
+        assert.strictEqual(top.verified, "passed", `${label}: ${top.verified}`);
+        assert.strictEqual(`${top.value.service}|${top.value._file}`, [...counts].sort((x, y) => y[1] - x[1])[0][0]);
+      }
+      // sum and avg by two columns
+      const sums = new Map();
+      for (const r of all) if (r.service === "payments") sums.set(r._file, (sums.get(r._file) ?? 0) + r.latency_ms);
+      const s2 = ask(lens, h, 'rank group by service, _file with sum(latency_ms) where service = "payments"');
+      assert.strictEqual(s2.groups.length, Math.min(10, sums.size));
+      for (const g of s2.groups) assert.strictEqual(g.value, sums.get(g.group._file), `${label} sum ${g.key}`);
+      assert.strictEqual(s2.verified, "passed", `${label}: ${s2.verified}`);
+    }
+
+    // exact keys: 1 and "1", null and "null", a value holding " | " are different groups; ties are reported
+    const kd = path.join(root, "keys");
+    fs.mkdirSync(kd);
+    fs.writeFileSync(path.join(kd, "a.jsonl"), [
+      { a: "x", b: 1, v: 2 }, { a: "x", b: "1", v: 3 }, { a: "x | 1", b: null, v: 5 }, { a: "x", b: 1, v: 4 },
+      { a: "y", v: 1 }, { a: "y", b: "null", v: 1 }, { a: "x", b: 1, v: 9, __jdogo_group: "mine" },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    for (const [label, conf] of [["memory", cfg], ["disk", { ...cfg, streamUnions: true }]]) {
+      const lens = new Lens(conf);
+      const h = handleOf(lens.call("lens_open", { path: "keys/*.jsonl" }).text);
+      let a = ask(lens, h, "rank group by a, b with count");
+      assert.strictEqual(a.total_groups, 5, `${label}: 5 groups (x|1, x|"1", "x | 1"|null, y|null, y|"null")`);
+      assert.deepStrictEqual(a.groups[0], { group: { a: "x", b: 1 }, value: 3, key: '"x" | 1' }, label);
+      assert.ok(a.groups.some((g) => g.key === '"x" | "1"' && g.value === 1), label);
+      assert.ok(a.groups.some((g) => g.key === '"y" | null' && g.value === 1) && a.groups.some((g) => g.key === '"y" | "null"' && g.value === 1), label);
+      assert.strictEqual(a.verified, "passed", `${label}: ${a.verified}`);
+      // a row's own __jdogo_group column is data, not the key
+      a = ask(lens, h, "count where __jdogo_group = \"mine\"");
+      assert.strictEqual(a.value, 1, label);
+      a = ask(lens, h, "rank group by a, b with count where __jdogo_group = \"mine\"");
+      assert.deepStrictEqual(a.groups, [{ group: { a: "x", b: 1 }, value: 1, key: '"x" | 1' }], `${label}: ${JSON.stringify(a).slice(0, 300)}`);
+      // four groups tie at 1 for second place: reported, never passed
+      a = ask(lens, h, "top 2 group by a, b with count");
+      assert.ok(a.tied && /^not checked: group-by-tie/.test(a.verified), `${label}: ${JSON.stringify(a).slice(0, 300)}`);
+      assert.deepStrictEqual(a.leaders?.[0]?.group ?? a.leaders?.[0], { a: "x", b: 1 }, label);
+      // bottom 2: the four groups with one row tie, nothing is ahead of them
+      a = ask(lens, h, "bottom 2 group by a, b with count");
+      assert.ok(a.tied && a.leaders.length === 0 && a.tied_at_cutoff_count === 4 && a.cutoff_score === 1, `${label}: ${JSON.stringify(a).slice(0, 300)}`);
+      assert.deepStrictEqual(a.tied_at_cutoff[0], { a: "x", b: "1" }, `${label}: tied groups in order of first appearance`);
+      // the sum of the top group
+      a = ask(lens, h, "top 1 group by a, b with sum(v)");
+      assert.deepStrictEqual(a.value, { a: "x", b: 1 }, label);
+      assert.strictEqual(a.groups[0].value, 15, label);
+      assert.strictEqual(a.verified, "passed", `${label}: ${a.verified}`);
+    }
+    // a tie over files with a folder left unsearched: the same tie answer, saying it is incomplete and why
+    fs.mkdirSync(path.join(kd, "d1", "d2", "d3"), { recursive: true });
+    fs.writeFileSync(path.join(kd, "d1", "d2", "d3", "far.jsonl"), JSON.stringify({ a: "far", b: 1, v: 1 }) + "\n");
+    const tieOf = (conf) => {
+      const lens = new Lens({ ...conf, discovery: { maxDepth: 2 } });
+      const h = handleOf(lens.call("lens_open", { path: "keys/**/*.jsonl" }).text);
+      const r = lens.call("jdogo_ctx", { op: "query", handle: h, expr: "top 2 group by a, b with count" });
+      const o = JSON.parse(r.text);
+      delete o.handle; delete o.streamed;
+      return o;
+    };
+    const tm = tieOf(cfg), td = tieOf({ ...cfg, streamUnions: true });
+    assert.ok(tm.tied && tm.complete === false && /not searched/.test(tm.incomplete), JSON.stringify(tm).slice(0, 400));
+    assert.deepStrictEqual(td, tm, "a tie: the same answer in memory and from disk");
+    assert.deepStrictEqual(tm.leaders, [{ group: { a: "x", b: 1 }, score: 3, key: '"x" | 1' }]);
+    assert.strictEqual(tm.tied_at_cutoff_count, 4);
+  }
+
   console.log("✓ lens over many files: one handle, exact answers, file and line on every row, limits, changed files");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

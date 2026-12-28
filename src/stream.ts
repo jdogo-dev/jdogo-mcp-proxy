@@ -4,9 +4,9 @@
 import { closeSync, fstatSync, openSync, readSync, statSync } from "fs";
 import { encode } from "jdogo";
 import { runCompute, verifyResult } from "jdogo/compute";
-import { DistinctAccumulator, ExactTotal, GroupAccumulator, GroupSpec, UngroupableError, groupSpec, parses, pickGroups } from "./aggregate";
+import { DistinctAccumulator, ExactTotal, GroupAccumulator, GroupSpec, UngroupableError, groupSpec, parses, pickGroups, tieAnswer } from "./aggregate";
 import { encodeVerbatim } from "jdogo/prompt";
-import { LONG_WHOLE_TEXT, VirtualToolResult, incompleteReasons, normalizeQueryExpr, qualifyVerification, queryRows } from "./context";
+import { LONG_WHOLE_TEXT, VirtualToolResult, groupKey, groupsShown, incompleteReasons, multiGroup, normalizeQueryExpr, qualifyVerification, queryRows, withGroupTuples } from "./context";
 import { ColumnKind, ColumnKinds, estimateOneRowBytes, longNote, parseDelimited, quoteLongNumbers, raggedNote, typeRow, typedCell, uniqueColumns, EXACT_DIGITS } from "./table";
 
 export type StreamKind = "csv" | "tsv" | "jsonl";
@@ -577,6 +577,14 @@ function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string
         const r = streamedGroupBy(t, c, e, spec, all ? null : cols);
         if (r) return r;
       }
+      // several group columns: the same one-pass group by over an exact key added to each part's rows
+      const mg = multiGroup(e, t.columns);
+      const mspec = mg && groupSpec(mg.expr);
+      if (mg && mspec) {
+        const keyed = (rows: Record<string, unknown>[]) => rows.map((r) => ({ ...r, [mg.keyCol]: groupKey(r, mg.cols) }));
+        const r = streamedGroupBy(t, c, mg.expr, mspec, all ? null : cols, keyed);
+        if (r) return withGroupTuples(r, rawExpr, mg);
+      }
     }
   } catch (e) {
     // arithmetic between columns (price * qty) is not in the one-pass grammar: it takes the next path, where the
@@ -733,13 +741,17 @@ function streamedDistinct(t: StreamedTable, c: StreamOpContext, expr: string, co
 }
 
 /** A group-by over the file in parts; null when the rows cannot be split by group (a list in the group column). */
-function streamedGroupBy(t: StreamedTable, c: StreamOpContext, expr: string, spec: GroupSpec, cols: string[] | null): VirtualToolResult | null {
+function streamedGroupBy(
+  t: StreamedTable, c: StreamOpContext, expr: string, spec: GroupSpec, cols: string[] | null,
+  mapRows: (rows: Record<string, unknown>[]) => Record<string, unknown>[] = (rows) => rows,
+): VirtualToolResult | null {
   const acc = new GroupAccumulator(spec, Math.max(1000, Math.floor(c.workBytes / 2 / 256)), GROUPS_CHECKED, true);
   const countExpr = spec.where ? `count where ${spec.where}` : "count";
   let chunks = 0, matched = 0;
   try {
-    for (const { start, rows } of parts(t, c, cols)) {
+    for (const { start, rows: read } of parts(t, c, cols)) {
       chunks++;
+      const rows = mapRows(read);
       acc.add(rows, start, detach);
       matched += spec.where ? (runCompute(countExpr, rows).value as number) : rows.length;
     }
@@ -750,13 +762,15 @@ function streamedGroupBy(t: StreamedTable, c: StreamOpContext, expr: string, spe
   const scores = acc.scores();
   const picked = pickGroups(spec, scores);
   const sign = spec.order === "bottom" && !spec.rankAll ? 1 : -1;
-  const listed = [...scores].sort((a, b) => (sign * a.value - sign * b.value) || (a.first - b.first)).slice(0, 10).map((s) => ({ group: s.group, value: s.value }));
+  const listed = [...scores].sort((a, b) => (sign * a.value - sign * b.value) || (a.first - b.first)).slice(0, groupsShown(spec)).map((s) => ({ group: s.group, value: s.value }));
   if ("error" in picked) {
     // as in memory: a tie where the answer cuts lists the leaders and the tied groups instead of picking one
-    return finish(t, "not checked: group-by-tie", [], {
-      handle: c.handle, version: 1, expr, value: [...picked.leaders, ...picked.tied], leaders: picked.leaders, tied: true,
-      tied_groups: picked.tied, tie: picked.error, groups: listed, total_groups: scores.length, matched_rows: matched,
-    }, chunks);
+    // the in-memory tie answer: `complete` only when false, with the reason
+    const r = finish(t, "not checked: group-by-tie", [], { handle: c.handle, version: 1, expr, ...tieAnswer(spec, scores) }, chunks);
+    const o = JSON.parse(r.text);
+    if (o.complete) delete o.complete;
+    else o.incomplete = incompleteReasons({ incomplete: t.incomplete }).join("; ");
+    return { ...r, text: JSON.stringify(o) };
   }
   let verified = acc.verified;
   if (verified === "passed" && !acc.exact() && chunks > 1) verified = `not checked: summed in ${chunks} parts`;

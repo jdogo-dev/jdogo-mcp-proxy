@@ -41,19 +41,18 @@ const plans = {
   logs_checkout_5xx_week: () => { const a = oneCall(`count where service = "checkout" and ${FIVE}`); return [a.value, a.verified]; },
   logs_top_5xx_service_day: () => { const a = oneCall(`top 1 group by service with count where ${FIVE} and _file = "app/2026-12-22.jsonl"`); return [a.value, a.verified]; },
   logs_rising_service: () => {
-    // one checked query per service: its 5xx count per day from 2026-12-20; the agent picks the one that rises every day
-    const services = ask("top 20 group by service with count").groups.map((g) => g.group);
+    // one checked query: 5xx per service per day from 2026-12-20; the agent picks the service that rises every day
+    const a = oneCall(`top 50 group by service, _file with count where ${FIVE} and ts >= "2026-12-20"`);
     const days = ["2026-12-20", "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24"];
-    const rising = [];
-    let verified = "passed";
-    for (const s of services) {
-      const a = ask(`top 10 group by _file with count where service = "${s}" and ${FIVE} and ts >= "2026-12-20"`);
-      if (a.verified !== "passed") verified = a.verified;
-      const by = Object.fromEntries(a.groups.map((g) => [g.group, g.value]));
-      const counts = days.map((d) => by[`app/${d}.jsonl`] ?? 0);
-      if (counts.every((c, i) => i === 0 || c > counts[i - 1])) rising.push(s);
-    }
-    return [rising.length === 1 ? rising[0] : rising.join(","), verified];
+    const by = new Map();
+    for (const g of a.groups) by.set(`${g.group.service}|${g.group._file}`, g.value);
+    const services = [...new Set(a.groups.map((g) => g.group.service))];
+    const rising = services.filter((s) => {
+      const counts = days.map((d) => by.get(`${s}|app/${d}.jsonl`) ?? 0);
+      return counts.every((c, i) => i === 0 || c > counts[i - 1]);
+    });
+    if (a.groups.length < a.total_groups) return [null, `only ${a.groups.length} of ${a.total_groups} groups listed`];
+    return [rising.length === 1 ? rising[0] : rising.join(","), a.verified];
   },
   logs_peak_hour: () => [null, "needs hour(ts): 4.5D"],
   logs_avg_latency_route: () => { const a = oneCall('avg(latency_ms) where route = "/api/pay"'); return [Math.round(a.value * 10) / 10, a.verified]; },
