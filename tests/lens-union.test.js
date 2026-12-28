@@ -467,6 +467,27 @@ try {
       assert.ok(!mem.call("lens_open", { path: "bigone/*.csv" }, { progress: (dn, t, u) => files.push([dn, t, u]) }).isError);
       assert.deepStrictEqual(files, [[0, 2, "files"], [1, 2, "files"]]);
     }
+    // a file changed while a query reads it from disk: the answer is an error, never "passed"
+    for (const [label, conf, pattern, victim] of [
+      ["one file", { ...cfg, maxMemoryBytes: 600_000 }, "midq/one.csv", "one.csv"],
+      ["a union", { ...cfg, maxMemoryBytes: 1_200_000, streamUnions: true }, "midq/*.csv", "two.csv"],
+    ]) {
+      const dir = path.join(root, "midq");
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.mkdirSync(dir);
+      for (const f of ["one.csv", "two.csv"]) fs.copyFileSync(path.join(root, "bigone", f), path.join(dir, f));
+      const lens = new Lens(conf);
+      const h = handleOf(lens.call("lens_open", { path: pattern }).text);
+      assert.ok(lens.isStreamed(h), label);
+      let calls = 0;
+      const r = lens.call("jdogo_ctx", { op: "query", handle: h, expr: "sum(v)" }, {
+        progress: () => { if (++calls === 2) fs.appendFileSync(path.join(dir, victim), "40000,1\n"); },
+      });
+      assert.ok(calls >= 2, `${label}: the query read in several runs`);
+      assert.ok(r.isError && /changed since it was opened/.test(r.text), `${label}: ${r.text.slice(0, 300)}`);
+      const again = lens.call("jdogo_ctx", { op: "query", handle: h, expr: "count" });
+      assert.ok(again.isError && /changed/i.test(again.text), `${label}, next query: ${again.text.slice(0, 200)}`);
+    }
     assert.strictEqual(parseLensArgs(["--root", root, "--query-timeout-seconds", "2.5"]).queryTimeoutSeconds, 2.5);
     assert.strictEqual(parseLensArgs(["--root", root]).queryTimeoutSeconds, 30);
   }
