@@ -1,0 +1,70 @@
+"use strict";
+// What the lens server sends a model is shorter (round 21, Gemini): no handle/version in answers, one time_zone,
+// a tie told once, and example queries on the card. Lens.call itself is unchanged.
+const assert = require("assert");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawnSync } = require("child_process");
+const { compactAnswerObject, compactAnswerText, cardExamples, compactForModel } = require("../dist/lens-compact");
+const { Lens } = require("../dist/lens");
+
+const tie = {
+  handle: "ctx_1", version: 1, expr: "top 3 group by hour(ts) with count", time_buckets: [{ bucket: "hour(ts)", zone: "UTC", rows: 9 }],
+  value: ["a", "b", "c", "d"], leaders: [{ group: "a", score: 5 }], tied: true, tied_at_position: 3, cutoff_score: 2,
+  tied_at_cutoff: ["c", "d"], tied_at_cutoff_count: 2, groups: [{ group: "a", score: 5 }, { group: "b", score: 3 }, { group: "c", score: 2 }, { group: "d", score: 2 }],
+  total_rows: 9, verified: "not checked: group-by-tie",
+};
+const c = compactAnswerObject(tie);
+assert.deepStrictEqual(Object.keys(c), ["expr", "time_zone", "value", "tied", "tied_at_cutoff", "groups", "total_rows", "verified"]);
+assert.strictEqual(c.time_zone, "UTC");
+// another zone, or a bucket with more than zone and rows, stays as it is
+const z = compactAnswerObject({ ...tie, time_buckets: [{ bucket: "hour(ts)", zone: "+02:00", rows: 9 }] });
+assert.ok(z.time_buckets && !("time_zone" in z));
+const cmp = compactAnswerObject({ ...tie, time_buckets: [{ bucket: "hour(ts)", zone: "UTC", rows: 9, compared_as: "hour of the day, 0-23" }] });
+assert.ok(cmp.time_buckets);
+// groups without scores keep the tie fields
+const noScores = compactAnswerObject({ ...tie, groups: ["a", "b"] });
+assert.ok("leaders" in noScores && "cutoff_score" in noScores);
+// text: a JSON answer, a card + answer, and anything else untouched
+assert.ok(!/"handle"/.test(compactAnswerText(JSON.stringify(tie))));
+const card = "JDogo Lazy Context Handle: ctx_1 (x)\nSchema: a:num\nQuery: count\n" + JSON.stringify({ handle: "ctx_1", version: 1, expr: "count", value: 3 });
+assert.ok(/^Query: count\n\{"expr":"count","value":3\}$/m.test(compactAnswerText(card)) && /ctx_1 \(x\)/.test(compactAnswerText(card)));
+assert.strictEqual(compactAnswerText("not json"), "not json");
+assert.strictEqual(compactForModel("jdogo_ctx", JSON.stringify(tie), true), JSON.stringify(tie), "errors untouched");
+assert.strictEqual(compactForModel("lens_list", "x"), "x");
+// examples from the schema and sample, and none without a schema
+const ex = cardExamples("Schema: ts:str,service:str,status:num,latency_ms:num,request_id:str,_file:str,_line:num\nSample(1/9): @ts,service,status,latency_ms,request_id,_file,_line\n2026-12-18T00:08:23.730Z,catalog,200,48,req-1,a.jsonl,1\n");
+assert.strictEqual(ex, 'Queries look like: count where status >= 200 | top 5 group by service with count | top 3 group by day(ts) with count | avg(latency_ms) where service = "catalog" | top 3 group by service, hour(ts) with count');
+assert.strictEqual(cardExamples("no schema"), null);
+
+// every example on a real card runs, and the server sends the short forms while Lens.call keeps the full ones
+const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-compact-")));
+try {
+  fs.mkdirSync(path.join(dir, "app"));
+  const rows = [];
+  for (let i = 0; i < 60; i++) rows.push(JSON.stringify({ ts: `2026-12-${10 + (i % 3)}T${String(i % 24).padStart(2, "0")}:00:00Z`, svc: ["a", "b", "c"][i % 3], status: i % 7 === 0 ? 500 : 200, ms: i * 3, request_id: `r${i}` }));
+  fs.writeFileSync(path.join(dir, "app", "x.jsonl"), rows.join("\n") + "\n");
+  const lens = new Lens({ roots: [dir], maxFileBytes: 1e9, maxMemoryBytes: 1e9 });
+  const full = lens.call("lens_open", { path: "app/*.jsonl" }).text;
+  const shown = compactForModel("lens_open", full);
+  const line = shown.split("\n").find((l) => l.startsWith("Queries look like: "));
+  assert.ok(line, shown);
+  const h = /ctx_[0-9a-f]{16}/.exec(full)[0];
+  for (const q of line.slice("Queries look like: ".length).split(" | ")) assert.ok(!lens.call("jdogo_ctx", { op: "query", handle: h, expr: q }).isError, q);
+  assert.ok(/"handle"/.test(lens.call("jdogo_ctx", { op: "query", handle: h, expr: "count" }).text), "Lens.call keeps the handle");
+  const msgs = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } },
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "lens_open", arguments: { path: "app/*.jsonl", query: "top 2 group by svc with count" } } },
+  ].map((m) => JSON.stringify(m)).join("\n") + "\n";
+  const r = spawnSync(process.execPath, [path.join(__dirname, "..", "dist", "cli.js"), "lens", "--root", dir], { input: msgs, encoding: "utf8" });
+  const out = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  const text = out.find((m) => m.id === 2).result.content[0].text;
+  assert.ok(/^Queries look like: /m.test(text), text);
+  const answer = JSON.parse(text.slice(text.lastIndexOf("\n{") + 1));
+  assert.ok(!("handle" in answer) && !("version" in answer) && answer.expr === "top 2 group by svc with count", JSON.stringify(answer));
+} finally {
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+console.log("✓ lens compact: answers without handle/version, one time zone, a tie told once, example queries on the card; server only");

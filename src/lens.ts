@@ -7,6 +7,7 @@ import { extname, isAbsolute, join, relative, resolve, sep } from "path";
 import { createInterface } from "readline";
 import { Worker, isMainThread, parentPort, workerData } from "worker_threads";
 import { getHeapStatistics } from "v8";
+import { compactForModel } from "./lens-compact";
 import { ContextStore, REFS_ARG, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
 import { countTokens } from "./tokens";
 import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, raggedNote, quoteLongNumbers, typedRows } from "./table";
@@ -159,7 +160,7 @@ export const LENS_TOOLS = [
       type: "object",
       properties: {
         path: { type: "string", description: "A path from lens_list, or a pattern over several files: * (any name), ** (any folders), ? and [abc], e.g. 'app/*.jsonl' or 'exports/**/*.csv'." },
-        query: { type: "string", description: 'Optional: a jdogo_ctx query answered right after opening, e.g. \'sum(amount) where status = "paid"\' or \'top 3 group by region with count\'. The answer (exact, checked) follows the handle card; the handle stays open for more jdogo_ctx calls.' },
+        query: { type: "string", description: 'Optional: a jdogo_ctx query answered right after opening, e.g. \'sum(amount) where status = "paid"\' or \'top 3 group by region with count\'. The answer (exact, checked) follows the handle card; the handle stays open for more jdogo_ctx calls. Grammar: [top N group by col[, col] with] count | count distinct(col) | sum/avg/min/max/median(col), then where col = "text" and col >= 5 and col in ["a","b"] (also !=, <, <=, >, or, is missing); time as hour(ts), day(ts), month(ts): day(ts) = "2026-12-23", hour(ts) = 14 (hour of the day).' },
       },
       required: ["path"],
     },
@@ -761,7 +762,8 @@ function lensWorker(): void {
     let r: { text: string; isError?: boolean };
     try { r = lens.call(String(m.params.name ?? ""), (m.params.arguments as Record<string, unknown>) ?? {}, hooks); }
     catch (e) { r = { isError: true, text: `lens error: ${(e as Error).message}` }; }
-    parentPort!.postMessage({ seq: m.seq, result: { content: [{ type: "text", text: r.text }], ...(r.isError ? { isError: true } : {}) } });
+    const text = compactForModel(String(m.params.name ?? ""), r.text, r.isError);  // shorter for a model to read (lens-compact.ts)
+    parentPort!.postMessage({ seq: m.seq, result: { content: [{ type: "text", text }], ...(r.isError ? { isError: true } : {}) } });
   });
 }
 
