@@ -67,4 +67,32 @@ try {
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }
+// columns in lens_open's description, from each file's first lines
+{
+  const { peekColumns, columnsLine } = require("../dist/lens-columns");
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-cols-")));
+  try {
+    const w = (n, t) => { fs.writeFileSync(path.join(d, n), t); return path.join(d, n); };
+    assert.deepStrictEqual(peekColumns(w("a.jsonl", '{"x":1,"y":2}\n{"x":3,"z":4}\n')), ["x", "y", "z"]);
+    assert.deepStrictEqual(peekColumns(w("b.csv", '\uFEFFid,"full name",amt\r\n1,"A, B",3\r\n')), ["id", "full name", "amt"]);
+    assert.deepStrictEqual(peekColumns(w("c.tsv", "a\tb\n1\t2\n")), ["a", "b"]);
+    assert.deepStrictEqual(peekColumns(w("d.json", '[{"k":1},{"k":2,"v":3}]')), ["k", "v"]);
+    assert.strictEqual(peekColumns(w("e.json", '{"not":"rows"}')), null);
+    assert.strictEqual(peekColumns(w("f.jsonl", "not json\n")), null);
+    // a big file: only the first 64 KB are read, and a cut last line is skipped
+    const big = Array.from({ length: 5000 }, (_, i) => JSON.stringify({ n: i, s: "x".repeat(20) })).join("\n");
+    assert.deepStrictEqual(peekColumns(w("g.jsonl", big)), ["n", "s"]);
+    assert.strictEqual(peekColumns(w("h.json", "[" + big.split("\n").join(",") + "]")), null, "a JSON file over the peek is left to its card");
+    assert.strictEqual(columnsLine([{ path: "a.jsonl", full: path.join(d, "a.jsonl") }]), "Columns: x, y, z.");
+    assert.strictEqual(columnsLine([{ path: "g.jsonl", full: path.join(d, "g.jsonl") }, { path: "g2", full: w("g2.jsonl", '{"n":1,"s":"a"}\n') }]), "Columns (every file): n, s.");
+    assert.strictEqual(columnsLine([{ path: "a.jsonl", full: path.join(d, "a.jsonl") }, { path: "b.csv", full: path.join(d, "b.csv") }]), "Columns: a.jsonl: x, y, z; b.csv: id, full name, amt.");
+    assert.strictEqual(columnsLine([{ path: "a.jsonl", full: path.join(d, "a.jsonl") }, { path: "e.json", full: path.join(d, "e.json") }]), null, "one unknown: none");
+    assert.strictEqual(columnsLine([{ path: "w", full: w("w.csv", Array.from({ length: 400 }, (_, i) => `col${i}`).join(",") + "\n") }]), null, "too long");
+    // in the description, for named files
+    const l = new Lens({ roots: [d], maxFileBytes: 1e9, maxMemoryBytes: 1e9 });
+    const desc = l.tools().find((t) => t.name === "lens_open").description;
+    assert.ok(/your first call should carry the query/.test(desc) && !/Columns:/.test(desc), "files differ and one is unknown: no columns line");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+}
+console.log("✓ lens columns: each file's columns from its first lines, in lens_open's description when they fit");
 console.log("✓ lens compact: answers without handle/version, one time zone, a tie told once, example queries on the card; server only");

@@ -8,6 +8,7 @@ import { createInterface } from "readline";
 import { Worker, isMainThread, parentPort, workerData } from "worker_threads";
 import { getHeapStatistics } from "v8";
 import { compactForModel } from "./lens-compact";
+import { columnsLine } from "./lens-columns";
 import { ContextStore, REFS_ARG, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
 import { countTokens } from "./tokens";
 import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, raggedNote, quoteLongNumbers, typedRows } from "./table";
@@ -155,7 +156,7 @@ export const LENS_TOOLS = [
       "A pattern such as logs/*.jsonl opens every matching file as one table, with _file and _line on each row: " +
       "ask about all of them in one query instead of opening each. Group by several columns and by time: " +
       "'top 3 group by service, day(ts) with count' (hour(ts), day(ts), month(ts) in UTC; hour(ts, \"+02:00\") for another offset). " +
-      "Pass `query` to open and answer in one call.",
+      "Pass `query` to open and answer in one call: your first call should carry the query (open without one only to explore).",
     inputSchema: {
       type: "object",
       properties: {
@@ -238,9 +239,14 @@ export class Lens {
     const kb = (b: number) => (b < 1024 * 1024 ? `${Math.max(1, Math.round(b / 1024))} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`);
     // the files are named here, so lens_list is not offered: in round 21 models called it first in 50-90% of runs,
     // a model turn for a list they already had (it still answers if called)
+    // the columns too, so the first call can carry the query (round 21: Gemini opened to learn them in 13 of 16 runs)
+    const cols = columnsLine(files.map((f) => {
+      const at = resolveInRoots(this.cfg.roots, f.path);
+      return { path: f.path, full: "path" in at ? at.path : f.path };
+    }));
     return LENS_TOOLS.filter((t) => t.name !== "lens_list").map((t) => t.name !== "lens_open" ? t : {
       ...t,
-      description: `${t.description} Files: ${files.map((f) => `${f.path} (${kb(f.bytes)})`).join(", ")}.`,
+      description: `${t.description} Files: ${files.map((f) => `${f.path} (${kb(f.bytes)})`).join(", ")}.${cols ? ` ${cols}` : ""}`,
       inputSchema: renamePathHint(t.inputSchema),
     });
   }
