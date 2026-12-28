@@ -823,6 +823,44 @@ export interface VirtualToolResult {
  * - "[top|bottom [N]] group by <col> [where <cond>]" (no aggregate) -> "[top|bottom [N]] group by <col> with count [where <cond>]"
  * - "[rank | top [N] | bottom [N]] group by <col> <agg>" (missing 'with') -> "... group by <col> with <agg>"
  */
+const AGG = "count\\s+distinct\\([^)]+\\)|(?:count|sum|avg|min|max|median)\\s*\\([^)]+\\)|count";
+const COLS = "[A-Za-z_][A-Za-z0-9_.]*(?:\\s*,\\s*[A-Za-z_][A-Za-z0-9_.]*)*";
+const sameAgg = (a: string, b: string) => a.replace(/\s+/g, "").toLowerCase() === b.replace(/\s+/g, "").toLowerCase();
+
+/**
+ * `col like "text%"` (a prefix, the one pattern models write for times: ts like "2026-12-24T14:%") as the range that
+ * holds the same text values: col >= "text" and col < the text with its last character raised by one. `like "text"`
+ * with no wildcard is `=`. Any other pattern (%, _ inside, a leading %) is left alone and gets the hint in likeHint.
+ * Text in quotes elsewhere is never read as a like.
+ */
+export function likePrefix(expr: string): string {
+  const quoted = [...expr.matchAll(/"(?:[^"\\]|\\.)*"/g)].map((q) => [q.index!, q.index! + q[0].length]);
+  return expr.replace(/\b([A-Za-z_][A-Za-z0-9_.]*)\s+like\s+"([^"\\%_]*)(%?)"/gi, (whole, col: string, text: string, pct: string, at: number) => {
+    if (quoted.some(([a, b]) => at >= a && at < b) || col.toLowerCase() === "not") return whole;
+    if (!pct) return `${col} = ${JSON.stringify(text)}`;
+    if (!text) return whole; // like "%": any text, a different question (is present)
+    const last = text.charCodeAt(text.length - 1);
+    if (last >= 0xd800) return whole; // surrogates and the top of the range: leave it to the hint
+    const upper = text.slice(0, -1) + String.fromCharCode(last + 1);
+    return `(${col} >= ${JSON.stringify(text)} and ${col} < ${JSON.stringify(upper)})`;
+  });
+}
+
+/** `col in (1, 2)` and `col not in ("a")` as the grammar's `in [...]`; text in quotes is left alone. */
+export function inParens(expr: string): string {
+  const quoted = [...expr.matchAll(/"(?:[^"\\]|\\.)*"/g)].map((q) => [q.index!, q.index! + q[0].length]);
+  return expr.replace(/\b(in\s*)\(((?:\s*(?:"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|null)\s*,?)+)\)/gi,
+    (whole, kw: string, list: string, at: number) => quoted.some(([a, b]) => at >= a && at < b) ? whole : `${kw}[${list.trim()}]`);
+}
+
+/** What to write instead, for a like the grammar cannot take (added to its parse error). */
+export function likeHint(expr: string): string {
+  const unquoted = expr.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+  if (!/\blike\b/i.test(unquoted)) return "";
+  return '. like matches only a prefix ending in %, as in ts like "2026-12-24T14:%"; for other text compare a range'
+    + ' (col >= "a" and col < "b") or list the values (col in ["x", "y"])';
+}
+
 export function normalizeQueryExpr(raw: string): string {
   let s = raw.trim().replace(/\s+/g, " ");
   // Single-quoted string literals -> double-quoted (only simple literals without embedded double quotes)
@@ -835,18 +873,32 @@ export function normalizeQueryExpr(raw: string): string {
   // count(*) or count() -> count
   s = s.replace(/\bcount\s*\(\s*\*?\s*\)/gi, "count");
 
-  // Reorder "<agg> [group] by <col> [where <cond>] [having ...]" -> "group by <col> with <agg> [where <cond>] [having ...]"
-  const aggByCol = /^(count\s+distinct\([^)]+\)|(?:count|sum|avg|min|max|median)\s*\([^)]+\)|count)\s+(?:group\s+)?by\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s+where\s+(.+?))?(?:\s+(having\s+.+))?$/i.exec(s);
+  // <col> in (a, b) -> <col> in [a, b], the grammar's list (round 21: models write SQL's parentheses)
+  s = inParens(s);
+  // <col> like "prefix%" -> <col> >= "prefix" and <col> < "prefi<next>": the same rows, in the grammar (4.5A, round 21)
+  s = likePrefix(s);
+
+  // Reorder "<agg> [group] by <cols> [where <cond>] [having ...]" -> "group by <cols> with <agg> [where <cond>] [having ...]"
+  const aggByCol = new RegExp(`^(${AGG})\\s+(?:group\\s+)?by\\s+(${COLS})(?:\\s+where\\s+(.+?))?(?:\\s+(having\\s+.+))?$`, "i").exec(s);
   if (aggByCol) {
     const [, agg, col, wherePart, havingPart] = aggByCol;
     s = `group by ${col} with ${agg}` + (wherePart ? ` where ${wherePart}` : "") + (havingPart ? ` ${havingPart}` : "");
   }
 
-  // Reorder "<agg> [where <cond>] [group] by <col> [having ...]" -> "group by <col> with <agg> [where <cond>] [having ...]"
-  const aggFirst = /^(count\s+distinct\([^)]+\)|(?:count|sum|avg|min|max|median)\s*\([^)]+\)|count)\s+(?:where\s+(.+?)\s+)?(?:group\s+)?by\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s+(having\s+.+))?$/i.exec(s);
+  // Reorder "<agg> [where <cond>] [group] by <cols> [with <agg>] [having ...]" -> "group by <cols> with <agg> [where <cond>] [having ...]"
+  // ("count where ... group by service, day with count": a plain count before and an aggregate after mean the one after)
+  const aggFirst = new RegExp(`^(${AGG})\\s+(?:where\\s+(.+?)\\s+)?(?:group\\s+)?by\\s+(${COLS})(?:\\s+with\\s+(${AGG}))?(?:\\s+(having\\s+.+))?$`, "i").exec(s);
   if (aggFirst) {
-    const [, agg, wherePart, col, havingPart] = aggFirst;
-    s = `group by ${col} with ${agg}` + (wherePart ? ` where ${wherePart}` : "") + (havingPart ? ` ${havingPart}` : "");
+    const [, before, wherePart, col, after, havingPart] = aggFirst;
+    const agg = !after ? before : /^count$/i.test(before) || sameAgg(before, after) ? after : null;
+    if (agg) s = `group by ${col} with ${agg}` + (wherePart ? ` where ${wherePart}` : "") + (havingPart ? ` ${havingPart}` : "");
+  }
+
+  // Reorder "[rank | top [N] | bottom [N]] where <cond> group by <cols> [with <agg>] [having ...]" -> "... group by <cols> with <agg> where <cond> ..."
+  const whereFirst = new RegExp(`^((?:rank|(?:top|bottom)(?:\\s+\\d+)?))\\s+where\\s+(.+?)\\s+group\\s+by\\s+(${COLS})(?:\\s+with\\s+(${AGG}))?(?:\\s+(having\\s+.+))?$`, "i").exec(s);
+  if (whereFirst) {
+    const [, head, wherePart, col, agg, havingPart] = whereFirst;
+    s = `${head} group by ${col} with ${agg ?? "count"} where ${wherePart}` + (havingPart ? ` ${havingPart}` : "");
   }
 
   // Reorder "[rank | top [N] | bottom [N]] group by <cols> where <cond> with <agg>" -> "... group by <cols> with <agg> where <cond>"
@@ -1675,7 +1727,7 @@ export function queryRows(
     }
   }
   if (!res.ok) {
-    return { isError: true, text: `jdogo_query error on ${handle} (v${ctx.version}): ${res.error ?? "evaluation failed"}` };
+    return { isError: true, text: `jdogo_query error on ${handle} (v${ctx.version}): ${res.error ?? "evaluation failed"}${/Parse error/.test(res.error ?? "") ? likeHint(rawExpr) : ""}` };
   }
   const grouped = groupByDetails(expr, rows, res.value);
   const reasons = incompleteReasons(ctx);

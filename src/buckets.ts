@@ -9,10 +9,13 @@
 //  - a value that is not such a time (numbers included: seconds or milliseconds cannot be told apart) has no bucket,
 //    and makes the answer incomplete; a missing or null value has no bucket and is counted in the answer.
 // Labels sort as text: hour "2026-12-23T16:00Z" (or "+02:00"), day "2026-12-23", month "2026-12".
+// hour(ts) compared with a number (where hour(ts) = 14, hour(ts) >= 9) is the hour of the day, 0-23, in the call's
+// zone: a label is never a number, so the two readings cannot meet. day() and month() compared with a number are an
+// error that says what to write.
 
 import { renameColumns, renameInText } from "./rename";
 
-export type BucketFn = "hour" | "day" | "month";
+export type BucketFn = "hour" | "day" | "month" | "hour_of_day";
 
 export interface Bucket {
   /** The call as written, for answers: hour(ts) or hour(ts, "+02:00"). */
@@ -36,6 +39,7 @@ export interface BucketStats {
   converted: number;
 }
 
+const NUMBER_AFTER = /^\s*(?:(?:=|!=|<>|>=|<=|<|>)\s*-?\d|(?:not\s+)?in\s*[([]\s*-?\d)/i;
 const CALL = /\b(hour|day|month)\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*(?:,\s*"([^"]*)"\s*)?\)/gi;
 const QUOTED = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g;
 const TIME = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d{1,9})?)?)?\s*(Z|[+-]\d{2}:?\d{2})?$/i;
@@ -67,13 +71,20 @@ export function bucketQuery(expr: string, columns: Set<string>): { expr: string;
     const offset = zone === undefined ? 0 : parseOffset(zone);
     if (offset === null) { error ??= `${whole}: "${zone}" is not an offset (write "+02:00", "-05:30" or "UTC")`; return whole; }
     if (!columns.has(source)) { error ??= `${whole}: there is no column ${source}`; return whole; }
-    const f = fn.toLowerCase() as BucketFn;
+    const name = fn.toLowerCase();
+    const numeric = NUMBER_AFTER.test(expr.slice(at + whole.length));
+    if (numeric && name !== "hour") {
+      error ??= `${whole} gives ${name === "day" ? 'dates like "2026-12-23"' : 'months like "2026-12"'}, not numbers: compare it with one in quotes, as in ${whole} = "${name === "day" ? "2026-12-23" : "2026-12"}"`;
+      return whole;
+    }
+    const f = (numeric ? "hour_of_day" : name) as BucketFn;
     const known = buckets.find((b) => b.fn === f && b.source === source && b.offset === offset);
     if (known) return known.column;
-    let column = `__${f}_${source.replace(/\W/g, "_")}${offset ? `_${offset < 0 ? "m" : "p"}${Math.abs(offset)}` : ""}`;
-    for (let k = 2; taken.has(column); k++) column = `__${f}_${source.replace(/\W/g, "_")}_${k}`;
+    const short = f === "hour_of_day" ? "hod" : f;
+    let column = `__${short}_${source.replace(/\W/g, "_")}${offset ? `_${offset < 0 ? "m" : "p"}${Math.abs(offset)}` : ""}`;
+    for (let k = 2; taken.has(column); k++) column = `__${short}_${source.replace(/\W/g, "_")}_${k}`;
     taken.add(column);
-    buckets.push({ call: zone === undefined ? `${f}(${source})` : `${f}(${source}, "${zone}")`, fn: f, source, offset, column });
+    buckets.push({ call: zone === undefined ? `${name}(${source})` : `${name}(${source}, "${zone}")`, fn: f, source, offset, column });
     return column;
   });
   if (error) return { error };
@@ -81,7 +92,7 @@ export function bucketQuery(expr: string, columns: Set<string>): { expr: string;
 }
 
 /** The label of a value's bucket; "missing" for null or no value, "unreadable" for anything that is not a time. */
-export function bucketOf(v: unknown, b: Bucket): { label: string; zoned: boolean; converted: boolean } | "missing" | "unreadable" {
+export function bucketOf(v: unknown, b: Bucket): { label: string | number; zoned: boolean; converted: boolean } | "missing" | "unreadable" {
   if (v === null || v === undefined || v === "") return "missing";
   if (typeof v !== "string") return "unreadable";
   const m = TIME.exec(v.trim());
@@ -96,7 +107,8 @@ export function bucketOf(v: unknown, b: Bucket): { label: string; zoned: boolean
   const instant = local - (zone ?? 0) * 60_000;
   const t = new Date(instant + b.offset * 60_000);
   const day = `${t.getUTCFullYear()}-${two(t.getUTCMonth() + 1)}-${two(t.getUTCDate())}`;
-  const label = b.fn === "month" ? day.slice(0, 7) : b.fn === "day" ? day : `${day}T${two(t.getUTCHours())}:00${zoneText(b.offset)}`;
+  const label = b.fn === "hour_of_day" ? t.getUTCHours()
+    : b.fn === "month" ? day.slice(0, 7) : b.fn === "day" ? day : `${day}T${two(t.getUTCHours())}:00${zoneText(b.offset)}`;
   return { label, zoned: zone !== null, converted: zone !== null && zone !== b.offset };
 }
 
@@ -149,7 +161,8 @@ export function withBuckets(inner: { text: string; isError?: boolean; verified?:
     if (k === "expr") {
       out.expr = asked;
       out.time_buckets = buckets.map((b, i) => ({
-        bucket: b.call, zone: b.offset === 0 ? "UTC" : zoneText(b.offset), rows: stats[i].rows,
+        bucket: b.call, ...(b.fn === "hour_of_day" ? { compared_as: "hour of the day, 0-23" } : {}),
+        zone: b.offset === 0 ? "UTC" : zoneText(b.offset), rows: stats[i].rows,
         ...(stats[i].converted ? { converted_from_other_offsets: stats[i].converted } : {}),
         ...(stats[i].without_zone ? { without_zone_read_as_utc: stats[i].without_zone } : {}),
         ...(stats[i].missing ? { missing: stats[i].missing } : {}),

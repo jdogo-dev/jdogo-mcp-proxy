@@ -627,10 +627,11 @@ function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string
   const expr = parses(rawExpr) || !parses(normalized) ? rawExpr : normalized;
 
   // 1. count / sum / avg / min / max, count distinct and group by: one pass over the file in parts, at any size
-  try {
-    // the spelling the model wrote, or else its normalized form ("count() ... group by ns"), so every spelling compute
-    // accepts takes the same one-pass route and gets the same group values and check
-    for (const e of expr === normalized ? [expr] : [expr, normalized]) {
+  // the spelling the model wrote, or else its normalized form ("count() ... group by ns"), so every spelling compute
+  // accepts takes the same one-pass route and gets the same group values and check. A spelling the one-pass grammar
+  // cannot parse goes on to the next (round 21: "count where ... group by a, b" threw before its normalized form ran)
+  for (const e of expr === normalized ? [expr] : [expr, normalized]) {
+    try {
       const simple = simpleAggregate(e);
       if (simple) return streamedAggregate(t, c, e, simple, all ? null : cols);
       if (DistinctAccumulator.matches(e)) return streamedDistinct(t, c, e, all ? null : cols);
@@ -647,12 +648,12 @@ function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string
         const r = streamedGroupBy(t, c, mg.expr, mspec, all ? null : cols, keyed);
         if (r) return withGroupTuples(r, rawExpr, mg);
       }
-    }
-  } catch (e) {
-    // arithmetic between columns (price * qty) is not in the one-pass grammar: it takes the next path, where the
-    // exact arithmetic of an in-memory handle runs over the columns it names (4.4.1 returned this parse error)
-    if (!/Parse error|Unexpected character/.test((e as Error).message)) {
-      return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${(e as Error).message}` };
+    } catch (err) {
+      // arithmetic between columns (price * qty) is not in the one-pass grammar: it takes the next path, where the
+      // exact arithmetic of an in-memory handle runs over the columns it names (4.4.1 returned this parse error)
+      if (!/Parse error|Unexpected character/.test((err as Error).message)) {
+        return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${(err as Error).message}` };
+      }
     }
   }
 
