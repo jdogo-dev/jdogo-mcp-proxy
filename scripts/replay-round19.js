@@ -54,7 +54,10 @@ const plans = {
     if (a.groups.length < a.total_groups) return [null, `only ${a.groups.length} of ${a.total_groups} groups listed`];
     return [rising.length === 1 ? rising[0] : rising.join(","), a.verified];
   },
-  logs_peak_hour: () => [null, "needs hour(ts): 4.5D"],
+  logs_peak_hour: () => {
+    const a = oneCall('top 1 group by hour(ts) with count where service = "payments" and ts >= "2026-12-23" and ts < "2026-12-24"');
+    return [typeof a.value === "string" ? a.value.slice(11, 13) : null, a.verified];
+  },
   logs_avg_latency_route: () => { const a = oneCall('avg(latency_ms) where route = "/api/pay"'); return [Math.round(a.value * 10) / 10, a.verified]; },
   logs_users_503_week: () => { const a = oneCall("count_distinct(user_id) where status = 503"); return [a.value, a.verified]; },
   logs_busiest_day: () => { const a = oneCall("top 1 group by _file with count"); return [String(a.value).replace(/^app\/|\.jsonl$/g, ""), a.verified]; },

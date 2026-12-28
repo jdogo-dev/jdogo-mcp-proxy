@@ -1,6 +1,7 @@
 // Lens handles for files bigger than --max-memory-mb: the rows stay in the file. One pass builds an index (the byte
 // offset where each row starts, the column types, the schema), then a row or a run of rows is read from disk when
 // an operation needs it. Rows read this way are the same values an in-memory handle holds (see table.ts).
+import { addBuckets, bucketQuery, emptyStats, withBuckets } from "./buckets";
 import { closeSync, fstatSync, openSync, readSync, statSync } from "fs";
 import { encode } from "jdogo";
 import { runCompute, verifyResult } from "jdogo/compute";
@@ -33,6 +34,33 @@ export interface StreamedTable {
   indexBytes: number;
   /** 4.5A: a table over several files, read from each in turn (offsets, kind and kinds are then unused). */
   union?: StreamedUnion;
+  /** 4.5D: a view adding derived columns (time buckets) to the rows of another table as they are read. */
+  derive?: StreamedDerive;
+}
+
+export interface StreamedDerive {
+  base: StreamedTable;
+  /** The columns the view adds. */
+  columns: string[];
+  /** The base columns they are computed from: read whenever a derived column is asked for. */
+  sources: string[];
+  /** The rows with the derived columns added; start is the first row's number (0: a new pass over the rows). */
+  map: (rows: Record<string, unknown>[], start: number) => Record<string, unknown>[];
+}
+
+/** The base columns to read for the columns asked of a view (all when none are named). */
+function deriveCols(d: StreamedDerive, cols?: string[]): string[] | undefined {
+  if (!cols) return undefined;
+  const asked = cols.filter((c) => !d.columns.includes(c));
+  const need = cols.some((c) => d.columns.includes(c)) ? [...asked, ...d.sources.filter((s) => !asked.includes(s))] : asked;
+  return need.filter((c) => d.base.columns.includes(c));
+}
+
+/** A view's rows: derived columns added, and only the columns asked kept. */
+function deriveRows(d: StreamedDerive, rows: Record<string, unknown>[], start: number, cols?: string[]): Record<string, unknown>[] {
+  const out = d.map(rows, start);
+  if (!cols) return out;
+  return out.map((r) => { const o: Record<string, unknown> = {}; for (const c of cols) if (c in r) o[c] = r[c]; return o; });
 }
 
 export interface UnionMember {
@@ -362,6 +390,7 @@ export function readRows(t: StreamedTable, from: number, to: number, cols?: stri
   from = Math.max(0, from);
   to = Math.min(t.rowCount, to);
   if (to <= from) return [];
+  if (t.derive) return deriveRows(t.derive, readRows(t.derive.base, from, to, deriveCols(t.derive, cols)), from, cols);
   if (t.union) {
     const u = t.union, out: Record<string, unknown>[] = [];
     for (const { m, a, b } of memberRanges(u, from, to)) out.push(...unionRows(u, m, a, readRows(m.t, a, b, memberCols(u, cols)), cols));
@@ -420,6 +449,11 @@ export function readRows(t: StreamedTable, from: number, to: number, cols?: stri
 
 /** Rows from..to in runs of at most about maxBytes of file each (a single longer row is one run). */
 export function* rowBatches(t: StreamedTable, from: number, to: number, maxBytes: number, cols?: string[]): Generator<{ start: number; rows: Record<string, unknown>[] }> {
+  if (t.derive) {
+    const d = t.derive;
+    for (const b of rowBatches(d.base, from, to, maxBytes, deriveCols(d, cols))) yield { start: b.start, rows: deriveRows(d, b.rows, b.start, cols) };
+    return;
+  }
   if (t.union) {
     const u = t.union;
     for (const { m, a, b } of memberRanges(u, from, to)) {
@@ -568,6 +602,25 @@ function* parts(t: StreamedTable, c: StreamOpContext, cols: string[] | null): Ge
 function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string, unknown>): VirtualToolResult {
   const rawExpr = typeof args.expr === "string" ? args.expr.trim() : "";
   if (!rawExpr) return { isError: true, text: `Missing required parameter "expr" for jdogo_query.` };
+  // time buckets: the same query over a view adding the label columns as rows are read (stats counted per pass)
+  if (!t.derive) {
+    const bq = bucketQuery(rawExpr, new Set(t.columns));
+    if (bq && "error" in bq) return { isError: true, text: `jdogo_query: ${bq.error}` };
+    if (bq) {
+      const stats = emptyStats(bq.buckets);
+      const view: StreamedTable = {
+        ...t, union: undefined, kinds: undefined, columns: [...t.columns, ...bq.buckets.map((b) => b.column)],
+        derive: {
+          base: t, columns: bq.buckets.map((b) => b.column), sources: [...new Set(bq.buckets.map((b) => b.source.split(".")[0]))],
+          map: (rows, start) => {
+            if (start === 0) for (const s of stats) Object.assign(s, emptyStats([bq.buckets[0]])[0]);
+            return addBuckets(rows, bq.buckets, stats);
+          },
+        },
+      };
+      return withBuckets(streamedQuery(view, c, { ...args, expr: bq.expr }), rawExpr, bq.buckets, stats);
+    }
+  }
   const normalized = normalizeQueryExpr(rawExpr);
   const cols = referencedColumns(t.columns, `${rawExpr} ${normalized}`);
   const all = cols.length === t.columns.length;
@@ -636,8 +689,8 @@ function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string
   return {
     isError: true,
     text: `jdogo_query on ${c.handle}: "${rawExpr}" needs all its rows in memory at once, and ${why}. ` +
-      `This file is streamed from disk: count, sum, avg, min, max, count distinct and group by (one column, with ` +
-      `count, sum or avg), each with where, work at any size; median, ratio and group by several columns need a larger --max-memory-mb.`,
+      `This file is streamed from disk: count, sum, avg, min, max, count distinct and group by (one or more columns, ` +
+      `with count, sum or avg), each with where, work at any size; median and ratio need a larger --max-memory-mb.`,
   };
 }
 

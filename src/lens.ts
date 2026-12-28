@@ -152,7 +152,9 @@ export const LENS_TOOLS = [
       "Opens a table file as a JDogo handle: you get its columns, row count and one sample row, not the rows. Then answer with jdogo_ctx " +
       "(exact counts, sums, averages, group by, where, lookups, slices). Opening the file again reads it again. " +
       "A pattern such as logs/*.jsonl opens every matching file as one table, with _file and _line on each row: " +
-      "ask about all of them in one query instead of opening each. Pass `query` to open and answer in one call.",
+      "ask about all of them in one query instead of opening each. Group by several columns and by time: " +
+      "'top 3 group by service, day(ts) with count' (hour(ts), day(ts), month(ts) in UTC; hour(ts, \"+02:00\") for another offset). " +
+      "Pass `query` to open and answer in one call.",
     inputSchema: {
       type: "object",
       properties: {

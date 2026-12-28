@@ -6,6 +6,7 @@
 //   * 7 Virtual Deterministic MCP Tools:
 //     jdogo_describe, jdogo_query, jdogo_slice, jdogo_lookup, jdogo_snapshot, jdogo_diff, jdogo_release
 // - Cross-Turn Stateful Delta Sync (UNCHANGED / typed +added/~changed/-removed patches)
+import { addBuckets, bucketQuery, emptyStats, withBuckets } from "./buckets";
 import { createHash, randomBytes } from "crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -1367,6 +1368,8 @@ export function executeVirtualTool(
 const DERIVED_ARG = "__jdogo_derived";
 /** Set on the inner query of a multi-column group by, so it is not rewritten twice. */
 const MULTI_ARG = "__jdogo_multi";
+/** Set on the inner query of a query with time buckets. */
+const BUCKET_ARG = "__jdogo_buckets";
 const DERIVED_COLS_ARG = "__jdogo_derived_columns";
 
 /** Labels a result computed over derived columns with the query as asked and how each column was made. */
@@ -1449,6 +1452,18 @@ export function queryRows(
     : {};
   let expr = rawExpr;
   let res = computeRows(expr, rows, { withRefs: true });
+  // time buckets (hour(ts), day(ts), month(ts)): the query over derived label columns, told back in its own words
+  if (!res.ok && args[BUCKET_ARG] !== true) {
+    const taken = new Set<string>();
+    for (const r of rows) for (const k in r) taken.add(k);
+    const bq = bucketQuery(rawExpr, taken);
+    if (bq && "error" in bq) return { isError: true, text: `jdogo_query: ${bq.error}` };
+    if (bq) {
+      const stats = emptyStats(bq.buckets);
+      const derived = addBuckets(rows, bq.buckets, stats);
+      return withBuckets(queryRows(ctx, derived, { ...args, expr: bq.expr, [BUCKET_ARG]: true }), rawExpr, bq.buckets, stats);
+    }
+  }
   // group by several columns: a one-column group by over an exact key (checked, ties handled), keys mapped back
   if (!res.ok && args[MULTI_ARG] !== true) {
     const taken = new Set<string>();

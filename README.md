@@ -311,6 +311,15 @@ the same answers as in memory, every op but `diff`. JSON files cannot be read ro
 include one. A query on data read from disk stops after `--query-timeout-seconds` (30) with no answer; reading a
 pattern's files stops between files at the same limit.
 
+Time buckets: `hour(ts)`, `day(ts)` and `month(ts)` work wherever a column does (`top 1 group by hour(ts) with count
+where service = "payments"`, `count where day(ts) = "2026-12-23"`, `group by service, day(ts)`), in memory and from
+disk. Values are ISO 8601 text (`2026-12-23`, `2026-12-23T16:05:09.123Z`, `2026-12-23 16:05+02:00`); a value with an
+offset is converted, one without is read as UTC, and buckets are in UTC unless the call names an offset
+(`hour(ts, "+02:00")`). Labels sort as text: `2026-12-23T16:00Z`, `2026-12-23`, `2026-12`. A value that is not such a
+time (a number included: seconds and milliseconds cannot be told apart) has no bucket and makes the answer
+`incomplete`; the answer's `time_buckets` says how many values were converted, had no zone, were missing or were not
+times.
+
 The lens server keeps reading requests while a call runs: it answers `ping` at once, and a client's
 `notifications/cancelled` stops the running call at its next run of rows or file (with no answer, as MCP asks) or
 drops a call still waiting its turn. A call sent with `_meta.progressToken` gets `notifications/progress` (rows or
