@@ -10,6 +10,7 @@ import { countTokens } from "./tokens";
 import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, raggedNote, quoteLongNumbers, typedRows } from "./table";
 import { IndexLimitError, STREAMED_OPS, StreamKind, StreamedTable, indexTable, readRows, streamedOp } from "./stream";
 import { encodeVerbatim } from "jdogo/prompt";
+import { DEFAULT_MAX_FILES, UnionFile, changedFiles, expandPattern, filesLines, isPattern, readUnion } from "./lens-union";
 
 export { parseDelimited, significantDigits, quoteLongNumbers, typedRows, estimateRowBytes } from "./table";
 
@@ -30,6 +31,8 @@ export interface LensConfig {
   maxMemoryBytes: number;
   contextDir?: string;
   sessionId?: string;
+  /** Most files one pattern may open (--max-files, default 200). */
+  maxFiles?: number;
 }
 
 // ------------------------------------------------------------------ parsing
@@ -133,11 +136,12 @@ export const LENS_TOOLS = [
     description:
       "Opens a table file as a JDogo handle: you get its columns, row count and one sample row, not the rows. Then answer with jdogo_ctx " +
       "(exact counts, sums, averages, group by, where, lookups, slices). Opening the file again reads it again. " +
-      "Pass `query` to open and answer in one call.",
+      "A pattern such as logs/*.jsonl opens every matching file as one table, with _file and _line on each row: " +
+      "ask about all of them in one query instead of opening each. Pass `query` to open and answer in one call.",
     inputSchema: {
       type: "object",
       properties: {
-        path: { type: "string", description: "A path from lens_list." },
+        path: { type: "string", description: "A path from lens_list, or a pattern over several files: * (any name), ** (any folders), ? and [abc], e.g. 'app/*.jsonl' or 'exports/**/*.csv'." },
         query: { type: "string", description: 'Optional: a jdogo_ctx query answered right after opening, e.g. \'sum(amount) where status = "paid"\' or \'top 3 group by region with count\'. The answer (exact, checked) follows the handle card; the handle stays open for more jdogo_ctx calls.' },
       },
       required: ["path"],
@@ -156,6 +160,8 @@ export class Lens {
   readonly store: ContextStore;
   /** Handles whose rows stay in the file (bigger than --max-memory-mb); the store holds their index's place. */
   private readonly streams = new Map<string, StreamedTable>();
+  /** Handles over several files (4.5A): the files and their size and modification time when they were read. */
+  private readonly unions = new Map<string, UnionFile[]>();
   constructor(readonly cfg: LensConfig) {
     this.store = new ContextStore({
       maxBytes: cfg.maxMemoryBytes, persistDir: cfg.contextDir, sessionId: cfg.sessionId,
@@ -189,13 +195,15 @@ export class Lens {
   call(name: string, args: Record<string, unknown>): { text: string; isError?: boolean } {
     // a streamed handle the store dropped (budget, release) frees its index too
     for (const h of this.streams.keys()) if (!this.store.has(h)) this.streams.delete(h);
+    for (const h of this.unions.keys()) if (!this.store.has(h)) this.unions.delete(h);
     if (name === "lens_list") {
       const files = listFiles(this.cfg.roots);
       if (!files.length) return { text: "No table files under the allowed folders." };
       return { text: files.map((f) => `${f.path}\t${f.bytes} bytes`).join("\n") + (files.length >= LIST_LIMIT ? `\n(first ${LIST_LIMIT} files)` : "") };
     }
     if (name === "lens_open") {
-      const opened = this.open(String(args.path ?? ""));
+      const path = String(args.path ?? "");
+      const opened = isPattern(path) ? this.openUnion(path) : this.open(path);
       const query = typeof args.query === "string" ? args.query.trim() : "";
       const handle = /ctx_[0-9a-f]{16}/.exec(opened.text)?.[0];
       if (opened.isError || !query || !handle) return opened;
@@ -213,6 +221,18 @@ export class Lens {
         return { isError: true, text: `Unsupported operation: freshness "${String(args.freshness)}" on a lens file handle. Lens file handles are not refreshed in 4.4; call lens_open again for the file's current contents.` };
       }
       const handle = typeof args.handle === "string" ? args.handle.trim() : "";
+      const files = this.unions.get(handle);
+      if (files) {
+        const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.slice("jdogo_".length);
+        if (op === "release") this.unions.delete(handle);
+        else {
+          // the answer would be about files as they were: say so instead of answering
+          const changed = changedFiles(files);
+          if (changed.length) {
+            return { isError: true, text: `Files changed since lens_open: ${changed.slice(0, 10).join(", ")}${changed.length > 10 ? ` and ${changed.length - 10} more` : ""}. Open the pattern again with lens_open for their current contents.` };
+          }
+        }
+      }
       const t = this.streams.get(handle);
       if (t) {
         const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.slice("jdogo_".length);
@@ -228,6 +248,41 @@ export class Lens {
       return executeVirtualTool(this.store, name, args, "readable");
     }
     return { isError: true, text: `Unknown tool: ${name}` };
+  }
+
+  /** 4.5A: every file matching a pattern, read into one in-memory handle with each row's file and line. */
+  private openUnion(pattern: string): { text: string; isError?: boolean } {
+    const max = this.cfg.maxFiles ?? DEFAULT_MAX_FILES;
+    const found = expandPattern(this.cfg.roots, pattern, max, LENS_EXTENSIONS, (p) => resolveInRoots(this.cfg.roots, p));
+    if ("error" in found) return { isError: true, text: found.error };
+    const big = found.files.find((f) => f.size > this.cfg.maxFileBytes);
+    if (big) return { isError: true, text: `${big.shown} is ${big.size} bytes, above the limit of ${this.cfg.maxFileBytes} (--max-file-mb).` };
+    const total = found.files.reduce((n, f) => n + f.size, 0);
+    if (total > this.cfg.maxMemoryBytes) {
+      return { isError: true, text: `The ${found.files.length} files matching ${pattern} hold ${total} bytes, more than the memory for open files (${this.cfg.maxMemoryBytes} bytes, --max-memory-mb); a pattern over files this large is not streamed from disk yet. Use a narrower pattern or raise --max-memory-mb.` };
+    }
+    const u = readUnion(found.files, this.cfg.maxMemoryBytes, estimateRowBytes);
+    if ("error" in u) return { isError: true, text: `Cannot open ${pattern}: ${u.error}` };
+    if (!u.rows.length) return { isError: true, text: `The files matching ${pattern} have no rows${u.incomplete ? ` (${u.incomplete})` : ""}.` };
+    const memBytes = Math.max(u.textBytes, estimateRowBytes(u.rows));
+    if (memBytes > this.cfg.maxMemoryBytes) {
+      return { isError: true, text: `The rows of the files matching ${pattern} need more than --max-memory-mb once parsed; use a narrower pattern or raise --max-memory-mb.` };
+    }
+    const key = createHash("sha256").update(found.files.map((f) => f.real).join("\0")).digest("hex").slice(0, 16);
+    const tool = `lens_open ${pattern}`;
+    const fingerprint = found.files.map((f) => `${f.real}\0${f.size}\0${f.mtimeMs}`).join("\n");
+    // opening the same pattern again keeps its handle (a new version), as opening the same file does
+    const { entry } = this.store.put(tool, key, u.rows, u.rows, undefined, fingerprint, Math.round(u.textBytes / 4), undefined, memBytes,
+      { persist: false, incomplete: u.incomplete });
+    if (!this.store.get(entry.handle)) {
+      return { isError: true, text: `The files matching ${pattern} could not be kept open within --max-memory-mb; raise it or use a narrower pattern.` };
+    }
+    this.unions.set(entry.handle, found.files);
+    const lines = [formatLazyHandle(entry, "readable"), ...filesLines(u)];
+    const notes = [...found.notes, ...u.notes];
+    if (u.incomplete) lines.push(`Incomplete: ${u.incomplete}. Answers say so instead of "passed".`);
+    if (notes.length) lines.push(`Note: ${notes.join("; ")}.`);
+    return { text: lines.join("\n") };
   }
 
   /** Drops an earlier handle of the same file when it is of the other kind (streamed or in memory) or streamed. */
@@ -360,12 +415,14 @@ export class Lens {
 export function parseLensArgs(args: string[]): LensConfig | string {
   const roots: string[] = [];
   let maxFileMb = DEFAULT_MAX_FILE_MB, maxMemMb = DEFAULT_MAX_MEMORY_MB, contextDir: string | undefined, sessionId: string | undefined;
+  let maxFiles = DEFAULT_MAX_FILES;
   for (let i = 0; i < args.length; i++) {
     const a = args[i], v = args[i + 1];
     if (a === "--root" && v) { roots.push(v); i++; }
     else if (a === "--max-file-mb" && v && Number(v) > 0) { maxFileMb = Number(v); i++; }
     else if (a === "--max-memory-mb" && v && Number(v) > 0) { maxMemMb = Number(v); i++; }
     else if (a === "--context-dir" && v) { contextDir = v; i++; }
+    else if (a === "--max-files" && v && Number.isInteger(Number(v)) && Number(v) > 0) { maxFiles = Number(v); i++; }
     else if (a === "--session-id" && v && /^[A-Za-z0-9_.-]{1,64}$/.test(v)) { sessionId = v; i++; }
     else if (/^--(refresh-(tools|policy|read-only|rate-limit|timeout-seconds)|freshness-info|clock-file)(=|$)/.test(a)) {
       // 4.4: refreshing file-backed handles (replaced or half-written files, schema changes, moved links) needs its
@@ -383,7 +440,7 @@ export function parseLensArgs(args: string[]): LensConfig | string {
       real.push(p);
     } catch { return `--root does not exist: ${r}`; }
   }
-  return { roots: real, maxFileBytes: maxFileMb * 1024 * 1024, maxMemoryBytes: maxMemMb * 1024 * 1024, contextDir, sessionId };
+  return { roots: real, maxFileBytes: maxFileMb * 1024 * 1024, maxMemoryBytes: maxMemMb * 1024 * 1024, contextDir, sessionId, maxFiles };
 }
 
 export const LENS_USAGE = `Usage: jdogo-mcp-proxy lens --root <folder> [--root <folder> ...] [options]
@@ -395,6 +452,7 @@ sample row and asks exact questions with jdogo_ctx. Read-only; only files under 
   --max-file-mb <N>      Largest file to open (default: ${DEFAULT_MAX_FILE_MB})
   --max-memory-mb <N>    Memory for open files (default: ${DEFAULT_MAX_MEMORY_MB}); the least recently used are closed first.
                          A CSV, TSV or JSONL file that does not fit is read from disk instead (every op but diff)
+  --max-files <N>        Most files one pattern (path: "logs/*.jsonl") may open as one table (default: ${DEFAULT_MAX_FILES})
   --context-dir <path>   Keep handles on disk; --session-id <id> to reuse them after a restart
 `;
 

@@ -2,6 +2,12 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## Unreleased
+
+- **`lens`: many files as one table (4.5A).** `lens_open {path: "logs/*.jsonl"}` opens every file the pattern matches (`*`, `**`, `?`, `[...]`, under the `--root` folders only) as one handle. Each row has `_file` and `_line` (its source line; for JSON its array position), renamed `_source_file`/`_source_line` if a file already uses those names. The card lists the files with row counts and reports columns missing from some files and columns whose type differs between files. An unreadable file, skipped JSONL lines or ragged CSV rows make answers `incomplete: ...`, never `passed`. Files are read in path order and once per real file (aliases and symlinks deduplicated; links out of the roots left out). A file changed or removed after opening makes `jdogo_ctx` refuse with the file names until the pattern is opened again (the same files keep the same handle). Limits: `--max-files` (default 200, checked before any file is read), `--max-file-mb` per file, `--max-memory-mb` for all of them; larger unions are refused, not streamed (a later step). One-file behaviour is unchanged.
+- Offline replay of the round 19 log questions (`scripts/replay-round19.js`, against the hub's generated week of logs): 7 of 8 answered, 0 wrong, 14 calls in all against 15.8 calls per question for one-file lens in round 19; the peak-hour question needs `hour(ts)` (planned).
+- Tests: `tests/lens-union.test.js` (answers against values computed from the generated rows, provenance including blank lines and quoted CSV newlines, mixed files, aliases, limits, changed files).
+
 ## 4.4.1 - 2026-12-27
 
 - **Arithmetic between columns is exact, and so is its check.** 4.4.0 computed derived columns (`price * qty`, `errors / requests`) in floating point and checked the answer against those same values, so `sum(price * qty)` over prices 0.1 and 0.2 with quantity 3 returned `0.90000000000000014`, and `count where price * qty > total` counted rows whose total was exactly right, both marked `verified: "passed"`. Now:
