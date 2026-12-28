@@ -211,9 +211,10 @@ try {
     r = lens.call("lens_open", { path: "many/*.csv" });
     assert.ok(!r.isError && r.text.includes("Files (201):") && r.text.includes(", and 181 more."), r.text.slice(0, 400));
     assert.strictEqual(ask(lens, handleOf(r.text), "sum(v)").value, 201);
+    // too big for memory: read from disk (section 11), and refused only when even the row index does not fit
     lens = new Lens({ ...cfg, maxMemoryBytes: 20_000 });
     r = lens.call("lens_open", { path: "app/*.jsonl" });
-    assert.ok(r.isError && /more than the memory for open files/.test(r.text), r.text);
+    assert.ok(r.isError && /too many rows to read from disk within --max-memory-mb/.test(r.text), r.text);
     lens = new Lens({ ...cfg, maxFileBytes: 1000 });
     r = lens.call("lens_open", { path: "app/*.jsonl" });
     assert.ok(r.isError && /above the limit of 1000 \(--max-file-mb\)/.test(r.text), r.text);
@@ -318,6 +319,135 @@ try {
     fs.writeFileSync(path.join(one, "d.csv"), "v\n6\n");
     o = lens.call("lens_open", { path: "one/*.csv" });
     assert.ok(o.isError && /matches more than 1 files/.test(o.text), o.text);
+  }
+
+  // ---- 11. streamed from disk: the same answers as in memory, file and line kept, one memory budget ------------------
+  {
+    const small = { ...cfg, maxMemoryBytes: 200_000, streamUnions: true };
+    const same = (pattern, queries, check) => {
+      const mem = new Lens(cfg), disk = new Lens(small);
+      const om = mem.call("lens_open", { path: pattern }), od = disk.call("lens_open", { path: pattern });
+      assert.ok(!om.isError && !om.text.includes("streamed"), om.text);
+      assert.ok(!od.isError && od.text.includes(" streamed)") && od.text.includes("Streamed from disk"), od.text);
+      assert.ok(disk.isStreamed(handleOf(od.text)));
+      // the same card facts: files, row counts, source columns, notes, incompleteness
+      const facts = (t) => t.split("\n").filter((l) => /^(Files|Each row|Incomplete|Note):/.test(l)).join("\n");
+      assert.strictEqual(facts(od.text), facts(om.text));
+      for (const q of queries) {
+        const a = ask(mem, handleOf(om.text), q), b = ask(disk, handleOf(od.text), q);
+        assert.deepStrictEqual(b.value, a.value, `${pattern} ${q}: disk ${JSON.stringify(b.value)} vs memory ${JSON.stringify(a.value)}`);
+        assert.strictEqual(b.verified, a.verified, `${pattern} ${q}: ${b.verified} vs ${a.verified}`);
+        assert.strictEqual(b.complete !== false, a.complete !== false);
+      }
+      if (check) check(disk, handleOf(od.text));
+    };
+    const probe = all.filter((r) => r._line > 5)[40];
+    same("app/*.jsonl", [
+      'count where service = "checkout" and status >= 500 and status <= 599',
+      "top 5 group by service with count where status >= 500 and status <= 599 and _file = \"app/2026-12-22.jsonl\"",
+      "count_distinct(user_id) where status = 503",
+      "top 7 group by _file with count",
+      'avg(latency_ms) where route = "/api/pay"',
+      "sum(latency_ms)", "min(ts)", "max(latency_ms) where service = \"auth\"",
+      `sum(_line) where request_id = "${probe.request_id}"`,
+      "count where _line > 100",
+    ], (lens, h) => {
+      // median needs every value in memory: within this tiny budget it is refused with the reason, as for one file
+      const med = ask(lens, h, "median(latency_ms)");
+      assert.ok(med.error && /needs all its rows in memory/.test(med.error), JSON.stringify(med));
+      // slice and lookup carry the file and line too
+      const sl = lens.call("jdogo_ctx", { op: "slice", handle: h, offset: all.length - 1, limit: 5 });
+      assert.ok(sl.text.includes("app/2026-12-24.jsonl") && sl.text.includes("end of dataset"), sl.text);
+      const lk = lens.call("jdogo_ctx", { op: "lookup", handle: h, field: "request_id", value: probe.request_id });
+      assert.ok(lk.text.includes(probe._file) && lk.text.includes(String(probe._line)), lk.text);
+    });
+    same("mix/*.jsonl", ['count where region = "eu"', "sum(id)", "count where region is null"]);
+    same("own/*.csv", ['sum(_line) where _file = "mine.txt"', 'sum(v) where _source_file = "own/y.csv"', 'sum(_source_line) where _source_file = "own/y.csv"']);
+    same("csv/*.csv", ["sum(_line) where id = 1", "sum(_line) where id = 2", "sum(_line) where id = 3"]);
+    same("deep/**/*.csv", ["sum(v)"]);
+
+    // exact arithmetic between columns is kept on disk
+    const money = path.join(root, "money");
+    fs.mkdirSync(money);
+    fs.writeFileSync(path.join(money, "a.csv"), "price,qty,total\n0.1,3,0.3\n");
+    fs.writeFileSync(path.join(money, "b.csv"), "price,qty,total\n0.2,3,0.6\n");
+    same("money/*.csv", ["sum(price * qty)", "count where price * qty > total"]);
+    {
+      const disk = new Lens(small);
+      const h = handleOf(disk.call("lens_open", { path: "money/*.csv" }).text);
+      const a = ask(disk, h, "sum(price * qty)");
+      assert.ok(a.value === 0.9 || a.value === "0.9", JSON.stringify(a));
+      assert.strictEqual(ask(disk, h, "count where price * qty > total").value, 0);
+    }
+
+    // a JSON file cannot be read row by row: a pattern over too much data that includes one is refused, by name
+    const jd = path.join(root, "jsondisk");
+    fs.mkdirSync(jd);
+    fs.writeFileSync(path.join(jd, "a.jsonl"), all.slice(0, 2000).map((r) => JSON.stringify(r)).join("\n"));
+    fs.writeFileSync(path.join(jd, "b.json"), JSON.stringify(all.slice(0, 10)));
+    let r = new Lens(small).call("lens_open", { path: "jsondisk/*" });
+    assert.ok(r.isError && /jsondisk\/b\.json is JSON, which cannot be read row by row/.test(r.text), r.text);
+
+    // a file changed after opening: refused on disk too
+    const ch = path.join(root, "changing2");
+    fs.mkdirSync(ch);
+    const half = Math.floor(all.length / 2);
+    fs.writeFileSync(path.join(ch, "a.jsonl"), all.slice(0, half).map((x) => JSON.stringify(x)).join("\n") + "\n");
+    fs.writeFileSync(path.join(ch, "b.jsonl"), all.slice(half).map((x) => JSON.stringify(x)).join("\n") + "\n");
+    const disk = new Lens(small);
+    const h = handleOf(disk.call("lens_open", { path: "changing2/*.jsonl" }).text);
+    assert.ok(disk.isStreamed(h));
+    assert.strictEqual(ask(disk, h, "count").value, all.length);
+    fs.appendFileSync(path.join(ch, "b.jsonl"), JSON.stringify(all[0]) + "\n");
+    r = disk.call("jdogo_ctx", { op: "query", handle: h, expr: "count" });
+    assert.ok(r.isError && /Files changed since lens_open: changing2\/b\.jsonl/.test(r.text), r.text);
+    const h2 = handleOf(disk.call("lens_open", { path: "changing2/*.jsonl" }).text);
+    assert.notStrictEqual(h2, h, "changed files on disk: a new handle");
+    assert.strictEqual(ask(disk, h2, "count").value, all.length + 1);
+    // the same unchanged files opened again: the same handle, still answering
+    assert.strictEqual(handleOf(disk.call("lens_open", { path: "changing2/*.jsonl" }).text), h2);
+    assert.strictEqual(ask(disk, h2, "count").value, all.length + 1);
+  }
+
+  // ---- 12. timeouts: a query on disk stops between runs of rows, reading files stops between files ----------------
+  {
+    const big = path.join(root, "bigone");
+    fs.mkdirSync(big);
+    fs.writeFileSync(path.join(big, "one.csv"), "id,v\n" + Array.from({ length: 40000 }, (_, i) => `${i},${i % 97}`).join("\n") + "\n");
+    fs.writeFileSync(path.join(big, "two.csv"), "id,v\n" + Array.from({ length: 40000 }, (_, i) => `${i},${i % 89}`).join("\n") + "\n");
+    const realNow = Date.now;
+    // a clock that moves one second each time it is read: the deadline passes partway through the rows
+    const ticking = () => { let t = realNow(); Date.now = () => (t += 1000); };
+    try {
+      for (const [label, conf, pattern] of [["one streamed file", { ...cfg, maxMemoryBytes: 600_000 }, "bigone/one.csv"], ["a streamed union", { ...cfg, maxMemoryBytes: 1_200_000, streamUnions: true }, "bigone/*.csv"]]) {
+        const lens = new Lens({ ...conf, queryTimeoutSeconds: 5 });
+        const o = lens.call("lens_open", { path: pattern });
+        const h = handleOf(o.text);
+        assert.ok(lens.isStreamed(h), `${label}: ${o.text.slice(0, 200)}`);
+        const total = pattern.includes("*") ? 80000 : 40000;
+        assert.strictEqual(ask(lens, h, "count").value, total);
+        ticking();
+        const r = lens.call("jdogo_ctx", { op: "query", handle: h, expr: "sum(v)" });
+        Date.now = realNow;
+        const m = /stopped after 5 s \(--query-timeout-seconds\) having read (\d+) of (\d+) rows; nothing was answered/.exec(r.text);
+        assert.ok(r.isError && m, `${label}: ${r.text}`);
+        assert.ok(Number(m[1]) > 0 && Number(m[1]) < total, `${label}: stopped partway (${m[1]} of ${total})`);
+        ticking();
+        const lk = lens.call("jdogo_ctx", { op: "lookup", handle: h, field: "id", value: 39999 });
+        Date.now = realNow;
+        assert.ok(lk.isError && /stopped after 5 s/.test(lk.text), lk.text);
+        // with time to spare the same query answers
+        assert.strictEqual(ask(lens, h, "count where v = 0").verified, "passed");
+      }
+      // reading a pattern's files stops between files, and nothing is opened
+      const lens = new Lens({ ...cfg, streamUnions: true, queryTimeoutSeconds: 1.5 });
+      ticking();
+      const o = lens.call("lens_open", { path: "bigone/*.csv" });
+      Date.now = realNow;
+      assert.ok(o.isError && /Stopped reading the files matching bigone\/\*\.csv after 1\.5 s \(--query-timeout-seconds\), 1 of 2 files indexed; nothing was opened/.test(o.text), o.text);
+    } finally { Date.now = realNow; }
+    assert.strictEqual(parseLensArgs(["--root", root, "--query-timeout-seconds", "2.5"]).queryTimeoutSeconds, 2.5);
+    assert.strictEqual(parseLensArgs(["--root", root]).queryTimeoutSeconds, 30);
   }
 
   console.log("✓ lens over many files: one handle, exact answers, file and line on every row, limits, changed files");

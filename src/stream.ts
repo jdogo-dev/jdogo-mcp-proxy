@@ -4,7 +4,7 @@
 import { closeSync, fstatSync, openSync, readSync, statSync } from "fs";
 import { encode } from "jdogo";
 import { runCompute, verifyResult } from "jdogo/compute";
-import { DistinctAccumulator, ExactTotal, GroupAccumulator, GroupSpec, UngroupableError, computeRows, groupSpec, parses, pickGroups } from "./aggregate";
+import { DistinctAccumulator, ExactTotal, GroupAccumulator, GroupSpec, UngroupableError, groupSpec, parses, pickGroups } from "./aggregate";
 import { encodeVerbatim } from "jdogo/prompt";
 import { LONG_WHOLE_TEXT, VirtualToolResult, incompleteReasons, normalizeQueryExpr, qualifyVerification, queryRows } from "./context";
 import { ColumnKind, ColumnKinds, estimateOneRowBytes, longNote, parseDelimited, quoteLongNumbers, raggedNote, typeRow, typedCell, uniqueColumns, EXACT_DIGITS } from "./table";
@@ -31,6 +31,82 @@ export interface StreamedTable {
   incomplete?: string;
   /** Memory the handle keeps (the offsets), charged against --max-memory-mb. */
   indexBytes: number;
+  /** 4.5A: a table over several files, read from each in turn (offsets, kind and kinds are then unused). */
+  union?: StreamedUnion;
+}
+
+export interface UnionMember {
+  t: StreamedTable;
+  /** The file as the agent sees it (the value of the file column). */
+  shown: string;
+  /** The union row number of this file's first row. */
+  start: number;
+  /** lines[i]: the source line of the file's row i. */
+  lines: Uint32Array;
+}
+
+export interface StreamedUnion {
+  members: UnionMember[];
+  /** Every column of every file, in first-seen order (a row lacking one has null there). */
+  dataColumns: string[];
+  fileColumn: string;
+  lineColumn: string;
+}
+
+/** The members a range of union rows covers, each with its own from..to. */
+function* memberRanges(u: StreamedUnion, from: number, to: number): Generator<{ m: UnionMember; a: number; b: number }> {
+  for (const m of u.members) {
+    const a = Math.max(0, from - m.start), b = Math.min(m.t.rowCount, to - m.start);
+    if (b > a) yield { m, a, b };
+  }
+}
+
+/** A member's rows as union rows: every asked column (null where the file lacks it), with its file and line. */
+function unionRows(u: StreamedUnion, m: UnionMember, a: number, rows: Record<string, unknown>[], cols?: string[]): Record<string, unknown>[] {
+  const want = cols ?? [...u.dataColumns, u.fileColumn, u.lineColumn];
+  return rows.map((r, i) => {
+    const o: Record<string, unknown> = {};
+    for (const c of want) {
+      if (c === u.fileColumn) o[c] = m.shown;
+      else if (c === u.lineColumn) o[c] = m.lines[a + i];
+      else o[c] = c in r ? r[c] : null;
+    }
+    return o;
+  });
+}
+
+/** The columns to read from a member file for the asked union columns (the source columns are not in the file). */
+const memberCols = (u: StreamedUnion, cols?: string[]) => cols?.filter((c) => c !== u.fileColumn && c !== u.lineColumn);
+
+/**
+ * The 1-based line where each row of an indexed file starts (\n, \r\n and \r each end a line), from one more pass over
+ * its bytes. 4 bytes a row, charged with the index.
+ */
+export function rowLines(t: StreamedTable, readBytes: number): Uint32Array {
+  const out = new Uint32Array(t.rowCount);
+  const fd = openSync(t.path, "r");
+  try {
+    const buf = Buffer.alloc(readBytes);
+    let line = 1, pos = 0, j = 0, pendingCR = false;
+    while (j < t.rowCount) {
+      const n = readSync(fd, buf, 0, buf.length, pos);
+      if (n === 0) break;
+      for (let k = 0; k < n && j < t.rowCount; k++) {
+        const at = pos + k;
+        while (j < t.rowCount && t.offsets[j] === at) out[j++] = line;
+        if (j >= t.rowCount) break;
+        const c = buf[k];
+        if (pendingCR) { pendingCR = false; if (c === 10) continue; }
+        if (c === 10) line++;
+        else if (c === 13) { line++; pendingCR = true; }
+      }
+      pos += n;
+    }
+    while (j < t.rowCount) out[j++] = line;
+  } finally {
+    closeSync(fd);
+  }
+  return out;
 }
 
 export class IndexLimitError extends Error {}
@@ -286,6 +362,11 @@ export function readRows(t: StreamedTable, from: number, to: number, cols?: stri
   from = Math.max(0, from);
   to = Math.min(t.rowCount, to);
   if (to <= from) return [];
+  if (t.union) {
+    const u = t.union, out: Record<string, unknown>[] = [];
+    for (const { m, a, b } of memberRanges(u, from, to)) out.push(...unionRows(u, m, a, readRows(m.t, a, b, memberCols(u, cols)), cols));
+    return out;
+  }
   const st = statSync(t.path);
   if (st.size !== t.size || st.mtimeMs !== t.mtimeMs) {
     throw new Error(`${t.path} changed since it was opened; open it again with lens_open`);
@@ -339,6 +420,15 @@ export function readRows(t: StreamedTable, from: number, to: number, cols?: stri
 
 /** Rows from..to in runs of at most about maxBytes of file each (a single longer row is one run). */
 export function* rowBatches(t: StreamedTable, from: number, to: number, maxBytes: number, cols?: string[]): Generator<{ start: number; rows: Record<string, unknown>[] }> {
+  if (t.union) {
+    const u = t.union;
+    for (const { m, a, b } of memberRanges(u, from, to)) {
+      for (const batch of rowBatches(m.t, a, b, maxBytes, memberCols(u, cols))) {
+        yield { start: m.start + batch.start, rows: unionRows(u, m, batch.start, batch.rows, cols) };
+      }
+    }
+    return;
+  }
   to = Math.min(t.rowCount, to);
   let j = Math.max(0, from);
   while (j < to) {
@@ -363,6 +453,19 @@ export interface StreamOpContext {
   readBytes: number;
   ttlSeconds: number;
   mode: "readable" | "compact";
+  /** When the operation must stop (Date.now() milliseconds), checked between runs of rows; none when absent. */
+  deadline?: number;
+  /** The seconds the deadline allows, for the message. */
+  timeoutSeconds?: number;
+}
+
+/** Thrown between runs of rows when an operation passes its deadline: no partial answer is given. */
+export class QueryTimeoutError extends Error {}
+
+function checkDeadline(c: StreamOpContext, rowsRead: number, total: number): void {
+  if (c.deadline !== undefined && Date.now() > c.deadline) {
+    throw new QueryTimeoutError(`stopped after ${c.timeoutSeconds ?? "?"} s (--query-timeout-seconds) having read ${rowsRead} of ${total} rows; nothing was answered. Narrow the query with where, or raise --query-timeout-seconds.`);
+  }
 }
 
 export const STREAMED_OPS = ["query", "lookup", "slice", "describe", "snapshot", "release"];
@@ -436,6 +539,7 @@ function* parts(t: StreamedTable, c: StreamOpContext, cols: string[] | null): Ge
   let chunk: Record<string, unknown>[] = [];
   let bytes = 0, start = 0, idx = 0;
   for (const b of rowBatches(t, 0, t.rowCount, c.readBytes, cols ?? undefined)) {
+    checkDeadline(c, b.start, t.rowCount);
     for (const r of b.rows) {
       const pb = estimateOneRowBytes(r);
       if (chunk.length && (bytes + pb > budget || chunk.length >= PART_ROWS)) {
@@ -475,7 +579,11 @@ function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string
       }
     }
   } catch (e) {
-    return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${(e as Error).message}` };
+    // arithmetic between columns (price * qty) is not in the one-pass grammar: it takes the next path, where the
+    // exact arithmetic of an in-memory handle runs over the columns it names (4.4.1 returned this parse error)
+    if (!/Parse error|Unexpected character/.test((e as Error).message)) {
+      return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${(e as Error).message}` };
+    }
   }
 
   // 2. anything else (median, ratio, group by several columns): the columns the query names, for every row, when they
@@ -490,6 +598,7 @@ function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string
     const rows: Record<string, unknown>[] = [];
     let fits = true, projectedBytes = 0;
     outer: for (const b of rowBatches(t, 0, t.rowCount, c.readBytes, all ? undefined : cols)) {
+      checkDeadline(c, b.start, t.rowCount);
       for (const r of b.rows) {
         const p = project(r);
         projectedBytes += estimateOneRowBytes(p);
@@ -500,10 +609,10 @@ function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string
     if (fits) return queryRows({ handle: c.handle, version: 1, tool: c.tool, incomplete: t.incomplete }, rows, args);
   }
   const sample = readRows(t, 0, Math.min(t.rowCount, 200)).map(project);
-  const probe = computeRows(normalized, sample);
-  if (!probe.ok && probe.error && !/tie|non-numeric/i.test(probe.error)) {
-    return { isError: true, text: `jdogo_query error on ${c.handle} (v1): ${probe.error}` };
-  }
+  // a query that is wrong on any rows says so; one that only needs more memory gets the reason below. The probe runs
+  // as an in-memory handle would (so arithmetic between columns parses)
+  const probe = queryRows({ handle: c.handle, version: 1, tool: c.tool }, sample, args);
+  if (probe.isError && !/tie|non-numeric/i.test(probe.text)) return probe;
   const why = t.rowCount > COMPUTE_MAX_ROWS
     ? `the file has ${t.rowCount} rows, more than the ${COMPUTE_MAX_ROWS} one query can hold at once`
     : `the columns it uses (${cols.join(", ") || "none"}) need more than ${budget} bytes in memory, half of --max-memory-mb`;
@@ -722,6 +831,7 @@ export function streamedOp(t: StreamedTable, c: StreamOpContext, op: string, arg
       const matches: Record<string, unknown>[] = [];
       let totalMatches = 0;
       for (const b of rowBatches(t, 0, t.rowCount, c.readBytes)) {
+        checkDeadline(c, b.start, t.rowCount);
         for (const r of b.rows) {
           const v = getPath(r, field);
           if (v === target || (typeof v === "number" && typeof target === "string" && String(v) === target)) {

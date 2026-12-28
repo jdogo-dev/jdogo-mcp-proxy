@@ -3,22 +3,27 @@
 // against one lens handle over every daily file, with the queries an agent would write. No model is involved: this
 // checks that the answers are reachable in few calls before any paid agent run.
 //
-//   node scripts/replay-round19.js <folder holding app/*.jsonl> <logs_tasks.json>
+//   node scripts/replay-round19.js <folder holding app/*.jsonl> <logs_tasks.json> [--stream]
+//
+// --stream reads the files from disk (as when they do not fit in --max-memory-mb) with an 8 MB budget.
 //
 // The folder is written by make_lens_logs.py (seed 4401) in the hub; it is not committed.
 "use strict";
 const fs = require("fs");
 const { Lens } = require("../dist/lens");
 
-const [folder, tasksPath] = process.argv.slice(2);
+const [folder, tasksPath] = process.argv.slice(2).filter((a) => a !== "--stream");
+const stream = process.argv.includes("--stream");
 if (!folder || !tasksPath) { console.error("usage: replay-round19.js <lens_logs folder> <logs_tasks.json>"); process.exit(2); }
 const tasks = Object.fromEntries(JSON.parse(fs.readFileSync(tasksPath, "utf8")).map((t) => [t.id, t]));
-const lens = new Lens({ roots: [fs.realpathSync(folder)], maxFileBytes: 256 << 20, maxMemoryBytes: 512 << 20 });
+const lens = new Lens({ roots: [fs.realpathSync(folder)], maxFileBytes: 256 << 20, maxMemoryBytes: (stream ? 8 : 512) << 20, streamUnions: stream });
 const FIVE = "status >= 500 and status <= 599";
 
 let calls = 0;
 const open = (query) => { calls++; return lens.call("lens_open", { path: "app/*.jsonl", ...(query ? { query } : {}) }); };
-const handle = /ctx_[0-9a-f]{16}/.exec(open().text)[0];
+const first = open().text;
+const handle = /ctx_[0-9a-f]{16}/.exec(first)[0];
+console.log(stream ? (lens.isStreamed(handle) ? "read from disk (8 MB budget)\n" : "NOT STREAMED\n") : "in memory\n");
 const ask = (expr) => {
   calls++;
   const r = lens.call("jdogo_ctx", { op: "query", handle, expr });

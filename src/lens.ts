@@ -8,9 +8,9 @@ import { createInterface } from "readline";
 import { ContextStore, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
 import { countTokens } from "./tokens";
 import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, raggedNote, quoteLongNumbers, typedRows } from "./table";
-import { IndexLimitError, STREAMED_OPS, StreamKind, StreamedTable, indexTable, readRows, streamedOp } from "./stream";
+import { IndexLimitError, STREAMED_OPS, StreamKind, StreamedTable, indexTable, readRows, rowLines, streamedOp } from "./stream";
 import { encodeVerbatim } from "jdogo/prompt";
-import { DEFAULT_MAX_FILES, UnionFile, changedFiles, expandPattern, filesLines, isPattern, readUnion } from "./lens-union";
+import { DEFAULT_MAX_FILES, UnionFile, changedFiles, expandPattern, filesLines, isPattern, readUnion, streamedUnion } from "./lens-union";
 
 export { parseDelimited, significantDigits, quoteLongNumbers, typedRows, estimateRowBytes } from "./table";
 
@@ -18,6 +18,7 @@ export const LENS_EXTENSIONS = [".csv", ".tsv", ".json", ".jsonl", ".ndjson"];
 const DEFAULT_MAX_FILE_MB = 256;
 const DEFAULT_MAX_MEMORY_MB = 512;
 const LIST_LIMIT = 500;
+const DEFAULT_QUERY_TIMEOUT_SECONDS = 30;
 /** Bytes read from the start of a large file to tell whether its rows fit in memory before it is parsed. */
 const SAMPLE_BYTES = 1024 * 1024;
 /** Peak memory of an in-memory handle (parsing, then queries) as a multiple of its estimated rows. */
@@ -35,6 +36,10 @@ export interface LensConfig {
   maxFiles?: number;
   /** Discovery bounds for patterns (tests): folder depth (16) and folder entries looked at (100,000). */
   discovery?: { maxDepth?: number; maxEntries?: number };
+  /** Longest a query on a handle read from disk, or the reading of a pattern's files, may run (--query-timeout-seconds, default 30). */
+  queryTimeoutSeconds?: number;
+  /** Read every pattern from disk even when it fits in memory (tests compare the two paths). */
+  streamUnions?: boolean;
 }
 
 // ------------------------------------------------------------------ parsing
@@ -164,11 +169,17 @@ export class Lens {
   private readonly streams = new Map<string, StreamedTable>();
   /** Handles over several files (4.5A): the files and their size and modification time when they were read. */
   private readonly unions = new Map<string, UnionFile[]>();
+  /** The card of each union read from disk, shown again when the same unchanged files are opened again. */
+  private readonly unionCards = new Map<string, string>();
   constructor(readonly cfg: LensConfig) {
     this.store = new ContextStore({
       maxBytes: cfg.maxMemoryBytes, persistDir: cfg.contextDir, sessionId: cfg.sessionId,
       maxVersionsPerHandle: 4,
     });
+  }
+
+  private get timeoutSeconds(): number {
+    return this.cfg.queryTimeoutSeconds ?? DEFAULT_QUERY_TIMEOUT_SECONDS;
   }
 
   /** Bytes read from a file at a time when indexing or scanning it. */
@@ -197,7 +208,7 @@ export class Lens {
   call(name: string, args: Record<string, unknown>): { text: string; isError?: boolean } {
     // a streamed handle the store dropped (budget, release) frees its index too
     for (const h of this.streams.keys()) if (!this.store.has(h)) this.streams.delete(h);
-    for (const h of this.unions.keys()) if (!this.store.has(h)) this.unions.delete(h);
+    for (const h of this.unions.keys()) if (!this.store.has(h)) { this.unions.delete(h); this.unionCards.delete(h); }
     if (name === "lens_list") {
       const files = listFiles(this.cfg.roots);
       if (!files.length) return { text: "No table files under the allowed folders." };
@@ -245,6 +256,7 @@ export class Lens {
           return streamedOp(t, {
             handle, tool: this.store.get(handle)!.tool, workBytes: Math.floor(this.cfg.maxMemoryBytes / 2),
             readBytes: this.readBytes, ttlSeconds: Math.round(this.store.ttlMillis / 1000), mode: "readable",
+            deadline: Date.now() + this.timeoutSeconds * 1000, timeoutSeconds: this.timeoutSeconds,
           }, op, args);
         }
       }
@@ -260,23 +272,26 @@ export class Lens {
     if ("error" in found) return { isError: true, text: found.error };
     const big = found.files.find((f) => f.size > this.cfg.maxFileBytes);
     if (big) return { isError: true, text: `${big.shown} is ${big.size} bytes, above the limit of ${this.cfg.maxFileBytes} (--max-file-mb).` };
+    // in memory when the rows fit (as for one file), else read from disk: one index per file, one memory budget
     const total = found.files.reduce((n, f) => n + f.size, 0);
-    if (total > this.cfg.maxMemoryBytes) {
-      return { isError: true, text: `The ${found.files.length} files matching ${pattern} hold ${total} bytes, more than the memory for open files (${this.cfg.maxMemoryBytes} bytes, --max-memory-mb); a pattern over files this large is not streamed from disk yet. Use a narrower pattern or raise --max-memory-mb.` };
+    const predicted = found.files.reduce((n, f) => n + (streamKind(f.real) ? this.predictParsedBytes(f.real, f.size) : f.size), 0);
+    if (this.cfg.streamUnions || total > this.cfg.maxMemoryBytes || predicted > this.cfg.maxMemoryBytes) {
+      return this.openStreamedUnion(pattern, found, `the files (${total} bytes) need more than --max-memory-mb once parsed`);
     }
     const u = readUnion(found.files, this.cfg.maxMemoryBytes, estimateRowBytes);
-    if ("error" in u) return { isError: true, text: `Cannot open ${pattern}: ${u.error}` };
+    if ("error" in u) return this.openStreamedUnion(pattern, found, "the files' rows need more than --max-memory-mb once parsed");
     // a search that may have missed files: every answer says incomplete
     if (found.incomplete.length) u.incomplete = [...found.incomplete, ...(u.incomplete ? [u.incomplete] : [])].join("; ");
     if (!u.rows.length) return { isError: true, text: `The files matching ${pattern} have no rows${u.incomplete ? ` (${u.incomplete})` : ""}.` };
     const memBytes = Math.max(u.textBytes, estimateRowBytes(u.rows));
     if (memBytes > this.cfg.maxMemoryBytes) {
-      return { isError: true, text: `The rows of the files matching ${pattern} need more than --max-memory-mb once parsed; use a narrower pattern or raise --max-memory-mb.` };
+      return this.openStreamedUnion(pattern, found, "the files' rows need more than --max-memory-mb once parsed");
     }
     const key = createHash("sha256").update(found.files.map((f) => f.real).join("\0")).digest("hex").slice(0, 16);
     const tool = `lens_open ${pattern}`;
     const fingerprint = found.files.map((f) => `${f.real}\0${f.size}\0${f.mtimeMs}`).join("\n");
     // opening the same pattern again keeps its handle (a new version), as opening the same file does
+    this.dropPrevious(tool, key, false);
     const { entry } = this.store.put(tool, key, u.rows, u.rows, undefined, fingerprint, Math.round(u.textBytes / 4), undefined, memBytes,
       { persist: false, incomplete: u.incomplete });
     if (!this.store.get(entry.handle)) {
@@ -290,12 +305,89 @@ export class Lens {
     return { text: lines.join("\n") };
   }
 
+  /** A pattern whose files do not fit in memory: each file indexed (row offsets and lines), rows read from disk. */
+  private openStreamedUnion(pattern: string, found: { files: UnionFile[]; notes: string[]; incomplete: string[] }, why: string): { text: string; isError?: boolean } {
+    const json = found.files.find((f) => !streamKind(f.real));
+    if (json) {
+      return { isError: true, text: `The files matching ${pattern} need more than --max-memory-mb, so they are read from disk, and ${json.shown} is JSON, which cannot be read row by row. Save it as JSONL, leave it out of the pattern, or raise --max-memory-mb.` };
+    }
+    const key = createHash("sha256").update(found.files.map((f) => f.real).join("\0")).digest("hex").slice(0, 16);
+    const tool = `lens_open ${pattern}`;
+    // the same files, none changed, already open from disk: the same handle, without reading them again
+    const prev = this.store.getByCall(tool, key);
+    const prevFiles = prev && this.streams.has(prev.handle) ? this.unions.get(prev.handle) : undefined;
+    const card = prev && this.unionCards.get(prev.handle);
+    if (prev && prevFiles && card && this.store.get(prev.handle) && !changedFiles(prevFiles).length &&
+        prevFiles.length === found.files.length && prevFiles.every((f, i) => f.real === found.files[i].real && f.size === found.files[i].size && f.mtimeMs === found.files[i].mtimeMs)) {
+      return { text: card };
+    }
+    const budget = this.cfg.maxMemoryBytes;
+    const deadline = Date.now() + this.timeoutSeconds * 1000;
+    let used = 0, done = 0;
+    const members: { t: StreamedTable; shown: string; lines: Uint32Array }[] = [];
+    const failed: { shown: string; error: string }[] = [];
+    for (const f of found.files) {
+      // checked between files: indexing one file is a single pass that is not interrupted
+      if (Date.now() > deadline) {
+        return { isError: true, text: `Stopped reading the files matching ${pattern} after ${this.timeoutSeconds} s (--query-timeout-seconds), ${done} of ${found.files.length} files indexed; nothing was opened. Use a narrower pattern or raise --query-timeout-seconds.` };
+      }
+      done++;
+      let t: StreamedTable;
+      try {
+        t = indexTable(f.real, streamKind(f.real)!, { maxIndexBytes: Math.max(8, budget - used), readBytes: this.readBytes });
+      } catch (e) {
+        if (e instanceof IndexLimitError) {
+          return { isError: true, text: `The files matching ${pattern} have too many rows to read from disk within --max-memory-mb (the row index of all of them, 12 bytes a row, must fit). Use a narrower pattern or raise --max-memory-mb.` };
+        }
+        failed.push({ shown: f.shown, error: (e as Error).message });
+        continue;
+      }
+      const lines = rowLines(t, this.readBytes);
+      used += t.indexBytes + lines.byteLength;
+      if (used > budget) {
+        return { isError: true, text: `The files matching ${pattern} have too many rows to read from disk within --max-memory-mb (the row index of all of them, 12 bytes a row, must fit). Use a narrower pattern or raise --max-memory-mb.` };
+      }
+      members.push({ t, shown: f.shown, lines });
+    }
+    const su = streamedUnion(pattern, members, failed);
+    const incomplete = [...found.incomplete, ...(su.incomplete ? [su.incomplete] : [])].join("; ") || undefined;
+    if (incomplete) su.table.incomplete = incomplete; else delete su.table.incomplete;
+    if (!su.table.rowCount) return { isError: true, text: `The files matching ${pattern} have no rows${incomplete ? ` (${incomplete})` : ""}.` };
+    this.dropPrevious(tool, key, true);
+    const sample = readRows(su.table, 0, 1);
+    const memBytes = su.table.indexBytes + estimateRowBytes(sample) + 1024;
+    const fingerprint = found.files.map((f) => `${f.real}\0${f.size}\0${f.mtimeMs}`).join("\n");
+    const { entry } = this.store.put(tool, key, sample, sample, undefined, fingerprint, Math.round(su.table.size / 4), undefined, memBytes, { persist: false, incomplete });
+    if (!this.store.get(entry.handle)) {
+      return { isError: true, text: `The files matching ${pattern} could not be kept open within --max-memory-mb; raise it or use a narrower pattern.` };
+    }
+    this.streams.set(entry.handle, su.table);
+    this.unions.set(entry.handle, found.files);
+    let sampleText: string;
+    try { sampleText = encodeVerbatim(sample); } catch { sampleText = JSON.stringify(sample); }
+    const lines = [
+      `JDogo Lazy Context Handle: ${entry.handle} (jcp/1.0 v1 tool=${tool} rows=${su.table.rowCount} streamed)`,
+      `Schema: ${su.table.fieldTypes}`,
+      `Sample(1/${su.table.rowCount}): ${sampleText}`,
+      `Streamed from disk because ${why}: every op except diff works, reading the rows it needs.`,
+      `Use \`jdogo_ctx\` (handle="${entry.handle}", op=${STREAMED_OPS.join("|")}).`,
+      ...filesLines(su),
+    ];
+    if (incomplete) lines.push(`Incomplete: ${incomplete}. Answers say so instead of "passed".`);
+    const notes = [...found.notes, ...su.notes];
+    if (notes.length) lines.push(`Note: ${notes.join("; ")}.`);
+    this.unionCards.set(entry.handle, lines.join("\n"));
+    return { text: lines.join("\n") };
+  }
+
   /** Drops an earlier handle of the same file when it is of the other kind (streamed or in memory) or streamed. */
   private dropPrevious(tool: string, key: string, streamedNext: boolean): void {
     const prev = this.store.getByCall(tool, key);
     if (prev && (streamedNext || this.streams.has(prev.handle))) {
       this.store.release(prev.handle);
       this.streams.delete(prev.handle);
+      this.unions.delete(prev.handle);
+      this.unionCards.delete(prev.handle);
     }
   }
 
@@ -420,7 +512,7 @@ export class Lens {
 export function parseLensArgs(args: string[]): LensConfig | string {
   const roots: string[] = [];
   let maxFileMb = DEFAULT_MAX_FILE_MB, maxMemMb = DEFAULT_MAX_MEMORY_MB, contextDir: string | undefined, sessionId: string | undefined;
-  let maxFiles = DEFAULT_MAX_FILES;
+  let maxFiles = DEFAULT_MAX_FILES, queryTimeoutSeconds = DEFAULT_QUERY_TIMEOUT_SECONDS;
   for (let i = 0; i < args.length; i++) {
     const a = args[i], v = args[i + 1];
     if (a === "--root" && v) { roots.push(v); i++; }
@@ -428,6 +520,7 @@ export function parseLensArgs(args: string[]): LensConfig | string {
     else if (a === "--max-memory-mb" && v && Number(v) > 0) { maxMemMb = Number(v); i++; }
     else if (a === "--context-dir" && v) { contextDir = v; i++; }
     else if (a === "--max-files" && v && Number.isInteger(Number(v)) && Number(v) > 0) { maxFiles = Number(v); i++; }
+    else if (a === "--query-timeout-seconds" && v && Number(v) > 0) { queryTimeoutSeconds = Number(v); i++; }
     else if (a === "--session-id" && v && /^[A-Za-z0-9_.-]{1,64}$/.test(v)) { sessionId = v; i++; }
     else if (/^--(refresh-(tools|policy|read-only|rate-limit|timeout-seconds)|freshness-info|clock-file)(=|$)/.test(a)) {
       // 4.4: refreshing file-backed handles (replaced or half-written files, schema changes, moved links) needs its
@@ -445,7 +538,7 @@ export function parseLensArgs(args: string[]): LensConfig | string {
       real.push(p);
     } catch { return `--root does not exist: ${r}`; }
   }
-  return { roots: real, maxFileBytes: maxFileMb * 1024 * 1024, maxMemoryBytes: maxMemMb * 1024 * 1024, contextDir, sessionId, maxFiles };
+  return { roots: real, maxFileBytes: maxFileMb * 1024 * 1024, maxMemoryBytes: maxMemMb * 1024 * 1024, contextDir, sessionId, maxFiles, queryTimeoutSeconds };
 }
 
 export const LENS_USAGE = `Usage: jdogo-mcp-proxy lens --root <folder> [--root <folder> ...] [options]
@@ -458,6 +551,8 @@ sample row and asks exact questions with jdogo_ctx. Read-only; only files under 
   --max-memory-mb <N>    Memory for open files (default: ${DEFAULT_MAX_MEMORY_MB}); the least recently used are closed first.
                          A CSV, TSV or JSONL file that does not fit is read from disk instead (every op but diff)
   --max-files <N>        Most files one pattern (path: "logs/*.jsonl") may open as one table (default: ${DEFAULT_MAX_FILES})
+  --query-timeout-seconds <N>  Longest a query on a file read from disk may run, and the reading of a pattern's
+                         files (default: ${DEFAULT_QUERY_TIMEOUT_SECONDS}); past it nothing is answered
   --context-dir <path>   Keep handles on disk; --session-id <id> to reuse them after a restart
 `;
 

@@ -5,6 +5,7 @@ import { readdirSync, readFileSync, statSync } from "fs";
 import { extname, isAbsolute, join, relative, sep } from "path";
 import { extractRows } from "./context";
 import { EXACT_DIGITS, longNote, parseDelimited, quoteLongNumbers, raggedNote, typedRows } from "./table";
+import type { StreamedTable } from "./stream";
 
 /** Most files one pattern may open (--max-files). */
 export const DEFAULT_MAX_FILES = 200;
@@ -260,7 +261,7 @@ export function readUnion(files: UnionFile[], budgetBytes: number, estimate: (ro
       const r = rowsWithLines(f.real, text);
       estBytes += estimate(r.rows) + r.rows.length * 64; // the two source columns
       if (estBytes > budgetBytes) {
-        return { error: `the rows of the files matched so far (${files.indexOf(f) + 1} of ${files.length}) need more than --max-memory-mb once parsed; a pattern over files this large is not streamed from disk yet. Use a narrower pattern or raise --max-memory-mb.` };
+        return { error: `the rows of the files matched so far (${files.indexOf(f) + 1} of ${files.length}) need more than --max-memory-mb once parsed` };
       }
       parsed.push({ f, ...r });
     } catch (e) {
@@ -328,8 +329,83 @@ export function readUnion(files: UnionFile[], budgetBytes: number, estimate: (ro
   };
 }
 
+/**
+ * Indexed files (each a streamed table with its row lines) as one streamed table: rows are read from each file in
+ * turn with their file and line. The same columns, notes and incompleteness as readUnion gives for the same files in
+ * memory, from the index instead of the rows.
+ */
+export function streamedUnion(
+  pattern: string, members: { t: StreamedTable; shown: string; lines: Uint32Array }[], failed: { shown: string; error: string }[],
+): { table: StreamedTable; perFile: UnionTable["perFile"]; fileColumn: string; lineColumn: string; notes: string[]; incomplete?: string } {
+  // field types per file: "name:num|str?" entries, as compactFieldTypes writes them
+  const parse = (ft: string) => {
+    const m = new Map<string, { types: string[]; nullable: boolean }>();
+    for (const part of ft ? ft.split(",") : []) {
+      const k = part.lastIndexOf(":");
+      if (k < 0) continue;
+      let ts = part.slice(k + 1);
+      const nullable = ts.endsWith("?");
+      if (nullable) ts = ts.slice(0, -1);
+      m.set(part.slice(0, k), { types: ts === "null" ? [] : ts.split("|"), nullable: nullable || ts === "null" });
+    }
+    return m;
+  };
+  const columns: string[] = [];
+  const seen = new Set<string>();
+  const perMember = members.map((x) => ({ x, ft: parse(x.t.fieldTypes) }));
+  for (const { x } of perMember) for (const c of x.t.columns) if (!seen.has(c)) { seen.add(c); columns.push(c); }
+  const fileColumn = freeName("file", seen), lineColumn = freeName("line", seen);
+  const NAME: Record<string, string> = { num: "number", str: "text", bool: "boolean", obj: "object", arr: "array" };
+  const merged: string[] = [];
+  const notes: string[] = [];
+  const list = (fs: string[]) => (fs.length <= 3 ? fs.join(", ") : `${fs.slice(0, 3).join(", ")} and ${fs.length - 3} more`);
+  const missing: string[] = [];
+  for (const c of columns) {
+    const types: string[] = [];
+    const byType = new Map<string, string[]>();
+    let nullable = false;
+    for (const { x, ft } of perMember) {
+      const f = ft.get(c);
+      if (!f || !x.t.columns.includes(c)) { if (x.t.rowCount) nullable = true; continue; }
+      nullable ||= f.nullable;
+      for (const t of f.types) {
+        if (!types.includes(t)) types.push(t);
+        if (!byType.has(t)) byType.set(t, []);
+        byType.get(t)!.push(x.shown);
+      }
+    }
+    if (perMember.some(({ x }) => x.t.rowCount && !x.t.columns.includes(c))) missing.push(c);
+    merged.push(`${c}:${types.length ? types.join("|") : "null"}${nullable && types.length ? "?" : ""}`);
+    if (byType.size > 1) notes.push(`column ${c} has different types across files (${[...byType].map(([t, fs]) => `${NAME[t] ?? t} in ${list(fs)}`).join("; ")}): a comparison with a number skips text values`);
+  }
+  if (missing.length) notes.push(`not in every file (null where missing): ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? ` and ${missing.length - 10} more` : ""}`);
+  if (fileColumn !== "_file" || lineColumn !== "_line") notes.push(`a file already has a _file or _line column, so the source columns are ${fileColumn} and ${lineColumn}`);
+  const incomplete: string[] = [];
+  for (const f of failed) incomplete.push(`${f.shown} could not be read (${f.error}) and is left out`);
+  let start = 0;
+  const unionMembers = members.map((x) => {
+    const m = { t: x.t, shown: x.shown, start, lines: x.lines };
+    start += x.t.rowCount;
+    if (x.t.incomplete) incomplete.push(`${x.shown}: ${x.t.incomplete}`);
+    for (const n of x.t.notes) if (n !== x.t.incomplete) notes.push(`${x.shown}: ${n}`);
+    return m;
+  });
+  const perFile = [...members.map((x) => ({ shown: x.shown, rows: x.t.rowCount })), ...failed.map((f) => ({ shown: f.shown, rows: -1, error: f.error }))]
+    .sort((a, b) => (a.shown < b.shown ? -1 : a.shown > b.shown ? 1 : 0));
+  const table: StreamedTable = {
+    path: pattern, kind: members[0]?.t.kind ?? "jsonl",
+    size: members.reduce((n, x) => n + x.t.size, 0), mtimeMs: 0, offsets: new Float64Array(1), rowCount: start,
+    columns: [...columns, fileColumn, lineColumn],
+    fieldTypes: [...merged, `${fileColumn}:str`, `${lineColumn}:num`].join(","),
+    notes: [], ...(incomplete.length ? { incomplete: incomplete.join("; ") } : {}),
+    indexBytes: members.reduce((n, x) => n + x.t.indexBytes + x.lines.byteLength, 0),
+    union: { members: unionMembers, dataColumns: columns, fileColumn, lineColumn },
+  };
+  return { table, perFile, fileColumn, lineColumn, notes, ...(incomplete.length ? { incomplete: incomplete.join("; ") } : {}) };
+}
+
 /** The card lines that name the files: up to 20 with their row counts, then how many more. */
-export function filesLines(t: UnionTable): string[] {
+export function filesLines(t: Pick<UnionTable, "perFile" | "fileColumn" | "lineColumn">): string[] {
   const shown = t.perFile.slice(0, FILES_SHOWN).map((f) => `${f.shown} (${f.rows < 0 ? "unreadable" : `${f.rows} rows`})`);
   const more = t.perFile.length > FILES_SHOWN ? `, and ${t.perFile.length - FILES_SHOWN} more` : "";
   return [

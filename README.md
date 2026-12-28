@@ -301,8 +301,15 @@ The card lists the files with their row counts, and says which columns are missi
 which have different types across files. A file that cannot be read, or has lines that could not be read, makes every
 answer `incomplete: ...` instead of `passed`. Files are read once, in path order; two names for one file count once.
 If a file changes after `lens_open`, `jdogo_ctx` refuses to answer from the old rows and asks to open the pattern
-again (same files: same handle, new version). Limits: at most `--max-files` (200) files, each within `--max-file-mb`,
-all within `--max-memory-mb`; a pattern over more data than that is refused (it is not streamed from disk yet).
+again (same files: same handle, new version). A path that names an existing file opens that file even if its name
+holds pattern characters (`order[1].csv`). Discovery searches only folders the pattern can reach; a folder that could
+hold a match but cannot be listed, or lies more than 16 folders deep, makes every answer `incomplete`, and a search
+that looks at more than 100,000 folder entries is refused. Limits: at most `--max-files` (200) distinct files (links
+to one file count once), each within `--max-file-mb`. When the files do not fit in `--max-memory-mb` they are read
+from disk like one large file: one index per file (row offsets and lines, 12 bytes a row) within one memory budget,
+the same answers as in memory, every op but `diff`. JSON files cannot be read row by row, so such a pattern must not
+include one. A query on data read from disk stops after `--query-timeout-seconds` (30) with no answer; reading a
+pattern's files stops between files at the same limit.
 
 | Option | Default | What it does |
 |---|---|---|
@@ -310,6 +317,7 @@ all within `--max-memory-mb`; a pattern over more data than that is refused (it 
 | `--max-file-mb <N>` | `256` | Largest file to open |
 | `--max-memory-mb <N>` | `512` | Memory for open files; the least recently used close first. A CSV, TSV or JSONL file that does not fit is read from disk (below) |
 | `--max-files <N>` | `200` | Most files one pattern may open as one table (unreleased, 4.5) |
+| `--query-timeout-seconds <N>` | `30` | Longest a query on data read from disk may run, and the reading of a pattern's files; past it nothing is answered (unreleased, 4.5) |
 | `--context-dir <path>` | none | Keep handles on disk; with `--session-id <id>` they survive a restart |
 
 **Files bigger than `--max-memory-mb` (since 4.2).** A CSV, TSV or JSONL file that does not fit in memory (on disk,
