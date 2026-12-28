@@ -325,7 +325,10 @@ times. `hour(ts)` compared with a number is the hour of the day, 0-23, in the ca
 Other spellings the lens accepts: `ts like "2026-12-24T14:%"` (a prefix ending in `%`, read as the range of text it
 matches; other `like` patterns are an error that says what to write), `status in (500, 503)` as well as
 `in [500, 503]`, and the aggregate or `where` before `group by` with several columns (`count where status >= 500 group
-by service, _file`, `top 5 where status >= 500 group by service, day(ts)`).
+by service, _file`, `top 5 where status >= 500 group by service, day(ts)`), several aggregates in one query
+(`min(ts), max(ts) where service = "payments"`: each value is checked on its own and listed in `values`), and
+`order by` at the end (by the value it changes nothing, `asc` turns `top` into `bottom`; any other `order by` is
+dropped and the answer says so in `ignored`).
 
 The lens server keeps reading requests while a call runs: it answers `ping` at once, and a client's
 `notifications/cancelled` stops the running call at its next run of rows or file (with no answer, as MCP asks) or

@@ -7,6 +7,7 @@ const os = require("os");
 const path = require("path");
 const { likePrefix, inParens, normalizeQueryExpr } = require("../dist/context");
 const { bucketQuery } = require("../dist/buckets");
+const { splitAggregates, splitOrderBy } = require("../dist/spellings");
 const { Lens } = require("../dist/lens");
 
 // ---- the rewrites on their own
@@ -34,6 +35,13 @@ assert.ok(/gives dates like/.test(bucketQuery("count where day(ts) = 24", cols).
 assert.ok(/gives months like/.test(bucketQuery("count where month(ts) >= 12", cols).error));
 const both = bucketQuery("top 3 group by hour(ts) with count where hour(ts) >= 9", cols);
 assert.deepStrictEqual(both.buckets.map((b) => b.fn), ["hour", "hour_of_day"]);
+
+assert.deepStrictEqual(splitAggregates('min(ts), max(ts) where svc = "a, b"'), ['min(ts) where svc = "a, b"', 'max(ts) where svc = "a, b"']);
+assert.deepStrictEqual(splitAggregates("count, count distinct(svc)"), ["count", "count distinct(svc)"]);
+assert.strictEqual(splitAggregates("min(ts)"), null);
+assert.strictEqual(splitAggregates("top 3 group by a, b with count"), null);
+assert.deepStrictEqual(splitOrderBy("top 3 group by svc with count order by count desc"), { expr: "top 3 group by svc with count", by: "count", dir: "desc" });
+assert.strictEqual(splitOrderBy('count where note = "order by x"'), null);
 
 // ---- on rows, in memory and from disk
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "jdogo-spell-"));
@@ -113,10 +121,33 @@ try {
     got.tw = ask("top 100 where status >= 500 group by svc, day(ts) with count");
     assert.strictEqual(got.tw.groups.reduce((s, g) => s + g.value, 0), count((r) => r.status >= 500), label);
     assert.deepStrictEqual(got.tw.group_columns, ["svc", "day(ts)"], label);
+    // several aggregates: each value checked on its own
+    got.mm = ask('min(ts), max(ts) where svc = "pay"');
+    const payTs = all.filter((r) => r.svc === "pay").map((r) => r.ts).sort();
+    assert.deepStrictEqual(got.mm.values.map((v) => [v.aggregate, v.value]), [["min(ts)", payTs[0]], ["max(ts)", payTs[payTs.length - 1]]], label);
+    assert.strictEqual(got.mm.verified, "passed", label);
+    got.ca = ask("count, count distinct(svc) where status >= 500");
+    assert.deepStrictEqual(got.ca.values.map((v) => v.value), [count((r) => r.status >= 500), new Set(all.filter((r) => r.status >= 500).map((r) => r.svc)).size], label);
+    // order by: by value changes nothing, asc turns top into bottom, anything else is dropped and said
+    const scores = new Map();
+    for (const r of all.filter((x) => x.status >= 500)) scores.set(r.svc, (scores.get(r.svc) || 0) + 1);
+    const byScore = [...scores].sort((x, y) => y[1] - x[1]).map(([k]) => k);
+    got.od = ask("top 2 group by svc with count where status >= 500 order by count desc");
+    assert.deepStrictEqual(got.od.value, byScore.slice(0, 2), label);
+    assert.strictEqual(got.od.ignored, undefined, label);
+    got.oa = ask("top 1 group by svc with count where status >= 500 order by count asc");
+    assert.strictEqual(got.oa.value, byScore[byScore.length - 1], label);
+    got.on = ask("count where status >= 500 group by svc order by svc");
+    assert.strictEqual(got.on.value, byScore[0], label);
+    assert.ok(/groups are listed by their value/.test(got.on.ignored), `${label}: ${JSON.stringify(got.on)}`);
+    // one column, the aggregate first: a group by (from disk it once read "group by svc" as part of a count's filter)
+    got.c1 = ask("count where status >= 500 group by svc");
+    assert.strictEqual(got.c1.value, byScore[0], label);
+    assert.strictEqual(got.c1.verified, "passed", label);
     seen.push(got);
   }
   assert.deepStrictEqual(seen[1], seen[0], "the same answers in memory and from disk");
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }
-console.log("✓ query spellings from round 21: hour(ts) = 14 as the hour of the day, like with a prefix, in (...), aggregate or where before group by a, b; the same in memory and from disk");
+console.log("✓ query spellings from round 21: hour(ts) = 14 as the hour of the day, like with a prefix, in (...), aggregate or where before group by, several aggregates, order by; the same in memory and from disk");

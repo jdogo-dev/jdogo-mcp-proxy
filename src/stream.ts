@@ -2,6 +2,7 @@
 // offset where each row starts, the column types, the schema), then a row or a run of rows is read from disk when
 // an operation needs it. Rows read this way are the same values an in-memory handle holds (see table.ts).
 import { addBuckets, bucketQuery, emptyStats, withBuckets } from "./buckets";
+import { runSpelled } from "./spellings";
 import { closeSync, fstatSync, openSync, readSync, statSync } from "fs";
 import { encode } from "jdogo";
 import { runCompute, verifyResult } from "jdogo/compute";
@@ -565,6 +566,9 @@ function simpleAggregate(expr: string): { agg: string; col?: string; where?: str
   if (!m) return null;
   const agg = m[1].toLowerCase();
   if ((agg === "count") !== (m[2] === undefined)) return null;
+  // "count where ... group by service" is a group by, not a count with that text as its filter: counted part by part
+  // it answered with a tie no group had (since 4.5A's first build; round 21)
+  if (m[3] && /\bby\b/i.test(m[3].replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""'))) return null;
   return { agg, col: m[2], where: m[3] };
 }
 
@@ -922,7 +926,7 @@ export function streamedOp(t: StreamedTable, c: StreamOpContext, op: string, arg
         text: `${c.handle} (v1) lookup ${field}=${JSON.stringify(target)}: showing ${matches.length} of ${totalMatches} match(es)\n${encodeRows(matches, c.mode)}`,
       };
     }
-    if (op === "query") return streamedQuery(t, c, args);
+    if (op === "query") return runSpelled(args, (a) => streamedQuery(t, c, a)) ?? streamedQuery(t, c, args);
   } catch (e) {
     return { isError: true, text: `jdogo_${op} error on ${c.handle}: ${(e as Error).message}` };
   }

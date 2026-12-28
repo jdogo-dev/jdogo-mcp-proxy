@@ -677,7 +677,8 @@ export function runLens(args: string[]): number {
         send({ jsonrpc: "2.0", id, result: {
           protocolVersion: (m.params?.protocolVersion as string) || "2025-06-18", capabilities: { tools: {} },
           serverInfo: { name: "jdogo-lens", version: require("../package.json").version },
-          instructions: "Use lens_open to open a table file (its description names them; lens_list lists them too) and answer with jdogo_ctx, or pass `query` to lens_open to open and answer in one call.",
+          // round 21: agy has the model read this before any call; one-call answers save it a turn per question
+          instructions: "Answer in one call: lens_open with `path` and `query`, e.g. {\"path\": \"app/*.jsonl\", \"query\": \"count where status >= 500\"}. A pattern opens every matching file as one table with a _file column. The files are reachable only through these tools. For more queries on the same files, use jdogo_ctx on the handle lens_open returns; lens_list lists the files.",
         } });
         return;
       // answered at once, even while a call runs: the client can tell the server is alive

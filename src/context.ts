@@ -7,6 +7,7 @@
 //     jdogo_describe, jdogo_query, jdogo_slice, jdogo_lookup, jdogo_snapshot, jdogo_diff, jdogo_release
 // - Cross-Turn Stateful Delta Sync (UNCHANGED / typed +added/~changed/-removed patches)
 import { addBuckets, bucketQuery, emptyStats, withBuckets } from "./buckets";
+import { runSpelled } from "./spellings";
 import { renameColumns, renameInText } from "./rename";
 import { createHash, randomBytes } from "crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "fs";
@@ -1353,7 +1354,9 @@ export function executeVirtualTool(
   }
 
   if (name === "jdogo_query") {
-    return queryRows({ handle, version: snap.version, tool: entry.tool, pagedArgs: snap.pagedArgs, incomplete: snap.incomplete }, snap.rows, args);
+    const at = { handle, version: snap.version, tool: entry.tool, pagedArgs: snap.pagedArgs, incomplete: snap.incomplete };
+    // several aggregates in one query, order by (spellings.ts): each part as a query of its own
+    return runSpelled(args, (a) => queryRows(at, snap.rows, a)) ?? queryRows(at, snap.rows, args);
   }
 
   if (name === "jdogo_slice") {
