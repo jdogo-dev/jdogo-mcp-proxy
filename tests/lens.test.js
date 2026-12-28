@@ -67,7 +67,9 @@ try {
   const r = spawnSync(process.execPath, [path.join(__dirname, "..", "dist", "cli.js"), "lens", "--root", root], { input: msgs, encoding: "utf8" });
   const out = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
   assert.strictEqual(out.length, 4);
-  assert.deepStrictEqual(out[1].result.tools.map((x) => x.name), ["lens_list", "lens_open", "jdogo_ctx"]);
+  // one file, named in lens_open's description: lens_list is not offered (round 21), and the instructions say so
+  assert.deepStrictEqual(out[1].result.tools.map((x) => x.name), ["lens_open", "jdogo_ctx"]);
+  assert.ok(/lens_open's description names the files/.test(out[0].result.instructions) && !/lens_list/.test(out[0].result.instructions));
   assert.ok(out[2].result.content[0].text.startsWith("JDogo Lazy Context Handle"));
   assert.strictEqual(out[3].error.code, -32601);
 } finally {
@@ -731,6 +733,8 @@ console.log("✓ lens 4.3.1: every accepted group-by spelling gets the same grou
     for (let i = 0; i < 41; i++) fs.writeFileSync(path.join(many, `f${i}.csv`), "a\n1\n");
     const m = new Lens({ roots: [many], maxFileBytes: 1e9, maxMemoryBytes: 512 * MB });
     assert.ok(!/Files:/.test(m.tools().find((t) => t.name === "lens_open").description));
+    assert.deepStrictEqual(m.tools().map((t) => t.name), ["lens_list", "lens_open", "jdogo_ctx"], "too many to name: lens_list is offered");
+    assert.ok(/lens_list lists the files/.test(m.instructions()));
     fs.rmSync(many, { recursive: true, force: true });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

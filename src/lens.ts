@@ -7,7 +7,7 @@ import { extname, isAbsolute, join, relative, resolve, sep } from "path";
 import { createInterface } from "readline";
 import { Worker, isMainThread, parentPort, workerData } from "worker_threads";
 import { getHeapStatistics } from "v8";
-import { ContextStore, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
+import { ContextStore, REFS_ARG, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
 import { countTokens } from "./tokens";
 import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, raggedNote, quoteLongNumbers, typedRows } from "./table";
 import { IndexLimitError, STREAMED_OPS, StreamKind, StreamedTable, indexTable, readRows, rowLines, streamedOp } from "./stream";
@@ -167,6 +167,36 @@ export const LENS_TOOLS = [
   ...VIRTUAL_TOOLS,
 ];
 
+/** Answers list three row references in the lens (the rest are a lookup away; round 21: refs were 24% of answers). */
+const LENS_REFS = 3;
+function lensArgs(name: string, args: Record<string, unknown>): Record<string, unknown> {
+  return name === "jdogo_ctx" && args.op === "query" && args[REFS_ARG] === undefined ? { ...args, [REFS_ARG]: LENS_REFS } : args;
+}
+
+/** lens_open's path hint without lens_list, for when that tool is not offered. */
+function renamePathHint(schema: unknown): unknown {
+  const s = schema as { properties?: Record<string, { description?: string }> };
+  const path = s.properties?.path;
+  if (!path?.description) return schema;
+  return { ...s, properties: { ...s.properties, path: { ...path, description: path.description.replace("A path from lens_list", "A file named above") } } };
+}
+
+/**
+ * A preview written as a query ("head 5", "first 5 rows", "sample", "schema", "columns", "describe"; round 21: Gemini
+ * opened with these and lost a turn to the parse error) as the op that answers it: slice of N rows (5 by default, at
+ * most 50) or describe. Any other query is left as it is.
+ */
+export function previewArgs(name: string, args: Record<string, unknown>): Record<string, unknown> {
+  if (name !== "jdogo_ctx" || args.op !== "query" || typeof args.expr !== "string") return args;
+  const e = args.expr.trim().replace(/;$/, "").trim();
+  if (/^(?:schema|columns|describe|fields)$/i.test(e)) return { ...args, op: "describe", expr: undefined };
+  const m = /^(?:(?:head|first|top|sample|preview|show)(?:\s+(\d{1,3}))?(?:\s+rows?)?|(?:limit|rows)\s+(\d{1,3}))$/i.exec(e);
+  if (!m) return args;
+  if (/^top\b/i.test(e) && !/\brows?$/i.test(e)) return args; // "top 5" without "rows" is the grammar's own
+  const n = Math.min(50, Math.max(1, Number(m[1] ?? m[2] ?? 5)));
+  return { ...args, op: "slice", offset: 0, limit: n, expr: undefined };
+}
+
 /** The kind of streamed handle a file can have when it does not fit in memory, or null (JSON cannot be streamed). */
 function streamKind(path: string): StreamKind | null {
   const ext = extname(path).toLowerCase();
@@ -201,13 +231,26 @@ export class Lens {
    * The tools, with the files to open named in lens_open's description when there are few: the agent then opens one
    * directly instead of calling lens_list first (one model round trip fewer).
    */
-  tools(): typeof LENS_TOOLS {
+  tools(): Array<{ name: string; description: string; inputSchema: unknown }> {
     const files = listFiles(this.cfg.roots);
     if (!files.length || files.length > FILES_IN_DESCRIPTION) return LENS_TOOLS;
     const kb = (b: number) => (b < 1024 * 1024 ? `${Math.max(1, Math.round(b / 1024))} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`);
-    return LENS_TOOLS.map((t) => t.name !== "lens_open" ? t : {
-      ...t, description: `${t.description} Files: ${files.map((f) => `${f.path} (${kb(f.bytes)})`).join(", ")}.`,
+    // the files are named here, so lens_list is not offered: in round 21 models called it first in 50-90% of runs,
+    // a model turn for a list they already had (it still answers if called)
+    return LENS_TOOLS.filter((t) => t.name !== "lens_list").map((t) => t.name !== "lens_open" ? t : {
+      ...t,
+      description: `${t.description} Files: ${files.map((f) => `${f.path} (${kb(f.bytes)})`).join(", ")}.`,
+      inputSchema: renamePathHint(t.inputSchema),
     });
+  }
+
+  /** The server's instructions: lens_list is named only when it is offered. */
+  instructions(): string {
+    const files = listFiles(this.cfg.roots);
+    const listed = files.length > 0 && files.length <= FILES_IN_DESCRIPTION;
+    return "Answer in one call: lens_open with `path` and `query`, e.g. {\"path\": \"app/*.jsonl\", \"query\": \"count where status >= 500\"}. "
+      + "A pattern opens every matching file as one table with a _file column. The files are reachable only through these tools. "
+      + `For more queries on the same files, use jdogo_ctx on the handle lens_open returns${listed ? "; lens_open's description names the files." : "; lens_list lists the files."}`;
   }
 
   /** Whether the handle reads its rows from disk (for tests and diagnostics). */
@@ -225,7 +268,7 @@ export class Lens {
   call(name: string, args: Record<string, unknown>, hooks?: LensCallHooks): { text: string; isError?: boolean } {
     const outer = this.hooks;
     if (hooks) this.hooks = hooks;
-    try { return this.callNow(name, args); } finally { this.hooks = outer; }
+    try { return this.callNow(name, lensArgs(name, previewArgs(name, args))); } finally { this.hooks = outer; }
   }
 
   private callNow(name: string, args: Record<string, unknown>): { text: string; isError?: boolean } {
@@ -246,7 +289,7 @@ export class Lens {
       if (opened.isError || !query || !handle) return opened;
       // open and answer in one call: every call is a model round trip, and the agent benchmark showed most of an
       // agent's tokens go to resending its context on each one
-      const answer = this.call("jdogo_ctx", { op: "query", handle, expr: query });
+      const answer = this.call("jdogo_ctx", { op: "query", handle, expr: query });  // previews too (head 5, schema)
       if (!answer.isError) return { text: `${opened.text}\n\nQuery: ${query}\n${answer.text}` };
       // 4.4.1: the file opened but the query failed. Say so at the tool level (isError) and in a status line a
       // client can parse, so automated recovery does not mistake the card for an answer; the handle stays open.
@@ -678,7 +721,7 @@ export function runLens(args: string[]): number {
           protocolVersion: (m.params?.protocolVersion as string) || "2025-06-18", capabilities: { tools: {} },
           serverInfo: { name: "jdogo-lens", version: require("../package.json").version },
           // round 21: agy has the model read this before any call; one-call answers save it a turn per question
-          instructions: "Answer in one call: lens_open with `path` and `query`, e.g. {\"path\": \"app/*.jsonl\", \"query\": \"count where status >= 500\"}. A pattern opens every matching file as one table with a _file column. The files are reachable only through these tools. For more queries on the same files, use jdogo_ctx on the handle lens_open returns; lens_list lists the files.",
+          instructions: new Lens(cfg).instructions(),
         } });
         return;
       // answered at once, even while a call runs: the client can tell the server is alive

@@ -824,6 +824,11 @@ export interface VirtualToolResult {
  * - "[top|bottom [N]] group by <col> [where <cond>]" (no aggregate) -> "[top|bottom [N]] group by <col> with count [where <cond>]"
  * - "[rank | top [N] | bottom [N]] group by <col> <agg>" (missing 'with') -> "... group by <col> with <agg>"
  */
+/** How many row references an answer lists (row_refs_total counts them all): 20, or what the caller asks for. */
+export const REFS_ARG = "__jdogo_refs";
+const refsShown = (args: Record<string, unknown>) =>
+  typeof args[REFS_ARG] === "number" && Number.isInteger(args[REFS_ARG]) && (args[REFS_ARG] as number) >= 0 ? (args[REFS_ARG] as number) : 20;
+
 const AGG = "count\\s+distinct\\([^)]+\\)|(?:count|sum|avg|min|max|median)\\s*\\([^)]+\\)|count";
 const COLS = "[A-Za-z_][A-Za-z0-9_.]*(?:\\s*,\\s*[A-Za-z_][A-Za-z0-9_.]*)*";
 const sameAgg = (a: string, b: string) => a.replace(/\s+/g, "").toLowerCase() === b.replace(/\s+/g, "").toLowerCase();
@@ -1752,7 +1757,8 @@ export function queryRows(
     verified: verification,
     ...partialFields,
     ...(zeroHints ? { hint: zeroHints } : {}),
-    ...(res.row_refs ? { row_refs: res.row_refs.slice(0, 20), row_refs_total: res.row_refs.length } : {}),
+    // the lens shows three (round 21: refs were 24% of its answers); the proxy keeps 20, as its frozen transcripts pin
+    ...(res.row_refs ? { row_refs: res.row_refs.slice(0, refsShown(args)), row_refs_total: res.row_refs.length } : {}),
   };
   return { text: JSON.stringify(payload), verified: verification === "passed" };
 }

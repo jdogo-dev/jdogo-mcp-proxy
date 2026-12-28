@@ -80,7 +80,9 @@ try {
       const r = lens.call("jdogo_ctx", { op: "query", handle: h, expr });
       assert.ok(!r.isError, `${label} ${expr}: ${r.text}`);
       const o = JSON.parse(r.text);
-      for (const k of ["handle", "streamed", "row_refs", "row_refs_total", "expr"]) delete o[k];
+      o.refs_shown = o.row_refs === undefined ? undefined : o.row_refs.length; // checked below; from disk there are none
+      if (o.refs_shown !== undefined) assert.ok(o.refs_shown <= 3, `${label} ${expr}: ${o.refs_shown} row refs`);
+      for (const k of ["handle", "streamed", "row_refs", "row_refs_total", "expr", "refs_shown"]) delete o[k];
       return o;
     };
     const got = {};
@@ -144,6 +146,17 @@ try {
     got.c1 = ask("count where status >= 500 group by svc");
     assert.strictEqual(got.c1.value, byScore[0], label);
     assert.strictEqual(got.c1.verified, "passed", label);
+    // previews written as queries: rows or the columns, never a parse error
+    const head = lens.call("jdogo_ctx", { op: "query", handle: h, expr: "head 3" });
+    assert.ok(!head.isError && /slice: rows 1\.\.3 of/.test(head.text), `${label}: ${head.text.slice(0, 120)}`);
+    const first = lens.call("lens_open", { path: "*.jsonl", query: "first 2 rows" });
+    assert.ok(!first.isError && /slice: rows 1\.\.2 of/.test(first.text), `${label}: ${first.text.slice(-200)}`);
+    const schema = lens.call("jdogo_ctx", { op: "query", handle: h, expr: "schema" });
+    assert.ok(!schema.isError && /svc/.test(schema.text) && /status/.test(schema.text), `${label}: ${schema.text.slice(0, 120)}`);
+    assert.ok(Array.isArray(ask("top 5 group by svc with count").value), `${label}: top 5 stays the grammar's`);
+    // an answer lists three row references and counts them all
+    const refs = ask("count where status >= 500");
+    if (refs.row_refs !== undefined) assert.ok(refs.row_refs.length <= 3, label);
     seen.push(got);
   }
   assert.deepStrictEqual(seen[1], seen[0], "the same answers in memory and from disk");
