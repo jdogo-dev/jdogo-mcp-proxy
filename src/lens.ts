@@ -33,6 +33,8 @@ export interface LensConfig {
   sessionId?: string;
   /** Most files one pattern may open (--max-files, default 200). */
   maxFiles?: number;
+  /** Discovery bounds for patterns (tests): folder depth (16) and folder entries looked at (100,000). */
+  discovery?: { maxDepth?: number; maxEntries?: number };
 }
 
 // ------------------------------------------------------------------ parsing
@@ -203,7 +205,8 @@ export class Lens {
     }
     if (name === "lens_open") {
       const path = String(args.path ?? "");
-      const opened = isPattern(path) ? this.openUnion(path) : this.open(path);
+      // a file whose name holds pattern characters (order[1].csv) opens as that file: the name wins over the pattern
+      const opened = isPattern(path) && "error" in resolveInRoots(this.cfg.roots, path) ? this.openUnion(path) : this.open(path);
       const query = typeof args.query === "string" ? args.query.trim() : "";
       const handle = /ctx_[0-9a-f]{16}/.exec(opened.text)?.[0];
       if (opened.isError || !query || !handle) return opened;
@@ -253,7 +256,7 @@ export class Lens {
   /** 4.5A: every file matching a pattern, read into one in-memory handle with each row's file and line. */
   private openUnion(pattern: string): { text: string; isError?: boolean } {
     const max = this.cfg.maxFiles ?? DEFAULT_MAX_FILES;
-    const found = expandPattern(this.cfg.roots, pattern, max, LENS_EXTENSIONS, (p) => resolveInRoots(this.cfg.roots, p));
+    const found = expandPattern(this.cfg.roots, pattern, max, LENS_EXTENSIONS, (p) => resolveInRoots(this.cfg.roots, p), this.cfg.discovery);
     if ("error" in found) return { isError: true, text: found.error };
     const big = found.files.find((f) => f.size > this.cfg.maxFileBytes);
     if (big) return { isError: true, text: `${big.shown} is ${big.size} bytes, above the limit of ${this.cfg.maxFileBytes} (--max-file-mb).` };
@@ -263,6 +266,8 @@ export class Lens {
     }
     const u = readUnion(found.files, this.cfg.maxMemoryBytes, estimateRowBytes);
     if ("error" in u) return { isError: true, text: `Cannot open ${pattern}: ${u.error}` };
+    // a search that may have missed files: every answer says incomplete
+    if (found.incomplete.length) u.incomplete = [...found.incomplete, ...(u.incomplete ? [u.incomplete] : [])].join("; ");
     if (!u.rows.length) return { isError: true, text: `The files matching ${pattern} have no rows${u.incomplete ? ` (${u.incomplete})` : ""}.` };
     const memBytes = Math.max(u.textBytes, estimateRowBytes(u.rows));
     if (memBytes > this.cfg.maxMemoryBytes) {

@@ -248,6 +248,78 @@ try {
     assert.ok(!lens.call("jdogo_ctx", { op: "release", handle: h2 }).isError);
   }
 
+  // ---- 10. review findings (4.5A round 1) ---------------------------------------------------------------------------
+  {
+    // a literal file name with pattern characters opens that file, not what the pattern would match
+    const lit = path.join(root, "lit");
+    fs.mkdirSync(lit);
+    fs.writeFileSync(path.join(lit, "order[1].csv"), "amount\n100\n");
+    fs.writeFileSync(path.join(lit, "order1.csv"), "amount\n7\n");
+    let lens = new Lens(cfg);
+    let o = lens.call("lens_open", { path: "lit/order[1].csv", query: "sum(amount)" });
+    assert.ok(!o.isError && o.text.includes('"value":100') && !o.text.includes("Files ("), o.text);
+    // ... and as a pattern when no such file exists
+    fs.unlinkSync(path.join(lit, "order[1].csv"));
+    o = lens.call("lens_open", { path: "lit/order[1].csv", query: "sum(amount)" });
+    assert.ok(!o.isError && o.text.includes('"value":7') && o.text.includes("Files (1)"), o.text);
+
+    // a match deeper than the depth limit is never silently missing: the answer is incomplete, not passed
+    const deep = path.join(root, "deep");
+    let d = deep;
+    for (let i = 0; i < 4; i++) d = path.join(d, `l${i}`);
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(deep, "top.csv"), "v\n1\n");
+    fs.writeFileSync(path.join(d, "bottom.csv"), "v\n2\n");
+    lens = new Lens({ ...cfg, discovery: { maxDepth: 3 } });
+    o = lens.call("lens_open", { path: "deep/**/*.csv" });
+    assert.ok(!o.isError && /Incomplete: deep\/l0\/l1\/l2 was not searched \(more than 3 folders deep\)/.test(o.text), o.text);
+    let a = ask(lens, handleOf(o.text), "sum(v)");
+    assert.strictEqual(a.value, 1);
+    assert.ok(a.verified.startsWith("incomplete:") && a.complete === false, JSON.stringify(a));
+    // with the default depth both files are found and the answer is complete
+    lens = new Lens(cfg);
+    a = ask(lens, handleOf(lens.call("lens_open", { path: "deep/**/*.csv" }).text), "sum(v)");
+    assert.strictEqual(a.value, 3);
+    assert.strictEqual(a.verified, "passed");
+    // a pattern without ** never reaches the depth limit: folders it cannot match are not searched
+    lens = new Lens({ ...cfg, discovery: { maxDepth: 1 } });
+    o = lens.call("lens_open", { path: "deep/*.csv" });
+    assert.ok(!o.isError && !o.text.includes("Incomplete"), o.text);
+
+    // a folder that cannot be listed makes the answer incomplete (skipped when running as root, which reads anyway)
+    if (process.getuid && process.getuid() !== 0) {
+      const locked = path.join(root, "locked");
+      fs.mkdirSync(path.join(locked, "in"), { recursive: true });
+      fs.writeFileSync(path.join(locked, "a.csv"), "v\n1\n");
+      fs.writeFileSync(path.join(locked, "in", "b.csv"), "v\n2\n");
+      fs.chmodSync(path.join(locked, "in"), 0o000);
+      try {
+        lens = new Lens(cfg);
+        o = lens.call("lens_open", { path: "locked/**/*.csv" });
+        assert.ok(/Incomplete: could not list locked\/in \(EACCES\)/.test(o.text), o.text);
+        assert.ok(ask(lens, handleOf(o.text), "sum(v)").verified.startsWith("incomplete:"));
+      } finally { fs.chmodSync(path.join(locked, "in"), 0o755); }
+    }
+
+    // too many folder entries: refused, not cut short
+    lens = new Lens({ ...cfg, discovery: { maxEntries: 50 } });
+    o = lens.call("lens_open", { path: "**/*.csv" });
+    assert.ok(o.isError && /looked at more than 50 folder entries/.test(o.text), o.text);
+
+    // the file cap counts unique, permitted files: a file and a link to it are one file
+    const one = path.join(root, "one");
+    fs.mkdirSync(one);
+    fs.writeFileSync(path.join(one, "a.csv"), "v\n5\n");
+    fs.symlinkSync(path.join(one, "a.csv"), path.join(one, "b.csv"));
+    fs.symlinkSync(path.join(tmp, "secret.csv"), path.join(one, "c.csv")); // out of the root: not counted either
+    lens = new Lens({ ...cfg, maxFiles: 1 });
+    o = lens.call("lens_open", { path: "one/*.csv", query: "sum(v)" });
+    assert.ok(!o.isError && o.text.includes('"value":5'), o.text);
+    fs.writeFileSync(path.join(one, "d.csv"), "v\n6\n");
+    o = lens.call("lens_open", { path: "one/*.csv" });
+    assert.ok(o.isError && /matches more than 1 files/.test(o.text), o.text);
+  }
+
   console.log("✓ lens over many files: one handle, exact answers, file and line on every row, limits, changed files");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

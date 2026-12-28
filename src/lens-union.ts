@@ -10,8 +10,10 @@ import { EXACT_DIGITS, longNote, parseDelimited, quoteLongNumbers, raggedNote, t
 export const DEFAULT_MAX_FILES = 200;
 /** Files named one by one in a handle card; the rest are counted. */
 const FILES_SHOWN = 20;
-/** Folder depth searched below each root. */
-const MAX_DEPTH = 16;
+/** Folder depth searched below each root; a match that could lie deeper makes the result incomplete, never silently smaller. */
+export const MAX_DEPTH = 16;
+/** Most folder entries one pattern may look at before the search is refused (a bound on discovery work). */
+export const DISCOVERY_LIMIT = 100_000;
 
 export interface UnionFile {
   /** The real path (symlinks resolved). */
@@ -54,15 +56,23 @@ export function patternToRegExp(pattern: string): RegExp {
   return new RegExp(`^${re}$`);
 }
 
+/** Whether a pattern segment can match any run of folders (it holds `**`). */
+const anyDepth = (seg: string) => seg.includes("**");
+
 /**
- * The files under the roots that match the pattern, real paths deduplicated (two names for one file count once),
- * in a fixed order: by root, then by path in code-point order. Errors: no match, more than `maxFiles` (checked before
- * any file is read), or a pattern outside the roots.
+ * The files under the roots that match the pattern, in a fixed order (by root, then path in code-point order), each
+ * real file once: two names for one file count once, and links out of the roots are left out with a note. The file
+ * cap applies to these unique, permitted files. Folders the pattern cannot reach are not searched. A folder that could
+ * hold a match but could not be listed, or lies deeper than MAX_DEPTH, goes into `incomplete`, so answers never say
+ * "passed" over a search that may have missed files. Errors: no match, more than `maxFiles` files, more than
+ * DISCOVERY_LIMIT entries looked at, or a pattern outside the roots.
  */
 export function expandPattern(
   roots: string[], pattern: string, maxFiles: number, extensions: string[],
   resolve: (p: string) => { path: string } | { error: string },
-): { files: UnionFile[]; notes: string[] } | { error: string } {
+  limits: { maxDepth?: number; maxEntries?: number } = {},
+): { files: UnionFile[]; notes: string[]; incomplete: string[] } | { error: string } {
+  const maxDepth = limits.maxDepth ?? MAX_DEPTH, maxEntries = limits.maxEntries ?? DISCOVERY_LIMIT;
   const p = pattern.split("\\").join("/").replace(/^(\.\/)+/, "");
   // an absolute pattern must start inside a root; a relative one is tried under every root
   const targets: { root: string; rel: string }[] = [];
@@ -76,49 +86,76 @@ export function expandPattern(
     if (p.split("/").includes("..")) return { error: `Outside the allowed folders: ${pattern}` };
     for (const r of roots) targets.push({ root: r, rel: p });
   }
-  const found: { full: string; shown: string }[] = [];
-  let over = false;
-  for (const { root, rel } of targets) {
-    const re = patternToRegExp(rel);
-    const walk = (dir: string, depth: number) => {
-      if (over || depth > MAX_DEPTH) return;
-      let names: string[];
-      try { names = readdirSync(dir).sort(); } catch { return; }
-      for (const n of names) {
-        if (over) return;
-        if (n.startsWith(".")) continue;
-        const full = join(dir, n);
-        let st;
-        try { st = statSync(full); } catch { continue; }
-        if (st.isDirectory()) { walk(full, depth + 1); continue; }
-        const relPath = relative(root, full).split(sep).join("/");
-        if (!extensions.includes(extname(n).toLowerCase()) || !re.test(relPath)) continue;
-        found.push({ full, shown: roots.length > 1 ? full.split(sep).join("/") : relPath });
-        // one more than the cap is enough to refuse: no file is read past this point
-        if (found.length > maxFiles) over = true;
-      }
-    };
-    walk(root, 0);
-  }
-  if (over) {
-    return { error: `${pattern} matches more than ${maxFiles} files (--max-files). Use a narrower pattern, for example one month or one folder.` };
-  }
-  if (!found.length) return { error: `No table files match ${pattern} under the allowed folders (${extensions.join(", ")}).` };
-  found.sort((a, b) => (a.shown < b.shown ? -1 : a.shown > b.shown ? 1 : 0));
   const files: UnionFile[] = [];
   const notes: string[] = [];
+  const incomplete: string[] = [];
   const seen = new Map<string, string>();
-  for (const f of found) {
-    const r = resolve(f.full);
-    if ("error" in r) { notes.push(`${f.shown} left out: ${r.error}`); continue; }
-    const same = seen.get(r.path);
-    if (same) { notes.push(`${f.shown} is the same file as ${same} and is read once`); continue; }
-    seen.set(r.path, f.shown);
-    const st = statSync(r.path);
-    files.push({ real: r.path, shown: f.shown, size: st.size, mtimeMs: st.mtimeMs });
+  let entries = 0;
+  let stop: string | undefined;
+  for (const { root, rel } of targets) {
+    const re = patternToRegExp(rel);
+    const segs = rel.split("/");
+    const segRe = segs.map((g) => (anyDepth(g) ? null : patternToRegExp(g)));
+    // can a file below this folder (its path segments `dirSegs`) match the pattern?
+    const reachable = (dirSegs: string[]) => {
+      for (let i = 0; i < dirSegs.length; i++) {
+        if (anyDepth(segs[i] ?? "")) return true;
+        if (i >= segs.length - 1 || !segRe[i]!.test(dirSegs[i])) return false;
+      }
+      return true;
+    };
+    const shownOf = (full: string) => (roots.length > 1 ? full.split(sep).join("/") : relative(root, full).split(sep).join("/") || ".");
+    const walk = (dir: string, dirSegs: string[]) => {
+      if (stop) return;
+      if (dirSegs.length > maxDepth) {
+        incomplete.push(`${shownOf(dir)} was not searched (more than ${maxDepth} folders deep), so matching files there are missing`);
+        return;
+      }
+      let names: string[];
+      try { names = readdirSync(dir).sort(); } catch (e) {
+        incomplete.push(`could not list ${shownOf(dir)} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}), so matching files there are missing`);
+        return;
+      }
+      for (const n of names) {
+        if (stop) return;
+        if (++entries > maxEntries) {
+          stop = `searching for ${pattern} looked at more than ${maxEntries} folder entries without finishing. Use a narrower pattern (a folder name instead of **).`;
+          return;
+        }
+        if (n.startsWith(".")) continue;
+        const full = join(dir, n);
+        const relPath = relative(root, full).split(sep).join("/");
+        let st;
+        try { st = statSync(full); } catch (e) {
+          if (re.test(relPath) || reachable([...dirSegs, n])) incomplete.push(`could not read ${shownOf(full)} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
+          continue;
+        }
+        if (st.isDirectory()) { if (reachable([...dirSegs, n])) walk(full, [...dirSegs, n]); continue; }
+        if (!extensions.includes(extname(n).toLowerCase()) || !re.test(relPath)) continue;
+        const shown = shownOf(full);
+        const r = resolve(full);
+        if ("error" in r) { notes.push(`${shown} left out: ${r.error}`); continue; }
+        const same = seen.get(r.path);
+        if (same) { notes.push(`${shown} is the same file as ${same} and is read once`); continue; }
+        seen.set(r.path, shown);
+        const rst = statSync(r.path);
+        files.push({ real: r.path, shown, size: rst.size, mtimeMs: rst.mtimeMs });
+        if (files.length > maxFiles) {
+          stop = `${pattern} matches more than ${maxFiles} files (--max-files). Use a narrower pattern, for example one month or one folder.`;
+          return;
+        }
+      }
+    };
+    walk(root, []);
   }
-  if (!files.length) return { error: `No readable table files match ${pattern}: ${notes.join("; ")}.` };
-  return { files, notes };
+  if (stop) return { error: stop };
+  if (!files.length) {
+    const why = [...notes, ...incomplete];
+    return { error: why.length ? `No readable table files match ${pattern}: ${why.join("; ")}.` : `No table files match ${pattern} under the allowed folders (${extensions.join(", ")}).` };
+  }
+  // a fixed order whatever order the folders were walked in (aliases dropped above keep the first name walked)
+  files.sort((a, b) => (a.shown < b.shown ? -1 : a.shown > b.shown ? 1 : 0));
+  return { files, notes, incomplete };
 }
 
 /** Converts row-start character offsets to 1-based line numbers (\n, \r\n and \r each end a line). */
