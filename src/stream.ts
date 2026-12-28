@@ -829,7 +829,7 @@ function streamedGroupBy(
   const scores = acc.scores();
   const picked = pickGroups(spec, scores);
   const sign = spec.order === "bottom" && !spec.rankAll ? 1 : -1;
-  const listed = [...scores].sort((a, b) => (sign * a.value - sign * b.value) || (a.first - b.first)).slice(0, groupsShown(spec)).map((s) => ({ group: s.group, value: s.value }));
+  const listed = [...scores].sort((a, b) => (sign * a.value - sign * b.value) || (a.first - b.first)).slice(0, groupsShown(spec, scores.length)).map((s) => ({ group: s.group, value: s.value }));
   if ("error" in picked) {
     // as in memory: a tie where the answer cuts lists the leaders and the tied groups instead of picking one
     // the in-memory tie answer: `complete` only when false, with the reason

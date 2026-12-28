@@ -13,8 +13,25 @@ export function compactAnswerObject(o: Record<string, unknown>): Record<string, 
   const buckets = Array.isArray(o.time_buckets) ? (o.time_buckets as Record<string, unknown>[]) : null;
   const plainUtc = buckets && buckets.every((b) => b.zone === "UTC" && Object.keys(b).every((k) => ["bucket", "zone", "rows"].includes(k)));
   const groupsHaveScores = Array.isArray(o.groups) && (o.groups as unknown[]).every((g) => g !== null && typeof g === "object" && "score" in (g as object));
+  // two group columns with every group listed: a table, one row per value of the first column (round 21: Haiku read
+  // a service's week out of 30 groups in value order, or asked for it service by service)
+  const cols = Array.isArray(o.group_columns) ? (o.group_columns as string[]) : null;
+  const gs = Array.isArray(o.groups) ? (o.groups as Record<string, unknown>[]) : null;
+  let table: Record<string, Record<string, unknown>> | null = null;
+  if (cols && cols.length === 2 && gs && gs.length === o.total_groups && gs.every((g) => g.group && typeof g.group === "object" && "value" in g)) {
+    table = {};
+    const keys = [...gs].sort((a, b) => {
+      const [x, y] = [a.group as Record<string, unknown>, b.group as Record<string, unknown>];
+      return String(x[cols[0]]).localeCompare(String(y[cols[0]])) || String(x[cols[1]]).localeCompare(String(y[cols[1]]));
+    });
+    for (const g of keys) {
+      const k = g.group as Record<string, unknown>;
+      (table[String(k[cols[0]])] ??= {})[String(k[cols[1]])] = g.value;
+    }
+  }
   for (const [k, v] of Object.entries(o)) {
     if (k === "handle" || k === "version") continue;
+    if (k === "groups" && table) { out[`table_by_${cols![0]}`] = table; continue; }
     if (k === "time_buckets" && plainUtc) { out.time_zone = "UTC"; continue; }
     if (TIE_REPEATS.includes(k) && groupsHaveScores) continue;
     out[k] = v;

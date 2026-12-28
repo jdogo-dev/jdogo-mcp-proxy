@@ -150,6 +150,37 @@ try {
     assert.ok(/^More queries: lens_open with \{"handle": "ctx_/m.test(card) && /^Queries look like: /m.test(card) && !/jdogo_ctx/.test(card), card);
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
 }
+// a group-by without top N lists every group up to 50; two group columns become a table in the server's answer
+{
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-table-")));
+  try {
+    const rows = [];
+    for (let s = 0; s < 6; s++) for (let day = 0; day < 5; day++) for (let k = 0; k <= s + day; k++) rows.push(JSON.stringify({ svc: `s${s}`, ts: `2026-12-2${day}T10:00:00Z`, n: k }));
+    fs.writeFileSync(path.join(d, "t.jsonl"), rows.join("\n") + "\n");
+    for (const budget of [1e9, 8 * 1024]) { // in memory and streamed from disk
+      const l = new Lens({ roots: [d], maxFileBytes: 1e9, maxMemoryBytes: budget });
+      const t = l.call("lens_open", { path: "t.jsonl", query: "count group by svc, day(ts)" }).text;
+      const o = JSON.parse(t.slice(t.lastIndexOf("\n{") + 1));
+      assert.strictEqual(o.groups.length, 30, `budget ${budget}: every group`);
+      assert.strictEqual(o.total_groups, 30);
+      const top = JSON.parse((x => x.slice(x.lastIndexOf("\n{") + 1))(l.call("lens_open", { path: "t.jsonl", query: "top 3 group by svc, day(ts) with count" }).text));
+      assert.strictEqual(top.groups.length, 10, `budget ${budget}: top N keeps its own listing`);
+      const shown = compactForModel("lens_open", t, false, true);
+      const c = JSON.parse(shown.slice(shown.lastIndexOf("\n{") + 1));
+      assert.ok(!("groups" in c), "the table replaces the list");
+      assert.deepStrictEqual(Object.keys(c.table_by_svc), ["s0", "s1", "s2", "s3", "s4", "s5"]);
+      assert.deepStrictEqual(c.table_by_svc.s5, { "2026-12-20": 6, "2026-12-21": 7, "2026-12-22": 8, "2026-12-23": 9, "2026-12-24": 10 });
+    }
+    // more than 50 groups: 10 listed, no table
+    fs.writeFileSync(path.join(d, "t.jsonl"), Array.from({ length: 60 }, (_, i) => Array.from({ length: i + 1 }, () => JSON.stringify({ a: `a${i}`, b: "x" })).join("\n")).join("\n") + "\n");
+    const l = new Lens({ roots: [d], maxFileBytes: 1e9, maxMemoryBytes: 1e9 });
+    const t = l.call("lens_open", { path: "t.jsonl", query: "count group by a, b" }).text;
+    const o = JSON.parse(t.slice(t.lastIndexOf("\n{") + 1));
+    assert.ok(o.groups.length === 10 && o.total_groups === 60);
+    assert.ok(!/table_by_/.test(compactForModel("lens_open", t, false, true)), "not every group listed: no table");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+}
+console.log("✓ lens groups: every group up to 50 without top N, in memory and from disk; two columns as a table");
 console.log("✓ lens one tool: lens_open takes a handle, texts point to it; a plain answer line only for passed, complete, untied answers");
 console.log("✓ lens answered card: the sample, file list and notes go when the query is answered and passed; ties, incomplete answers and data notes keep them");
 console.log("✓ lens columns: each file's columns from its first lines, in lens_open's description when they fit");

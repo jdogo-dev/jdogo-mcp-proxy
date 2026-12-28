@@ -1127,8 +1127,12 @@ function resolveGroupByTie(
 const GROUP_CHECK_LIMIT = 1000;
 /** Groups listed in a group-by result. */
 const GROUPS_SHOWN = 10;
-/** Groups listed with their values: 10, or the N of `top N` up to 50 (an agent asking for 30 groups gets 30 values). */
-export function groupsShown(spec: { limit?: number }): number {
+/** At most this many groups in all: every group is listed (round 21: 6 services x 5 days = 30 groups, 10 listed, and
+ *  Haiku asked for each service on its own, up to 23 calls). */
+const ALL_GROUPS_UP_TO = 50;
+/** Groups listed with their values: without `top N`, all of them up to 50; else 10, or the N of `top N` up to 50. */
+export function groupsShown(spec: { limit?: number }, total = Infinity): number {
+  if (spec.limit === undefined && total <= ALL_GROUPS_UP_TO) return total;
   return Math.min(50, Math.max(GROUPS_SHOWN, spec.limit ?? 0));
 }
 
@@ -1173,7 +1177,7 @@ function groupByDetails(
     const rank = runCompute(`rank group by ${spec.col} with ${spec.agg === "count" ? "count" : `${spec.agg}(${spec.aggCol})`}` + (spec.where ? ` where ${spec.where}` : ""), rows);
     if (!rank.ok || !Array.isArray(rank.value)) return null;
     const names = spec.order === "bottom" && !spec.rankAll ? [...(rank.value as unknown[])].reverse() : (rank.value as unknown[]);
-    const listed = names.slice(0, groupsShown(spec));
+    const listed = names.slice(0, groupsShown(spec, names.length));
     const scored: Array<{ group: unknown; value: number }> = [];
     for (const g of listed) {
       const p = parts.get(g);
@@ -1195,7 +1199,7 @@ function groupByDetails(
     if ("error" in picked) verified = `mismatch: compute=${JSON.stringify(value)}, recount: ${picked.error}`;
     else if (JSON.stringify(picked.value) !== JSON.stringify(value)) verified = `mismatch: compute=${JSON.stringify(value)}, recount=${JSON.stringify(picked.value)}`;
   }
-  return { groups: ordered.slice(0, groupsShown(spec)).map((s) => ({ group: s.group, value: s.value })), total_groups: scores.length, verified };
+  return { groups: ordered.slice(0, groupsShown(spec, scores.length)).map((s) => ({ group: s.group, value: s.value })), total_groups: scores.length, verified };
 }
 
 /**
