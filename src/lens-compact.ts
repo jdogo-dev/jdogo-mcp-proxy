@@ -22,6 +22,38 @@ export function compactAnswerObject(o: Record<string, unknown>): Record<string, 
   return out;
 }
 
+/**
+ * The answer in one plain line, for an answer that passed, is complete and has no tie (round 21: Gemini thought more
+ * than shell before its final answer, reading the JSON). It repeats only what the JSON says; anything else gets none.
+ */
+export function answerLine(o: Record<string, unknown>): string | null {
+  if (o.verified !== "passed" || o.complete === false || o.tied || o.listing) return null;
+  const show = (v: unknown): string | null => {
+    if (typeof v === "number" || typeof v === "string" || typeof v === "boolean") return String(v);
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const parts = Object.values(v as Record<string, unknown>).map(show);
+      return parts.every((p) => p !== null) ? parts.join(" / ") : null;
+    }
+    return null;
+  };
+  if (Array.isArray(o.values) && !("value" in o)) {
+    const parts = (o.values as Record<string, unknown>[]).map((p) => (p && typeof p.aggregate === "string" && p.verified === "passed" && show(p.value) !== null ? `${p.aggregate} = ${show(p.value)}` : null));
+    return parts.length && parts.every((p) => p !== null) ? `Answer: ${parts.join("; ")} (exact, checked)` : null;
+  }
+  if (Array.isArray(o.value)) {
+    if (!Array.isArray(o.groups)) return null;
+    const groups = o.groups as Record<string, unknown>[];
+    const parts = (o.value as unknown[]).map((v) => {
+      const g = groups.find((x) => JSON.stringify(x.group) === JSON.stringify(v));
+      const name = show(v), val = g ? show(g.value ?? g.score) : null;
+      return name !== null && val !== null ? `${name} (${val})` : null;
+    });
+    return parts.length && parts.every((p) => p !== null) ? `Answer: ${parts.join(", ")} (exact, checked)` : null;
+  }
+  const v = show(o.value);
+  return v === null || (o.value !== null && typeof o.value === "object") ? null : `Answer: ${v} (exact, checked)`;
+}
+
 /** A jdogo_ctx answer (JSON) or a lens_open card followed by `Query: ...` and its answer, with the answer compacted. */
 export function compactAnswerText(text: string): string {
   const at = text.startsWith("{") ? 0 : text.lastIndexOf("\n{");
@@ -32,7 +64,8 @@ export function compactAnswerText(text: string): string {
   let o: unknown;
   try { o = JSON.parse(json); } catch { return text; }
   if (!o || typeof o !== "object" || Array.isArray(o) || !("expr" in (o as object))) return text;
-  return text.slice(0, start) + JSON.stringify(compactAnswerObject(o as Record<string, unknown>)) + (end < 0 ? "" : text.slice(end));
+  const line = answerLine(o as Record<string, unknown>);
+  return text.slice(0, start) + (line ? `${line}\n` : "") + JSON.stringify(compactAnswerObject(o as Record<string, unknown>)) + (end < 0 ? "" : text.slice(end));
 }
 
 const ID_LIKE = /(?:^|_)(?:id|uuid|key|guid)$|id$/i;
@@ -88,16 +121,30 @@ export function answeredCard(text: string): string {
   return `${keep.join("\n").replace(/\n+$/, "")}\n\n${answer}`;
 }
 
+/** Card and error lines that point to jdogo_ctx, pointed to lens_open's handle instead (when it is the only tool). */
+export function toLensOpen(text: string): string {
+  return text
+    .replace(/^Use `jdogo_ctx` \(handle="(ctx_[0-9a-f]{16})", op=[^)]*\)\.$/m, 'More queries: lens_open with {"handle": "$1", "query": "..."}.')
+    .replace(/retry with jdogo_ctx on (ctx_[0-9a-f]{16})\./, 'retry with lens_open {"handle": "$1", "query": "..."}.');
+}
+
+/** MCP content for a result: an answer that is JSON stays JSON in the first block (clients parse it), its line second. */
+export function toContent(text: string): { type: "text"; text: string }[] {
+  const split = /^(Answer: [^\n]*)\n(\{[\s\S]*\})$/.exec(text);
+  return split ? [{ type: "text", text: split[2] }, { type: "text", text: split[1] }] : [{ type: "text", text }];
+}
+
 /** The text the server sends for one tool result. */
-export function compactForModel(tool: string, text: string, isError: boolean | undefined): string {
-  if (isError) return text;
-  if (tool === "jdogo_ctx") return compactAnswerText(text);
+export function compactForModel(tool: string, text: string, isError: boolean | undefined, oneTool = false): string {
+  const point = (t: string) => (oneTool ? toLensOpen(t) : t);
+  if (isError) return point(text);
+  if (tool === "jdogo_ctx" || (tool === "lens_open" && text.startsWith("{"))) return compactAnswerText(text);
   if (tool !== "lens_open") return text;
-  if (text.includes("\nQuery: ")) return answeredCard(compactAnswerText(text));
-  let out = text;
+  if (text.includes("\nQuery: ")) return point(answeredCard(compactAnswerText(text)));
+  let out = point(text);
   const ex = cardExamples(out);
   if (ex) {
-    const use = /^Use `jdogo_ctx`.*$/m.exec(out);
+    const use = /^(?:Use `jdogo_ctx`|More queries: lens_open).*$/m.exec(out);
     out = use ? out.slice(0, use.index + use[0].length) + "\n" + ex + out.slice(use.index + use[0].length) : out;
   }
   return out;

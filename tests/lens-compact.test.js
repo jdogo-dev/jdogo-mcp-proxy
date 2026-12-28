@@ -61,6 +61,14 @@ try {
   const r = spawnSync(process.execPath, [path.join(__dirname, "..", "dist", "cli.js"), "lens", "--root", dir], { input: msgs, encoding: "utf8" });
   const out = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
   const text = out.find((m) => m.id === 2).result.content[0].text;
+  // an answer that is JSON: the JSON first, as it was (clients parse it), then the plain answer line
+  const { toContent } = require("../dist/lens-compact");
+  const h2 = /ctx_[0-9a-f]{16}/.exec(full)[0];
+  const c3 = toContent(compactForModel("jdogo_ctx", lens.call("jdogo_ctx", { op: "query", handle: h2, expr: "count" }).text, false, true));
+  assert.strictEqual(c3.length, 2);
+  assert.strictEqual(JSON.parse(c3[0].text).value, 60, "the first block is the JSON");
+  assert.strictEqual(c3[1].text, "Answer: 60 (exact, checked)");
+  assert.strictEqual(toContent("card\nQuery: q\nAnswer: 1 (exact, checked)\n{}").length, 1, "a card stays one block");
   assert.ok(!/^Queries look like: /m.test(text) && !/^Sample\(/m.test(text) && /^Schema: /m.test(text), text);
   const answer = JSON.parse(text.slice(text.lastIndexOf("\n{") + 1));
   assert.ok(!("handle" in answer) && !("version" in answer) && answer.expr === "count where status >= 500" && answer.value === 9, JSON.stringify(answer));
@@ -108,6 +116,41 @@ try {
   assert.ok(/wrong number of fields/.test(answeredCard(noted)) && !/Sample/.test(answeredCard(noted)), "notes about the data stay");
   assert.ok(/^Queries look like: /m.test(compactForModel("lens_open", head)), "a card without a query keeps its examples");
 }
+// one tool: lens_open takes a handle; cards and errors point to it; a plain answer line for passed answers only
+{
+  const { answerLine, toLensOpen } = require("../dist/lens-compact");
+  assert.strictEqual(answerLine({ value: 471, complete: true, verified: "passed" }), "Answer: 471 (exact, checked)");
+  assert.strictEqual(answerLine({ value: ["a", "b"], groups: [{ group: "a", value: 5 }, { group: "b", value: 3 }, { group: "c", value: 1 }], complete: true, verified: "passed" }), "Answer: a (5), b (3) (exact, checked)");
+  assert.strictEqual(answerLine({ value: [{ s: "a", "day(ts)": "2026-12-24" }], groups: [{ group: { s: "a", "day(ts)": "2026-12-24" }, value: 7 }], verified: "passed" }), "Answer: a / 2026-12-24 (7) (exact, checked)");
+  assert.strictEqual(answerLine({ values: [{ aggregate: "count", value: 9, verified: "passed" }, { aggregate: "avg(x)", value: 1.5, verified: "passed" }], verified: "passed" }), "Answer: count = 9; avg(x) = 1.5 (exact, checked)");
+  for (const o of [
+    { value: 4, verified: "not checked: x" }, { value: 4, complete: false, verified: "passed" },
+    { value: ["a", "b"], tied: true, groups: [], verified: "passed" }, { listing: true, values: ["r1"], verified: "passed" },
+    { values: [{ aggregate: "count", value: 9, verified: "passed" }, { aggregate: "avg(x)", value: 1, verified: "not checked" }], verified: "passed" },
+    { value: ["a"], groups: [{ group: "b", value: 1 }], verified: "passed" }, { value: { x: 1 }, verified: "passed" },
+  ]) assert.strictEqual(answerLine(o), null, JSON.stringify(o));
+  assert.strictEqual(toLensOpen('Use `jdogo_ctx` (handle="ctx_0123456789abcdef", op=query|slice).'), 'More queries: lens_open with {"handle": "ctx_0123456789abcdef", "query": "..."}.');
+  assert.ok(/retry with lens_open \{"handle": "ctx_0123456789abcdef"/.test(toLensOpen("The file is open: retry with jdogo_ctx on ctx_0123456789abcdef.")));
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-one-")));
+  try {
+    fs.writeFileSync(path.join(d, "t.jsonl"), Array.from({ length: 30 }, (_, i) => JSON.stringify({ k: `k${i}`, s: i % 2 ? "x" : "y", n: i })).join("\n") + "\n");
+    const l = new Lens({ roots: [d], maxFileBytes: 1e9, maxMemoryBytes: 1e9 });
+    assert.deepStrictEqual(l.tools().map((t) => t.name), ["lens_open"]);
+    assert.ok(l.oneTool() && /handle/.test(JSON.stringify(l.tools()[0].inputSchema)) && /ask more with lens_open's `handle`/.test(l.tools()[0].description));
+    const h = /ctx_[0-9a-f]{16}/.exec(l.call("lens_open", { path: "t.jsonl" }).text)[0];
+    const viaOpen = l.call("lens_open", { handle: h, query: "sum(n) where s = \"x\"" });
+    assert.strictEqual(viaOpen.text, l.call("jdogo_ctx", { op: "query", handle: h, expr: "sum(n) where s = \"x\"" }).text, "the same answer as jdogo_ctx");
+    assert.strictEqual(JSON.parse(viaOpen.text).value, 225);
+    assert.ok(/"columns"|"schema"|k:str|"k"/.test(l.call("lens_open", { handle: h }).text), "no query: the columns");
+    assert.ok(l.call("lens_open", { handle: "ctx_ffffffffffffffff", query: "count" }).isError, "an unknown handle is an error");
+    assert.ok(/Query: count/.test(l.call("lens_open", { path: "t.jsonl", handle: h, query: "count" }).text), "a path wins over a handle");
+    const shown = compactForModel("lens_open", viaOpen.text, false, true);
+    assert.ok(/^Answer: 225 \(exact, checked\)\n\{/.test(shown) && !/"handle"/.test(shown), shown);
+    const card = compactForModel("lens_open", l.call("lens_open", { path: "t.jsonl" }).text, false, true);
+    assert.ok(/^More queries: lens_open with \{"handle": "ctx_/m.test(card) && /^Queries look like: /m.test(card) && !/jdogo_ctx/.test(card), card);
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+}
+console.log("✓ lens one tool: lens_open takes a handle, texts point to it; a plain answer line only for passed, complete, untied answers");
 console.log("✓ lens answered card: the sample, file list and notes go when the query is answered and passed; ties, incomplete answers and data notes keep them");
 console.log("✓ lens columns: each file's columns from its first lines, in lens_open's description when they fit");
 console.log("✓ lens compact: answers without handle/version, one time zone, a tie told once, example queries on the card; server only");

@@ -7,7 +7,7 @@ import { extname, isAbsolute, join, relative, resolve, sep } from "path";
 import { createInterface } from "readline";
 import { Worker, isMainThread, parentPort, workerData } from "worker_threads";
 import { getHeapStatistics } from "v8";
-import { compactForModel } from "./lens-compact";
+import { compactForModel, toContent } from "./lens-compact";
 import { columnsLine } from "./lens-columns";
 import { ContextStore, REFS_ARG, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
 import { countTokens } from "./tokens";
@@ -164,9 +164,10 @@ export const LENS_TOOLS = [
       type: "object",
       properties: {
         path: { type: "string", description: "A path from lens_list, or a pattern over several files: * (any name), ** (any folders), ? and [abc], e.g. 'app/*.jsonl' or 'exports/**/*.csv'." },
+        handle: { type: "string", description: "Instead of path: a handle (ctx_...) an earlier lens_open returned, to ask another query about the same files without reading them again." },
         query: { type: "string", description: 'Optional: a jdogo_ctx query answered right after opening, e.g. \'sum(amount) where status = "paid"\' or \'top 3 group by region with count\'. The answer (exact, checked) follows the handle card; the handle stays open for more jdogo_ctx calls. ' + QUERY_GRAMMAR },
       },
-      required: ["path"],
+      required: [],
     },
   },
   ...VIRTUAL_TOOLS,
@@ -244,11 +245,19 @@ export class Lens {
     // a model turn for a list they already had (it still answers if called)
     // the columns too, so the first call can carry the query (round 21: Gemini opened to learn them in 13 of 16 runs)
     const cols = this.columns(files);
-    return LENS_TOOLS.filter((t) => t.name !== "lens_list").map((t) => t.name !== "lens_open" ? t : {
+    // and lens_open is the only tool: it takes a handle for more queries, so a model reads one schema and picks no tool
+    // (round 21: Gemini read jdogo_ctx's schema file in 38-50% of runs); jdogo_ctx still answers if called
+    return LENS_TOOLS.filter((t) => t.name === "lens_open").map((t) => ({
       ...t,
-      description: `${t.description} Files: ${files.map((f) => `${f.path} (${kb(f.bytes)})`).join(", ")}.${cols ? ` ${cols}` : ""}`,
+      description: `${t.description.replace("Then answer with jdogo_ctx", "Then ask more with lens_open's `handle` and `query`")} Files: ${files.map((f) => `${f.path} (${kb(f.bytes)})`).join(", ")}.${cols ? ` ${cols}` : ""}`,
       inputSchema: renamePathHint(t.inputSchema),
-    });
+    }));
+  }
+
+  /** Whether the server offers only lens_open (the files are named), so its texts point to lens_open, not jdogo_ctx. */
+  oneTool(): boolean {
+    const n = listFiles(this.cfg.roots).length;
+    return n > 0 && n <= FILES_IN_DESCRIPTION;
   }
 
   private columns(files: { path: string }[]): string | null {
@@ -266,7 +275,9 @@ export class Lens {
     // with the call's parameters, the files, their columns and the grammar here, the instructions are enough alone
     const base = "Answer in one call: lens_open with `path` (a file or a pattern) and `query`, e.g. {\"path\": \"app/*.jsonl\", \"query\": \"count where status >= 500\"}. "
       + "A pattern opens every matching file as one table with a _file column. The files are reachable only through these tools. "
-      + `For more queries on the same files, use jdogo_ctx (handle, op "query", expr) on the handle lens_open returns${listed ? "." : "; lens_list lists the files."}`;
+      + (listed
+        ? "For more queries on the same files, call lens_open again with the handle it returned: {\"handle\": \"ctx_...\", \"query\": \"...\"}."
+        : "For more queries on the same files, use jdogo_ctx (handle, op \"query\", expr) on the handle lens_open returns; lens_list lists the files.");
     if (!listed) return `${base} ${QUERY_GRAMMAR}`;
     const cols = this.columns(files);
     return `${base} Files: ${files.map((f) => f.path).join(", ")}.${cols ? ` ${cols}` : ""} ${QUERY_GRAMMAR}`;
@@ -298,6 +309,11 @@ export class Lens {
       const files = listFiles(this.cfg.roots);
       if (!files.length) return { text: "No table files under the allowed folders." };
       return { text: files.map((f) => `${f.path}\t${f.bytes} bytes`).join("\n") + (files.length >= LIST_LIMIT ? `\n(first ${LIST_LIMIT} files)` : "") };
+    }
+    if (name === "lens_open" && typeof args.handle === "string" && args.handle.trim() && !(typeof args.path === "string" && args.path.trim())) {
+      // a follow-up on an open handle: the query, or the columns without one (as jdogo_ctx would answer)
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      return this.call("jdogo_ctx", query ? { op: "query", handle: args.handle.trim(), expr: query } : { op: "describe", handle: args.handle.trim() });
     }
     if (name === "lens_open") {
       const path = String(args.path ?? "");
@@ -780,8 +796,8 @@ function lensWorker(): void {
     let r: { text: string; isError?: boolean };
     try { r = lens.call(String(m.params.name ?? ""), (m.params.arguments as Record<string, unknown>) ?? {}, hooks); }
     catch (e) { r = { isError: true, text: `lens error: ${(e as Error).message}` }; }
-    const text = compactForModel(String(m.params.name ?? ""), r.text, r.isError);  // shorter for a model to read (lens-compact.ts)
-    parentPort!.postMessage({ seq: m.seq, result: { content: [{ type: "text", text }], ...(r.isError ? { isError: true } : {}) } });
+    const text = compactForModel(String(m.params.name ?? ""), r.text, r.isError, lens.oneTool());  // shorter for a model to read (lens-compact.ts)
+    parentPort!.postMessage({ seq: m.seq, result: { content: toContent(text), ...(r.isError ? { isError: true } : {}) } });
   });
 }
 
