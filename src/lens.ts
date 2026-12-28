@@ -5,6 +5,8 @@ import { createHash } from "crypto";
 import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "fs";
 import { extname, isAbsolute, join, relative, resolve, sep } from "path";
 import { createInterface } from "readline";
+import { Worker, isMainThread, parentPort, workerData } from "worker_threads";
+import { getHeapStatistics } from "v8";
 import { ContextStore, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
 import { countTokens } from "./tokens";
 import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, raggedNote, quoteLongNumbers, typedRows } from "./table";
@@ -25,6 +27,12 @@ const SAMPLE_BYTES = 1024 * 1024;
 const IN_MEMORY_PEAK = 5;
 /** Files up to this many characters get an exact token count on lens_open; longer ones an estimate. */
 const EXACT_TOKEN_CHARS = 200_000;
+
+/** A running call's hooks: cancelled() is true once the client cancelled it; progress() reports work done. */
+export interface LensCallHooks {
+  cancelled?: () => boolean;
+  progress?: (done: number, total: number, unit: string) => void;
+}
 
 export interface LensConfig {
   roots: string[];
@@ -205,7 +213,20 @@ export class Lens {
     return this.streams.has(handle);
   }
 
-  call(name: string, args: Record<string, unknown>): { text: string; isError?: boolean } {
+  /** The running request's cancel and progress hooks (set by call, read by the long loops). */
+  private hooks: LensCallHooks = {};
+
+  /**
+   * Answers one tool call. hooks lets a client stop a long call (MCP notifications/cancelled) and follow it (MCP
+   * progress): both are checked between runs of rows and between files, where the query timeout is checked.
+   */
+  call(name: string, args: Record<string, unknown>, hooks?: LensCallHooks): { text: string; isError?: boolean } {
+    const outer = this.hooks;
+    if (hooks) this.hooks = hooks;
+    try { return this.callNow(name, args); } finally { this.hooks = outer; }
+  }
+
+  private callNow(name: string, args: Record<string, unknown>): { text: string; isError?: boolean } {
     // a streamed handle the store dropped (budget, release) frees its index too
     for (const h of this.streams.keys()) if (!this.store.has(h)) this.streams.delete(h);
     for (const h of this.unions.keys()) if (!this.store.has(h)) { this.unions.delete(h); this.unionCards.delete(h); }
@@ -257,6 +278,7 @@ export class Lens {
             handle, tool: this.store.get(handle)!.tool, workBytes: Math.floor(this.cfg.maxMemoryBytes / 2),
             readBytes: this.readBytes, ttlSeconds: Math.round(this.store.ttlMillis / 1000), mode: "readable",
             deadline: Date.now() + this.timeoutSeconds * 1000, timeoutSeconds: this.timeoutSeconds,
+            cancelled: this.hooks.cancelled, progress: this.hooks.progress,
           }, op, args);
         }
       }
@@ -278,7 +300,12 @@ export class Lens {
     if (this.cfg.streamUnions || total > this.cfg.maxMemoryBytes || predicted > this.cfg.maxMemoryBytes) {
       return this.openStreamedUnion(pattern, found, `the files (${total} bytes) need more than --max-memory-mb once parsed`);
     }
-    const u = readUnion(found.files, this.cfg.maxMemoryBytes, estimateRowBytes);
+    const u = readUnion(found.files, this.cfg.maxMemoryBytes, estimateRowBytes, (done, n) => {
+      if (this.hooks.cancelled?.()) return `Cancelled by the client after reading ${done} of ${n} files matching ${pattern}; nothing was opened.`;
+      this.hooks.progress?.(done, n, "files");
+      return undefined;
+    });
+    if ("error" in u && u.stopped) return { isError: true, text: u.error };
     if ("error" in u) return this.openStreamedUnion(pattern, found, "the files' rows need more than --max-memory-mb once parsed");
     // a search that may have missed files: every answer says incomplete
     if (found.incomplete.length) u.incomplete = [...found.incomplete, ...(u.incomplete ? [u.incomplete] : [])].join("; ");
@@ -328,6 +355,10 @@ export class Lens {
     const failed: { shown: string; error: string }[] = [];
     for (const f of found.files) {
       // checked between files: indexing one file is a single pass that is not interrupted
+      if (this.hooks.cancelled?.()) {
+        return { isError: true, text: `Cancelled by the client after indexing ${done} of ${found.files.length} files matching ${pattern}; nothing was opened.` };
+      }
+      this.hooks.progress?.(done, found.files.length, "files");
       if (Date.now() > deadline) {
         return { isError: true, text: `Stopped reading the files matching ${pattern} after ${this.timeoutSeconds} s (--query-timeout-seconds), ${done} of ${found.files.length} files indexed; nothing was opened. Use a narrower pattern or raise --query-timeout-seconds.` };
       }
@@ -556,39 +587,136 @@ sample row and asks exact questions with jdogo_ctx. Read-only; only files under 
   --context-dir <path>   Keep handles on disk; --session-id <id> to reuse them after a restart
 `;
 
-/** Runs the server on stdin/stdout until stdin closes. */
+/** Progress notifications at most this often per request (the first one is sent at once). */
+const PROGRESS_EVERY_MS = 250;
+
+type Id = string | number;
+interface Pending { seq: number; id: Id; method: string; params: Record<string, unknown>; progressToken?: string | number; cancelled?: boolean; last?: number }
+type FromWorker = { seq: number; progress: number; total: number; unit: string } | { seq: number; result?: unknown; error?: { code: number; message: string } };
+
+/**
+ * Runs the server on stdin/stdout until stdin closes.
+ *
+ * The files and handles live in a worker thread, so this thread keeps reading requests while a long query runs: it
+ * answers ping, drops a queued call the client cancelled, sets the cancel flag the running call checks between runs
+ * of rows (MCP notifications/cancelled), and forwards progress (MCP notifications/progress). Calls run one at a time,
+ * in the order they came.
+ */
 export function runLens(args: string[]): number {
   if (args.includes("--help") || args.includes("-h")) { process.stdout.write(LENS_USAGE); return 0; }
   const cfg = parseLensArgs(args);
   if (typeof cfg === "string") { process.stderr.write(`Error: ${cfg}\n\n${LENS_USAGE}`); return 1; }
-  const lens = new Lens(cfg);
   const send = (m: unknown) => process.stdout.write(JSON.stringify(m) + "\n");
+  // the seq of the call the client cancelled; the worker compares it with the call it is running
+  const flag = new Int32Array(new SharedArrayBuffer(4));
+  const queue: Pending[] = [];
+  let running: Pending | null = null;
+  let seq = 0;
+  let closing = false;
+  let worker: Worker;
+
+  const start = () => {
+    // the worker gets this process's heap limit, so --max-old-space-size bounds the files it holds
+    const heapMb = Math.floor(getHeapStatistics().heap_size_limit / (1024 * 1024));
+    worker = new Worker(__filename, { workerData: { jdogoLens: true, args, flag: flag.buffer }, resourceLimits: { maxOldGenerationSizeMb: heapMb } });
+    worker.on("message", (m: FromWorker) => {
+      const r = running;
+      if (!r || m.seq !== r.seq) return;
+      if ("progress" in m) {
+        // MCP: progress only for a request that asked for it, and always increasing
+        if (r.progressToken === undefined || r.cancelled || (r.last !== undefined && m.progress <= r.last)) return;
+        r.last = m.progress;
+        send({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: r.progressToken, progress: m.progress, total: m.total, message: `read ${m.progress} of ${m.total} ${m.unit}` } });
+        return;
+      }
+      running = null;
+      // MCP: no response to a cancelled request
+      if (!r.cancelled) send(m.error ? { jsonrpc: "2.0", id: r.id, error: m.error } : { jsonrpc: "2.0", id: r.id, result: m.result });
+      next();
+    });
+    worker.on("error", (e) => stopped(`lens stopped: ${e.message}`));
+    worker.on("exit", (code) => { if (!closing) stopped(`lens stopped (exit ${code})`); });
+  };
+  // the worker died: say so to every waiting request, then start a new one (open handles are gone)
+  const stopped = (why: string) => {
+    for (const r of [running, ...queue.splice(0)]) {
+      if (r && !r.cancelled) send({ jsonrpc: "2.0", id: r.id, error: { code: -32603, message: `${why}; open files again with lens_open` } });
+    }
+    running = null;
+    if (!closing) start();
+  };
+  const next = () => {
+    if (!running && queue.length) {
+      running = queue.shift()!;
+      worker.postMessage({ seq: running.seq, method: running.method, params: running.params, progress: running.progressToken !== undefined });
+    }
+    if (closing && !running && !queue.length) void worker.terminate();
+  };
+  const sameId = (a: unknown, b: unknown) => typeof a === typeof b && a === b;
+
+  start();
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", (line) => {
     if (!line.trim()) return;
     let m: { id?: unknown; method?: string; params?: Record<string, unknown> };
     try { m = JSON.parse(line); } catch { send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); return; }
-    if (m.id === undefined || m.id === null) return; // notifications
-    const ok = (result: unknown) => send({ jsonrpc: "2.0", id: m.id, result });
+    if (m === null || typeof m !== "object") return;
+    if (m.method === "notifications/cancelled") {
+      const target = m.params?.requestId;
+      const i = queue.findIndex((q) => sameId(q.id, target));
+      if (i >= 0) queue.splice(i, 1);
+      else if (running && sameId(running.id, target)) { running.cancelled = true; Atomics.store(flag, 0, running.seq); }
+      return;
+    }
+    if (m.id === undefined || m.id === null) return; // other notifications
+    const id = m.id as Id;
     switch (m.method) {
       case "initialize":
-        ok({ protocolVersion: (m.params?.protocolVersion as string) || "2025-06-18", capabilities: { tools: {} },
-             serverInfo: { name: "jdogo-lens", version: require("../package.json").version },
-             instructions: "Use lens_open to open a table file (its description names them; lens_list lists them too) and answer with jdogo_ctx, or pass `query` to lens_open to open and answer in one call." });
+        send({ jsonrpc: "2.0", id, result: {
+          protocolVersion: (m.params?.protocolVersion as string) || "2025-06-18", capabilities: { tools: {} },
+          serverInfo: { name: "jdogo-lens", version: require("../package.json").version },
+          instructions: "Use lens_open to open a table file (its description names them; lens_list lists them too) and answer with jdogo_ctx, or pass `query` to lens_open to open and answer in one call.",
+        } });
         return;
-      case "ping": ok({}); return;
-      case "tools/list": ok({ tools: lens.tools() }); return;
-      case "tools/call": {
-        const p = m.params ?? {};
-        let r;
-        try { r = lens.call(String(p.name ?? ""), (p.arguments as Record<string, unknown>) ?? {}); }
-        catch (e) { r = { isError: true, text: `lens error: ${(e as Error).message}` }; }
-        ok({ content: [{ type: "text", text: r.text }], ...(r.isError ? { isError: true } : {}) });
-        return;
+      // answered at once, even while a call runs: the client can tell the server is alive
+      case "ping": send({ jsonrpc: "2.0", id, result: {} }); return;
+      default: {
+        // in order with the calls before it, so answers come back in the order asked
+        const params = m.params ?? {};
+        const meta = params._meta as { progressToken?: unknown } | undefined;
+        const token = meta && (typeof meta.progressToken === "string" || typeof meta.progressToken === "number") ? meta.progressToken : undefined;
+        queue.push({ seq: ++seq, id, method: String(m.method), params, progressToken: token });
+        next();
       }
-      default:
-        send({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } });
     }
   });
+  rl.on("close", () => { closing = true; next(); });
   return 0;
 }
+
+/** The worker thread of runLens: one Lens, one call at a time. */
+function lensWorker(): void {
+  const cfg = parseLensArgs(workerData.args as string[]) as LensConfig;
+  const lens = new Lens(cfg);
+  const flag = new Int32Array(workerData.flag as SharedArrayBuffer);
+  parentPort!.on("message", (m: { seq: number; method: string; params: Record<string, unknown>; progress: boolean }) => {
+    if (m.method === "tools/list") { parentPort!.postMessage({ seq: m.seq, result: { tools: lens.tools() } }); return; }
+    if (m.method !== "tools/call") { parentPort!.postMessage({ seq: m.seq, error: { code: -32601, message: `Method not found: ${m.method}` } }); return; }
+    let last = 0;
+    const hooks: LensCallHooks = {
+      cancelled: () => Atomics.load(flag, 0) === m.seq,
+      progress: m.progress ? (done, total, unit) => {
+        const now = Date.now();
+        if (last && now - last < PROGRESS_EVERY_MS) return;
+        last = now;
+        parentPort!.postMessage({ seq: m.seq, progress: done, total, unit });
+      } : undefined,
+    };
+    let r: { text: string; isError?: boolean };
+    try { r = lens.call(String(m.params.name ?? ""), (m.params.arguments as Record<string, unknown>) ?? {}, hooks); }
+    catch (e) { r = { isError: true, text: `lens error: ${(e as Error).message}` }; }
+    parentPort!.postMessage({ seq: m.seq, result: { content: [{ type: "text", text: r.text }], ...(r.isError ? { isError: true } : {}) } });
+  });
+}
+
+if (!isMainThread && workerData && (workerData as { jdogoLens?: boolean }).jdogoLens) lensWorker();

@@ -250,10 +250,16 @@ export interface UnionTable {
  * where its file lacks it), so missing columns behave like missing values. A file that cannot be read is left out and
  * makes the table incomplete; so do skipped or ragged lines.
  */
-export function readUnion(files: UnionFile[], budgetBytes: number, estimate: (rows: Record<string, unknown>[]) => number): UnionTable | { error: string } {
+export function readUnion(
+  files: UnionFile[], budgetBytes: number, estimate: (rows: Record<string, unknown>[]) => number,
+  /** Called before each file with how many were read; a message stops the reading (cancelled) and is returned. */
+  between?: (done: number, total: number) => string | undefined,
+): UnionTable | { error: string; stopped?: true } {
   const parsed: { f: UnionFile; rows: Record<string, unknown>[]; lines: number[]; notes: string[]; incomplete?: string; error?: string; lineKind?: string }[] = [];
   let textBytes = 0, estBytes = 0;
   for (const f of files) {
+    const stop = between?.(parsed.length, files.length);
+    if (stop) return { error: stop, stopped: true };
     let text: string;
     try { text = readFileSync(f.real, "utf8"); } catch (e) { parsed.push({ f, rows: [], lines: [], notes: [], error: (e as Error).message }); continue; }
     textBytes += Buffer.byteLength(text);

@@ -457,12 +457,21 @@ export interface StreamOpContext {
   deadline?: number;
   /** The seconds the deadline allows, for the message. */
   timeoutSeconds?: number;
+  /** True once the client cancelled the request (MCP notifications/cancelled), checked between runs of rows. */
+  cancelled?: () => boolean;
+  /** Told how many of the rows have been read, between runs of rows (MCP progress notifications). */
+  progress?: (done: number, total: number, unit: string) => void;
 }
+
+/** Thrown between runs of rows when the client cancelled the request: no partial answer is given. */
+export class QueryCancelledError extends Error {}
 
 /** Thrown between runs of rows when an operation passes its deadline: no partial answer is given. */
 export class QueryTimeoutError extends Error {}
 
 function checkDeadline(c: StreamOpContext, rowsRead: number, total: number): void {
+  if (c.cancelled?.()) throw new QueryCancelledError(`cancelled by the client having read ${rowsRead} of ${total} rows; nothing was answered.`);
+  c.progress?.(rowsRead, total, "rows");
   if (c.deadline !== undefined && Date.now() > c.deadline) {
     throw new QueryTimeoutError(`stopped after ${c.timeoutSeconds ?? "?"} s (--query-timeout-seconds) having read ${rowsRead} of ${total} rows; nothing was answered. Narrow the query with where, or raise --query-timeout-seconds.`);
   }

@@ -446,6 +446,27 @@ try {
       Date.now = realNow;
       assert.ok(o.isError && /Stopped reading the files matching bigone\/\*\.csv after 1\.5 s \(--query-timeout-seconds\), 1 of 2 files indexed; nothing was opened/.test(o.text), o.text);
     } finally { Date.now = realNow; }
+    // a cancelled call stops where the timeout is checked: between runs of rows, between files
+    {
+      const yes = { cancelled: () => true };
+      const lens = new Lens({ ...cfg, maxMemoryBytes: 600_000 });
+      const h = handleOf(lens.call("lens_open", { path: "bigone/one.csv" }).text);
+      const r = lens.call("jdogo_ctx", { op: "query", handle: h, expr: "sum(v)" }, yes);
+      assert.ok(r.isError && /cancelled by the client having read 0 of 40000 rows; nothing was answered/.test(r.text), r.text);
+      const seen = [];
+      const ok = lens.call("jdogo_ctx", { op: "query", handle: h, expr: "sum(v)" }, { cancelled: () => false, progress: (d, t, u) => seen.push([d, t, u]) });
+      assert.ok(!ok.isError && seen.length >= 2 && seen.every(([, t, u]) => t === 40000 && u === "rows"), JSON.stringify(seen.slice(0, 3)));
+      assert.strictEqual(lens.call("jdogo_ctx", { op: "query", handle: h, expr: "count" }).isError, undefined, "hooks end with their call");
+      const disk = new Lens({ ...cfg, streamUnions: true });
+      const d = disk.call("lens_open", { path: "bigone/*.csv" }, yes);
+      assert.ok(d.isError && /Cancelled by the client after indexing 0 of 2 files matching bigone\/\*\.csv; nothing was opened/.test(d.text), d.text);
+      const mem = new Lens(cfg);
+      const m = mem.call("lens_open", { path: "bigone/*.csv" }, yes);
+      assert.ok(m.isError && /Cancelled by the client after reading 0 of 2 files/.test(m.text), m.text);
+      const files = [];
+      assert.ok(!mem.call("lens_open", { path: "bigone/*.csv" }, { progress: (dn, t, u) => files.push([dn, t, u]) }).isError);
+      assert.deepStrictEqual(files, [[0, 2, "files"], [1, 2, "files"]]);
+    }
     assert.strictEqual(parseLensArgs(["--root", root, "--query-timeout-seconds", "2.5"]).queryTimeoutSeconds, 2.5);
     assert.strictEqual(parseLensArgs(["--root", root]).queryTimeoutSeconds, 30);
   }

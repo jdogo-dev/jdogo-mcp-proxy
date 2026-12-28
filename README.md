@@ -311,6 +311,12 @@ the same answers as in memory, every op but `diff`. JSON files cannot be read ro
 include one. A query on data read from disk stops after `--query-timeout-seconds` (30) with no answer; reading a
 pattern's files stops between files at the same limit.
 
+The lens server keeps reading requests while a call runs: it answers `ping` at once, and a client's
+`notifications/cancelled` stops the running call at its next run of rows or file (with no answer, as MCP asks) or
+drops a call still waiting its turn. A call sent with `_meta.progressToken` gets `notifications/progress` (rows or
+files read so far). Calls run one at a time and are answered in the order sent. Not interruptible: parsing one file
+into memory, and a query over rows already in memory (both bounded by `--max-memory-mb`).
+
 | Option | Default | What it does |
 |---|---|---|
 | `--root <folder>` | required | A folder the agent may read from (repeatable) |
