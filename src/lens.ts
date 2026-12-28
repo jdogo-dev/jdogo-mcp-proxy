@@ -115,6 +115,9 @@ export function resolveInRoots(roots: string[], p: string): { path: string } | {
   return { error: `No such file under the allowed folders: ${p}` };
 }
 
+/** The query grammar in one line, for lens_open's `query` and the server's instructions. */
+const QUERY_GRAMMAR = 'Grammar: [top N group by col[, col] with] count | count distinct(col) | sum/avg/min/max/median(col), then where col = "text" and col >= 5 and col in ["a","b"] (also !=, <, <=, >, or, is missing); time as hour(ts), day(ts), month(ts): day(ts) = "2026-12-23", hour(ts) = 14 (hour of the day).';
+
 export function listFiles(roots: string[]): { path: string; bytes: number }[] {
   const out: { path: string; bytes: number }[] = [];
   const walk = (root: string, dir: string, depth: number) => {
@@ -161,7 +164,7 @@ export const LENS_TOOLS = [
       type: "object",
       properties: {
         path: { type: "string", description: "A path from lens_list, or a pattern over several files: * (any name), ** (any folders), ? and [abc], e.g. 'app/*.jsonl' or 'exports/**/*.csv'." },
-        query: { type: "string", description: 'Optional: a jdogo_ctx query answered right after opening, e.g. \'sum(amount) where status = "paid"\' or \'top 3 group by region with count\'. The answer (exact, checked) follows the handle card; the handle stays open for more jdogo_ctx calls. Grammar: [top N group by col[, col] with] count | count distinct(col) | sum/avg/min/max/median(col), then where col = "text" and col >= 5 and col in ["a","b"] (also !=, <, <=, >, or, is missing); time as hour(ts), day(ts), month(ts): day(ts) = "2026-12-23", hour(ts) = 14 (hour of the day).' },
+        query: { type: "string", description: 'Optional: a jdogo_ctx query answered right after opening, e.g. \'sum(amount) where status = "paid"\' or \'top 3 group by region with count\'. The answer (exact, checked) follows the handle card; the handle stays open for more jdogo_ctx calls. ' + QUERY_GRAMMAR },
       },
       required: ["path"],
     },
@@ -240,10 +243,7 @@ export class Lens {
     // the files are named here, so lens_list is not offered: in round 21 models called it first in 50-90% of runs,
     // a model turn for a list they already had (it still answers if called)
     // the columns too, so the first call can carry the query (round 21: Gemini opened to learn them in 13 of 16 runs)
-    const cols = columnsLine(files.map((f) => {
-      const at = resolveInRoots(this.cfg.roots, f.path);
-      return { path: f.path, full: "path" in at ? at.path : f.path };
-    }));
+    const cols = this.columns(files);
     return LENS_TOOLS.filter((t) => t.name !== "lens_list").map((t) => t.name !== "lens_open" ? t : {
       ...t,
       description: `${t.description} Files: ${files.map((f) => `${f.path} (${kb(f.bytes)})`).join(", ")}.${cols ? ` ${cols}` : ""}`,
@@ -251,13 +251,25 @@ export class Lens {
     });
   }
 
+  private columns(files: { path: string }[]): string | null {
+    return columnsLine(files.map((f) => {
+      const at = resolveInRoots(this.cfg.roots, f.path);
+      return { path: f.path, full: "path" in at ? at.path : f.path };
+    }));
+  }
+
   /** The server's instructions: lens_list is named only when it is offered. */
   instructions(): string {
     const files = listFiles(this.cfg.roots);
     const listed = files.length > 0 && files.length <= FILES_IN_DESCRIPTION;
-    return "Answer in one call: lens_open with `path` and `query`, e.g. {\"path\": \"app/*.jsonl\", \"query\": \"count where status >= 500\"}. "
+    // round 21: agy saves each tool's schema as a file and Gemini read lens_open's in 0.6 of its runs, a model step;
+    // with the call's parameters, the files, their columns and the grammar here, the instructions are enough alone
+    const base = "Answer in one call: lens_open with `path` (a file or a pattern) and `query`, e.g. {\"path\": \"app/*.jsonl\", \"query\": \"count where status >= 500\"}. "
       + "A pattern opens every matching file as one table with a _file column. The files are reachable only through these tools. "
-      + `For more queries on the same files, use jdogo_ctx on the handle lens_open returns${listed ? "; lens_open's description names the files." : "; lens_list lists the files."}`;
+      + `For more queries on the same files, use jdogo_ctx (handle, op "query", expr) on the handle lens_open returns${listed ? "." : "; lens_list lists the files."}`;
+    if (!listed) return `${base} ${QUERY_GRAMMAR}`;
+    const cols = this.columns(files);
+    return `${base} Files: ${files.map((f) => f.path).join(", ")}.${cols ? ` ${cols}` : ""} ${QUERY_GRAMMAR}`;
   }
 
   /** Whether the handle reads its rows from disk (for tests and diagnostics). */

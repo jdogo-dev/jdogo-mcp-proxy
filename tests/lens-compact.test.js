@@ -56,14 +56,14 @@ try {
   const msgs = [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } },
     { jsonrpc: "2.0", method: "notifications/initialized" },
-    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "lens_open", arguments: { path: "app/*.jsonl", query: "top 2 group by svc with count" } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "lens_open", arguments: { path: "app/*.jsonl", query: "count where status >= 500" } } },
   ].map((m) => JSON.stringify(m)).join("\n") + "\n";
   const r = spawnSync(process.execPath, [path.join(__dirname, "..", "dist", "cli.js"), "lens", "--root", dir], { input: msgs, encoding: "utf8" });
   const out = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
   const text = out.find((m) => m.id === 2).result.content[0].text;
-  assert.ok(/^Queries look like: /m.test(text), text);
+  assert.ok(!/^Queries look like: /m.test(text) && !/^Sample\(/m.test(text) && /^Schema: /m.test(text), text);
   const answer = JSON.parse(text.slice(text.lastIndexOf("\n{") + 1));
-  assert.ok(!("handle" in answer) && !("version" in answer) && answer.expr === "top 2 group by svc with count", JSON.stringify(answer));
+  assert.ok(!("handle" in answer) && !("version" in answer) && answer.expr === "count where status >= 500" && answer.value === 9, JSON.stringify(answer));
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }
@@ -94,5 +94,20 @@ try {
     assert.ok(/your first call should carry the query/.test(desc) && !/Columns:/.test(desc), "files differ and one is unknown: no columns line");
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
 }
+// a card whose query is answered keeps the handle, schema and how to ask more; a tie or a note keeps more
+{
+  const { answeredCard } = require("../dist/lens-compact");
+  const head = "JDogo Lazy Context Handle: ctx_1 (x)\nSchema: a:num\nSample(1/9): @a\n1\nUse `jdogo_ctx` (handle=\"ctx_1\", op=query).\nQueries look like: count | count where a > 0\nFiles (2): x (4 rows), y (5 rows).\nEach row has _file (its file) and _line (its line in that file), so you can ...\n";
+  const ok = head + "\nQuery: count\n" + JSON.stringify({ expr: "count", value: 9, complete: true, verified: "passed" });
+  assert.strictEqual(answeredCard(ok), 'JDogo Lazy Context Handle: ctx_1 (x)\nSchema: a:num\nUse `jdogo_ctx` (handle="ctx_1", op=query).\n\nQuery: count\n{"expr":"count","value":9,"complete":true,"verified":"passed"}');
+  const tied = head + "\nQuery: top 1 group by a with count\n" + JSON.stringify({ expr: "x", value: ["1", "2"], verified: "not checked: group-by-tie" });
+  assert.strictEqual(answeredCard(tied), tied, "a tie keeps the whole card");
+  const partial = head + "\nQuery: count\n" + JSON.stringify({ expr: "count", value: 4, complete: false, verified: "passed" });
+  assert.strictEqual(answeredCard(partial), partial, "an incomplete answer keeps the whole card");
+  const noted = head.replace("Use `", "2 rows have the wrong number of fields: answers are incomplete.\nUse `") + "\nQuery: count\n" + JSON.stringify({ expr: "count", value: 9, verified: "passed" });
+  assert.ok(/wrong number of fields/.test(answeredCard(noted)) && !/Sample/.test(answeredCard(noted)), "notes about the data stay");
+  assert.ok(/^Queries look like: /m.test(compactForModel("lens_open", head)), "a card without a query keeps its examples");
+}
+console.log("✓ lens answered card: the sample, file list and notes go when the query is answered and passed; ties, incomplete answers and data notes keep them");
 console.log("✓ lens columns: each file's columns from its first lines, in lens_open's description when they fit");
 console.log("✓ lens compact: answers without handle/version, one time zone, a tie told once, example queries on the card; server only");

@@ -63,12 +63,38 @@ export function cardExamples(card: string): string | null {
   return ex.length >= 2 ? `Queries look like: ${ex.join(" | ")}` : null;
 }
 
+/**
+ * A card whose query is answered (round 21: the card was over half of what Gemini read before its final answer): the
+ * handle, schema and how to ask more stay; the sample row, the per-file list and the notes go (jdogo_ctx has them).
+ * An answer that did not pass or is not complete keeps the whole card.
+ */
+export function answeredCard(text: string): string {
+  const q = text.indexOf("\nQuery: ");
+  const answer = text.slice(q + 1);
+  const json = /\n(\{.*\})\s*$/s.exec(answer);
+  if (!json) return text;
+  let o: Record<string, unknown>;
+  try { o = JSON.parse(json[1]); } catch { return text; }
+  if (o.verified !== "passed" || o.complete === false) return text;
+  // only the known lines go, so a note about the data (ragged rows, long numbers, skipped files) always stays
+  const lines = text.slice(0, q).split("\n");
+  const keep: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^Sample\(\d+\/\d+\): @/.test(l)) { i++; continue; } // the sample's header and its row
+    if (/^Queries look like: /.test(l) || /^Files \(\d+\): /.test(l) || /^Each row has _file /.test(l)) continue;
+    keep.push(l);
+  }
+  return `${keep.join("\n").replace(/\n+$/, "")}\n\n${answer}`;
+}
+
 /** The text the server sends for one tool result. */
 export function compactForModel(tool: string, text: string, isError: boolean | undefined): string {
   if (isError) return text;
   if (tool === "jdogo_ctx") return compactAnswerText(text);
   if (tool !== "lens_open") return text;
-  let out = text.includes("\nQuery: ") ? compactAnswerText(text) : text;
+  if (text.includes("\nQuery: ")) return answeredCard(compactAnswerText(text));
+  let out = text;
   const ex = cardExamples(out);
   if (ex) {
     const use = /^Use `jdogo_ctx`.*$/m.exec(out);

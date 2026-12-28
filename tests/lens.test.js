@@ -69,7 +69,10 @@ try {
   assert.strictEqual(out.length, 4);
   // one file, named in lens_open's description: lens_list is not offered (round 21), and the instructions say so
   assert.deepStrictEqual(out[1].result.tools.map((x) => x.name), ["lens_open", "jdogo_ctx"]);
-  assert.ok(/lens_open's description names the files/.test(out[0].result.instructions) && !/lens_list/.test(out[0].result.instructions));
+  // the instructions are enough alone (round 21: Gemini read the schema files): files, columns and grammar, no lens_list
+  const ins = out[0].result.instructions;
+  // (no columns here: link.csv leads outside the root, so its columns are not read and the line is left out)
+  assert.ok(/Files: link\.csv, sub\/t\.csv\./.test(ins) && !/Columns: /.test(ins) && /Grammar: /.test(ins) && !/lens_list/.test(ins), ins);
   assert.ok(out[2].result.content[0].text.startsWith("JDogo Lazy Context Handle"));
   assert.strictEqual(out[3].error.code, -32601);
 } finally {
