@@ -10,6 +10,8 @@
 //    and makes the answer incomplete; a missing or null value has no bucket and is counted in the answer.
 // Labels sort as text: hour "2026-12-23T16:00Z" (or "+02:00"), day "2026-12-23", month "2026-12".
 
+import { renameColumns, renameInText } from "./rename";
+
 export type BucketFn = "hour" | "day" | "month";
 
 export interface Bucket {
@@ -133,18 +135,14 @@ function valueAtPath(r: Record<string, unknown>, path: string): unknown {
  * An answer over bucket columns, told in the query's own words: the calls instead of the column names, the zone and
  * what the values were like, and `incomplete` when some values were not times (their rows have no bucket).
  */
-export function withBuckets(inner: { text: string; isError?: boolean; verified?: boolean }, asked: string, buckets: Bucket[], stats: BucketStats[]) {
-  const name = (s: string) => buckets.reduce((t, b) => t.split(b.column).join(b.call), s);
-  if (inner.isError) return { ...inner, text: name(inner.text) };
+export function withBuckets(inner: { text: string; isError?: boolean; verified?: boolean }, asked: string, buckets: Bucket[], stats: BucketStats[], rewritten?: string) {
+  // generated names become the calls only where they are structure; data values are never changed (rename.ts)
+  const names = new Map(buckets.map((b) => [b.column, b.call]));
+  if (inner.isError) return { ...inner, text: renameInText(inner.text, names, rewritten, asked) };
   let payload: Record<string, unknown>;
-  try { payload = JSON.parse(inner.text); } catch { return { ...inner, text: name(inner.text) }; }
+  try { payload = JSON.parse(inner.text); } catch { return { ...inner, text: renameInText(inner.text, names, rewritten, asked) }; }
   const unreadable = stats.reduce((n, s) => n + s.unreadable, 0);
-  const deep = (v: unknown): unknown => {
-    if (typeof v === "string") return name(v);
-    if (Array.isArray(v)) return v.map(deep);
-    if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [name(k), deep(x)]));
-    return v;
-  };
+  const deep = (v: unknown, k: string): unknown => renameColumns(v, names, k);
   const out: Record<string, unknown> = {};
   let verified = inner.verified;
   for (const [k, v] of Object.entries(payload)) {
@@ -164,7 +162,7 @@ export function withBuckets(inner: { text: string; isError?: boolean; verified?:
       verified = false;
       continue;
     }
-    out[k] = deep(v);
+    out[k] = deep(v, k);
   }
   if (unreadable) out.complete = false;
   return { ...inner, verified, text: JSON.stringify(out) };

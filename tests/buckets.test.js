@@ -136,6 +136,49 @@ try {
     assert.ok(/there is no column nope/.test(d.call("jdogo_ctx", { op: "query", handle: dh, expr: "count where day(nope) = 1" }).text), label);
   }
   assert.deepStrictEqual(answers[1], answers[0], "the same answers in memory and from disk");
+
+  // ---- 4. data is never renamed: values that look like generated column names come back exactly as they are
+  fs.mkdirSync(path.join(root, "names"));
+  const named = [
+    { ts: "2026-01-01T00:15:00+02:00", svc: "__hour_ts" },  // the reviewer's three spellings of one instant
+    { ts: "2025-12-31T22:15:00Z", svc: "__hour_ts" },
+    { ts: "2025-12-31T22:15:00", svc: "__hour_ts_p120" },
+    { ts: "2025-12-31T23:15:00Z", svc: "__jdogo_group" },
+    { ts: "2025-12-31T23:45:00Z", svc: "hour(ts)" },
+  ];
+  fs.writeFileSync(path.join(root, "names", "a.jsonl"), named.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const seenNames = [];
+  for (const [label, conf] of [["memory", cfg], ["disk", { ...cfg, streamUnions: true }]]) {
+    const lens = new Lens(conf);
+    const h = /ctx_[0-9a-f]{16}/.exec(lens.call("lens_open", { path: "names/*.jsonl" }).text)[0];
+    assert.strictEqual(lens.isStreamed(h), label === "disk");
+    const ask = (expr) => { const r = lens.call("jdogo_ctx", { op: "query", handle: h, expr }); const o = JSON.parse(r.text); delete o.handle; delete o.streamed; delete o.row_refs; delete o.row_refs_total; return o; };
+    let a = ask('top 1 group by svc with count where hour(ts) = "2025-12-31T22:00Z"');
+    assert.deepStrictEqual([a.value, a.verified], ["__hour_ts", "passed"], `${label}: ${JSON.stringify(a)}`);
+    assert.deepStrictEqual(a.groups, [{ group: "__hour_ts", value: 2 }, { group: "__hour_ts_p120", value: 1 }], label);
+    a = ask("rank group by svc with count");
+    assert.deepStrictEqual(a.value, ["__hour_ts", "__hour_ts_p120", "__jdogo_group", "hour(ts)"], label);
+    // two buckets of one column in different zones keep their own names
+    a = ask('rank group by hour(ts), hour(ts, "+02:00") with count');
+    assert.deepStrictEqual(a.group_columns, ["hour(ts)", 'hour(ts, "+02:00")'], label);
+    assert.deepStrictEqual(a.groups[0], { group: { "hour(ts)": "2025-12-31T22:00Z", 'hour(ts, "+02:00")': "2026-01-01T00:00+02:00" }, value: 3, key: '"2025-12-31T22:00Z" | "2026-01-01T00:00+02:00"' }, label);
+    assert.strictEqual(a.verified, "passed", label);
+    a = ask('rank group by day(ts), day(ts, "+02:00") with count');
+    assert.deepStrictEqual(a.groups.map((g) => [g.group["day(ts)"], g.group['day(ts, "+02:00")'], g.value]), [["2025-12-31", "2026-01-01", 5]], label);
+    // a value equal to the multi-column key name, and the label holding it
+    a = ask('rank group by svc, day(ts) with count where svc = "__jdogo_group"');
+    assert.deepStrictEqual(a.groups, [{ group: { svc: "__jdogo_group", "day(ts)": "2025-12-31" }, value: 1, key: '"__jdogo_group" | "2025-12-31"' }], label);
+    // a hint keyed by a bucket column names the call; its values are data
+    a = ask('count where hour(ts) = "2025-12-31T21:00Z"');
+    assert.strictEqual(a.value, 0, label);
+    if (a.hint) assert.deepStrictEqual(Object.keys(a.hint), ["hour(ts)"], `${label}: ${JSON.stringify(a.hint)}`);
+    // an error keeps the query's quoted text as written
+    const e = lens.call("jdogo_ctx", { op: "query", handle: h, expr: 'count where nope = "__hour_ts" and hour(ts) = "x"' });
+    assert.ok(e.isError && !/hour\(ts\)_|__hour_ts_?\d/.test(e.text), `${label}: ${e.text}`);
+    seenNames.push(ask('rank group by svc, hour(ts) with count'));
+  }
+  assert.deepStrictEqual(seenNames[1], seenNames[0], "the same in memory and from disk");
+  assert.ok(seenNames[0].groups.some((g) => g.group.svc === "hour(ts)" && g.group["hour(ts)"] === "2025-12-31T23:00Z"), "a value spelled like the call stays a value");
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }

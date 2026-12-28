@@ -618,7 +618,7 @@ function streamedQuery(t: StreamedTable, c: StreamOpContext, args: Record<string
           },
         },
       };
-      return withBuckets(streamedQuery(view, c, { ...args, expr: bq.expr }), rawExpr, bq.buckets, stats);
+      return withBuckets(streamedQuery(view, c, { ...args, expr: bq.expr }), rawExpr, bq.buckets, stats, bq.expr);
     }
   }
   const normalized = normalizeQueryExpr(rawExpr);

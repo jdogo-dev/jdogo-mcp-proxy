@@ -7,6 +7,7 @@
 //     jdogo_describe, jdogo_query, jdogo_slice, jdogo_lookup, jdogo_snapshot, jdogo_diff, jdogo_release
 // - Cross-Turn Stateful Delta Sync (UNCHANGED / typed +added/~changed/-removed patches)
 import { addBuckets, bucketQuery, emptyStats, withBuckets } from "./buckets";
+import { renameColumns, renameInText } from "./rename";
 import { createHash, randomBytes } from "crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -913,9 +914,10 @@ export function groupKey(r: Record<string, unknown>, cols: string[]): string {
 
 /** An answer over the key column with each key turned back into its group values ({service, day}). */
 export function withGroupTuples(inner: VirtualToolResult, asked: string, mg: MultiGroup): VirtualToolResult {
+  const names = new Map([[mg.keyCol, mg.cols.join(", ")]]);
   let payload: Record<string, unknown>;
   try { payload = JSON.parse(inner.text); } catch {
-    return { ...inner, text: inner.text.split(mg.keyCol).join(mg.cols.join(", ")) };
+    return { ...inner, text: renameInText(inner.text, names, mg.expr, asked) };
   }
   const tuple = (k: unknown): unknown => {
     if (typeof k !== "string") return k;
@@ -937,8 +939,7 @@ export function withGroupTuples(inner: VirtualToolResult, asked: string, mg: Mul
     if (k === "value") out.value = Array.isArray(v) ? v.map(tuple) : tuple(v);
     else if (k === "groups" || k === "leaders") out[k] = groupList(v);
     else if (k === "tied_at_cutoff" || k === "tied_groups") out[k] = Array.isArray(v) ? v.map(tuple) : v;
-    else if (typeof v === "string") out[k] = v.split(mg.keyCol).join(mg.cols.join(", "));
-    else out[k] = v;
+    else out[k] = renameColumns(v, names, k); // structure only: data values are never changed
   }
   return { ...inner, text: JSON.stringify(out) };
 }
@@ -1461,7 +1462,7 @@ export function queryRows(
     if (bq) {
       const stats = emptyStats(bq.buckets);
       const derived = addBuckets(rows, bq.buckets, stats);
-      return withBuckets(queryRows(ctx, derived, { ...args, expr: bq.expr, [BUCKET_ARG]: true }), rawExpr, bq.buckets, stats);
+      return withBuckets(queryRows(ctx, derived, { ...args, expr: bq.expr, [BUCKET_ARG]: true }), rawExpr, bq.buckets, stats, bq.expr);
     }
   }
   // group by several columns: a one-column group by over an exact key (checked, ties handled), keys mapped back

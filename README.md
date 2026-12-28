@@ -315,7 +315,8 @@ Time buckets: `hour(ts)`, `day(ts)` and `month(ts)` work wherever a column does 
 where service = "payments"`, `count where day(ts) = "2026-12-23"`, `group by service, day(ts)`), in memory and from
 disk. Values are ISO 8601 text (`2026-12-23`, `2026-12-23T16:05:09.123Z`, `2026-12-23 16:05+02:00`); a value with an
 offset is converted, one without is read as UTC, and buckets are in UTC unless the call names an offset
-(`hour(ts, "+02:00")`). Labels sort as text: `2026-12-23T16:00Z`, `2026-12-23`, `2026-12`. A value that is not such a
+(`hour(ts, "+02:00")`). The zone is never guessed from the data. A named offset is fixed: it does not follow
+daylight saving (`"+01:00"` is +01:00 in summer too), and zone names such as `Europe/Berlin` are not supported. Labels sort as text: `2026-12-23T16:00Z`, `2026-12-23`, `2026-12`. A value that is not such a
 time (a number included: seconds and milliseconds cannot be told apart) has no bucket and makes the answer
 `incomplete`; the answer's `time_buckets` says how many values were converted, had no zone, were missing or were not
 times.
