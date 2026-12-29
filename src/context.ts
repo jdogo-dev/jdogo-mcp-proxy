@@ -142,6 +142,10 @@ export const VIRTUAL_TOOLS = [
       },
       required: ["op", "handle"],
     },
+    // MCP tool annotations (hints for clients and registries). Every op reads the proxy's own copy of a result: the
+    // source's data is never changed, and release only drops that copy, so the tool is read-only, never destructive,
+    // and repeating a call changes nothing more. Without refresh it never contacts anything outside the proxy.
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
 ] as const;
 
@@ -164,6 +168,8 @@ export const VIRTUAL_TOOLS_REFRESH = [
         max_age_seconds: { type: "integer", minimum: 0 },
       },
     },
+    // with refresh it may call the source tool again (only tools the operator confirmed read-only), so it is open-world
+    annotations: { ...VIRTUAL_TOOLS[0].annotations, openWorldHint: true },
   },
 ] as const;
 

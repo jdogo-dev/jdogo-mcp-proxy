@@ -81,7 +81,7 @@ function respMsg(id, text) {
   assert.strictEqual(page1.result.tools.length, 1, "paginated tools/list page 1 should not inject virtual tools");
   assert.ok(st.schemaProtectedTools.has("strict_orders"), "outputSchema tool must be recorded as schema-protected");
 
-  // Page 2 (final page, no nextCursor): MUST inject the single unified jdogo_ctx tool (<260 tokens)
+  // Page 2 (final page, no nextCursor): MUST inject the single unified jdogo_ctx tool (<330 tokens)
   trackClientLine(st, JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: { cursor: "page2" } }));
   const page2 = JSON.parse(rewriteServerLine(st, JSON.stringify({
     jsonrpc: "2.0",
@@ -92,7 +92,8 @@ function respMsg(id, text) {
   assert.ok(names.has("jdogo_ctx"), "tools/list final page should inject unified jdogo_ctx tool");
   assert.strictEqual(page2.result.tools.length, 2, "only 1 virtual tool schema should be added to keep overhead minimal");
   const vtTokens = countTokens(JSON.stringify(page2.result.tools[1]));
-  assert.ok(vtTokens < 300, `unified jdogo_ctx schema should be <300 tokens, got ${vtTokens}`);
+  // 295 tokens through 4.5.0; the MCP tool annotations (readOnlyHint etc.) add 27, read once with the tool list
+  assert.ok(vtTokens < 330, `unified jdogo_ctx schema should be <330 tokens, got ${vtTokens}`);
   assert.ok(page2.result.tools[1].description.includes("count distinct(col)"), "jdogo_ctx should document count distinct(col)");
 
   // Calling schema-protected tool must NEVER produce a lazy_handle

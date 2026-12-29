@@ -145,11 +145,15 @@ export function listFiles(roots: string[]): { path: string; bytes: number }[] {
 /** Folders with at most this many table files list them in lens_open's description, so no lens_list call is needed. */
 const FILES_IN_DESCRIPTION = 40;
 
+/** lens only reads files under its roots: read-only, never destructive, the same answer again, nothing outside them. */
+const LENS_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
+
 export const LENS_TOOLS = [
   {
     name: "lens_list",
     description: `Lists the table files (${LENS_EXTENSIONS.join(", ")}) you can open, with their sizes.`,
     inputSchema: { type: "object", properties: {} },
+    annotations: LENS_ANNOTATIONS,
   },
   {
     name: "lens_open",
@@ -169,6 +173,7 @@ export const LENS_TOOLS = [
       },
       required: [],
     },
+    annotations: LENS_ANNOTATIONS,
   },
   ...VIRTUAL_TOOLS,
 ];
@@ -237,7 +242,7 @@ export class Lens {
    * The tools, with the files to open named in lens_open's description when there are few: the agent then opens one
    * directly instead of calling lens_list first (one model round trip fewer).
    */
-  tools(): Array<{ name: string; description: string; inputSchema: unknown }> {
+  tools(): Array<{ name: string; description: string; inputSchema: unknown; annotations?: unknown }> {
     const files = listFiles(this.cfg.roots);
     if (!files.length || files.length > FILES_IN_DESCRIPTION) return LENS_TOOLS;
     const kb = (b: number) => (b < 1024 * 1024 ? `${Math.max(1, Math.round(b / 1024))} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`);
