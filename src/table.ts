@@ -6,14 +6,17 @@
  * at its start; text after the closing quote is kept, and a quote inside an unquoted field is text. Blank lines are
  * skipped; \n, \r\n and \r end a row. Fields are sliced from the text, not built a character at a time.
  */
-export function parseDelimited(text: string, delim: string): string[][] {
+export function parseDelimited(text: string, delim: string, starts?: number[]): string[][] {
+  // starts, when given, receives the character offset where each returned row begins (4.5: source line numbers)
   const rows: string[][] = [];
   const D = delim.charCodeAt(0);
   const n = text.length;
   let row: string[] = [];
   let i = text.charCodeAt(0) === 0xfeff ? 1 : 0; // BOM
+  let rowStart = i;
   while (i < n) {
     // one field, starting at i
+    if (!row.length) rowStart = i;
     let field = "";
     if (text.charCodeAt(i) === 34) {
       let s = ++i;
@@ -35,17 +38,17 @@ export function parseDelimited(text: string, delim: string): string[][] {
     }
     if (i > s) field += text.slice(s, i);
     if (i >= n) { // the end of the text inside a field
-      if (field !== "" || row.length) { row.push(field); rows.push(row); }
+      if (field !== "" || row.length) { row.push(field); rows.push(row); starts?.push(rowStart); }
       return rows;
     }
     row.push(field);
     i++;
     if (c === D) {
-      if (i >= n) { row.push(""); rows.push(row); return rows; } // a delimiter, then the end: one more empty field
+      if (i >= n) { row.push(""); rows.push(row); starts?.push(rowStart); return rows; } // a delimiter, then the end: one more empty field
       continue;
     }
     if (c === 13 && text.charCodeAt(i) === 10) i++;
-    if (!(row.length === 1 && row[0] === "")) rows.push(row);
+    if (!(row.length === 1 && row[0] === "")) { rows.push(row); starts?.push(rowStart); }
     row = [];
   }
   return rows;

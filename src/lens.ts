@@ -5,11 +5,16 @@ import { createHash } from "crypto";
 import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "fs";
 import { extname, isAbsolute, join, relative, resolve, sep } from "path";
 import { createInterface } from "readline";
-import { ContextStore, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
+import { Worker, isMainThread, parentPort, workerData } from "worker_threads";
+import { getHeapStatistics } from "v8";
+import { compactForModel, toContent } from "./lens-compact";
+import { columnsLine } from "./lens-columns";
+import { ContextStore, REFS_ARG, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
 import { countTokens } from "./tokens";
 import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, raggedNote, quoteLongNumbers, typedRows } from "./table";
-import { IndexLimitError, STREAMED_OPS, StreamKind, StreamedTable, indexTable, readRows, streamedOp } from "./stream";
+import { IndexLimitError, STREAMED_OPS, StreamKind, StreamedTable, indexTable, readRows, rowLines, streamedOp } from "./stream";
 import { encodeVerbatim } from "jdogo/prompt";
+import { DEFAULT_MAX_FILES, UnionFile, changedFiles, expandPattern, filesLines, isPattern, readUnion, streamedUnion } from "./lens-union";
 
 export { parseDelimited, significantDigits, quoteLongNumbers, typedRows, estimateRowBytes } from "./table";
 
@@ -17,6 +22,7 @@ export const LENS_EXTENSIONS = [".csv", ".tsv", ".json", ".jsonl", ".ndjson"];
 const DEFAULT_MAX_FILE_MB = 256;
 const DEFAULT_MAX_MEMORY_MB = 512;
 const LIST_LIMIT = 500;
+const DEFAULT_QUERY_TIMEOUT_SECONDS = 30;
 /** Bytes read from the start of a large file to tell whether its rows fit in memory before it is parsed. */
 const SAMPLE_BYTES = 1024 * 1024;
 /** Peak memory of an in-memory handle (parsing, then queries) as a multiple of its estimated rows. */
@@ -24,12 +30,26 @@ const IN_MEMORY_PEAK = 5;
 /** Files up to this many characters get an exact token count on lens_open; longer ones an estimate. */
 const EXACT_TOKEN_CHARS = 200_000;
 
+/** A running call's hooks: cancelled() is true once the client cancelled it; progress() reports work done. */
+export interface LensCallHooks {
+  cancelled?: () => boolean;
+  progress?: (done: number, total: number, unit: string) => void;
+}
+
 export interface LensConfig {
   roots: string[];
   maxFileBytes: number;
   maxMemoryBytes: number;
   contextDir?: string;
   sessionId?: string;
+  /** Most files one pattern may open (--max-files, default 200). */
+  maxFiles?: number;
+  /** Discovery bounds for patterns (tests): folder depth (16) and folder entries looked at (100,000). */
+  discovery?: { maxDepth?: number; maxEntries?: number };
+  /** Longest a query on a handle read from disk, or the reading of a pattern's files, may run (--query-timeout-seconds, default 30). */
+  queryTimeoutSeconds?: number;
+  /** Read every pattern from disk even when it fits in memory (tests compare the two paths). */
+  streamUnions?: boolean;
 }
 
 // ------------------------------------------------------------------ parsing
@@ -95,6 +115,9 @@ export function resolveInRoots(roots: string[], p: string): { path: string } | {
   return { error: `No such file under the allowed folders: ${p}` };
 }
 
+/** The query grammar in one line, for lens_open's `query` and the server's instructions. */
+const QUERY_GRAMMAR = 'Grammar: [top N group by col[, col] with] count | count distinct(col) | sum/avg/min/max/median(col), then where col = "text" and col >= 5 and col in ["a","b"] (also !=, <, <=, >, or, is missing); time as hour(ts), day(ts), month(ts): day(ts) = "2026-12-23", hour(ts) = 14 (hour of the day).';
+
 export function listFiles(roots: string[]): { path: string; bytes: number }[] {
   const out: { path: string; bytes: number }[] = [];
   const walk = (root: string, dir: string, depth: number) => {
@@ -133,18 +156,52 @@ export const LENS_TOOLS = [
     description:
       "Opens a table file as a JDogo handle: you get its columns, row count and one sample row, not the rows. Then answer with jdogo_ctx " +
       "(exact counts, sums, averages, group by, where, lookups, slices). Opening the file again reads it again. " +
-      "Pass `query` to open and answer in one call.",
+      "A pattern such as logs/*.jsonl opens every matching file as one table, with _file and _line on each row: " +
+      "ask about all of them in one query instead of opening each. Group by several columns and by time: " +
+      "'top 3 group by service, day(ts) with count' (hour(ts), day(ts), month(ts) in UTC; hour(ts, \"+02:00\") for another offset). " +
+      "Pass `query` to open and answer in one call: your first call should carry the query (open without one only to explore).",
     inputSchema: {
       type: "object",
       properties: {
-        path: { type: "string", description: "A path from lens_list." },
-        query: { type: "string", description: 'Optional: a jdogo_ctx query answered right after opening, e.g. \'sum(amount) where status = "paid"\' or \'top 3 group by region with count\'. The answer (exact, checked) follows the handle card; the handle stays open for more jdogo_ctx calls.' },
+        path: { type: "string", description: "A path from lens_list, or a pattern over several files: * (any name), ** (any folders), ? and [abc], e.g. 'app/*.jsonl' or 'exports/**/*.csv'." },
+        handle: { type: "string", description: "Instead of path: a handle (ctx_...) an earlier lens_open returned, to ask another query about the same files without reading them again." },
+        query: { type: "string", description: 'Optional: a jdogo_ctx query answered right after opening, e.g. \'sum(amount) where status = "paid"\' or \'top 3 group by region with count\'. The answer (exact, checked) follows the handle card; the handle stays open for more jdogo_ctx calls. ' + QUERY_GRAMMAR },
       },
-      required: ["path"],
+      required: [],
     },
   },
   ...VIRTUAL_TOOLS,
 ];
+
+/** Answers list three row references in the lens (the rest are a lookup away; round 21: refs were 24% of answers). */
+const LENS_REFS = 3;
+function lensArgs(name: string, args: Record<string, unknown>): Record<string, unknown> {
+  return name === "jdogo_ctx" && args.op === "query" && args[REFS_ARG] === undefined ? { ...args, [REFS_ARG]: LENS_REFS } : args;
+}
+
+/** lens_open's path hint without lens_list, for when that tool is not offered. */
+function renamePathHint(schema: unknown): unknown {
+  const s = schema as { properties?: Record<string, { description?: string }> };
+  const path = s.properties?.path;
+  if (!path?.description) return schema;
+  return { ...s, properties: { ...s.properties, path: { ...path, description: path.description.replace("A path from lens_list", "A file named above") } } };
+}
+
+/**
+ * A preview written as a query ("head 5", "first 5 rows", "sample", "schema", "columns", "describe"; round 21: Gemini
+ * opened with these and lost a turn to the parse error) as the op that answers it: slice of N rows (5 by default, at
+ * most 50) or describe. Any other query is left as it is.
+ */
+export function previewArgs(name: string, args: Record<string, unknown>): Record<string, unknown> {
+  if (name !== "jdogo_ctx" || args.op !== "query" || typeof args.expr !== "string") return args;
+  const e = args.expr.trim().replace(/;$/, "").trim();
+  if (/^(?:schema|columns|describe|fields)$/i.test(e)) return { ...args, op: "describe", expr: undefined };
+  const m = /^(?:(?:head|first|top|sample|preview|show)(?:\s+(\d{1,3}))?(?:\s+rows?)?|(?:limit|rows)\s+(\d{1,3}))$/i.exec(e);
+  if (!m) return args;
+  if (/^top\b/i.test(e) && !/\brows?$/i.test(e)) return args; // "top 5" without "rows" is the grammar's own
+  const n = Math.min(50, Math.max(1, Number(m[1] ?? m[2] ?? 5)));
+  return { ...args, op: "slice", offset: 0, limit: n, expr: undefined };
+}
 
 /** The kind of streamed handle a file can have when it does not fit in memory, or null (JSON cannot be streamed). */
 function streamKind(path: string): StreamKind | null {
@@ -156,11 +213,19 @@ export class Lens {
   readonly store: ContextStore;
   /** Handles whose rows stay in the file (bigger than --max-memory-mb); the store holds their index's place. */
   private readonly streams = new Map<string, StreamedTable>();
+  /** Handles over several files (4.5A): the files and their size and modification time when they were read. */
+  private readonly unions = new Map<string, UnionFile[]>();
+  /** The card of each union read from disk, shown again when the same unchanged files are opened again. */
+  private readonly unionCards = new Map<string, string>();
   constructor(readonly cfg: LensConfig) {
     this.store = new ContextStore({
       maxBytes: cfg.maxMemoryBytes, persistDir: cfg.contextDir, sessionId: cfg.sessionId,
       maxVersionsPerHandle: 4,
     });
+  }
+
+  private get timeoutSeconds(): number {
+    return this.cfg.queryTimeoutSeconds ?? DEFAULT_QUERY_TIMEOUT_SECONDS;
   }
 
   /** Bytes read from a file at a time when indexing or scanning it. */
@@ -172,13 +237,50 @@ export class Lens {
    * The tools, with the files to open named in lens_open's description when there are few: the agent then opens one
    * directly instead of calling lens_list first (one model round trip fewer).
    */
-  tools(): typeof LENS_TOOLS {
+  tools(): Array<{ name: string; description: string; inputSchema: unknown }> {
     const files = listFiles(this.cfg.roots);
     if (!files.length || files.length > FILES_IN_DESCRIPTION) return LENS_TOOLS;
     const kb = (b: number) => (b < 1024 * 1024 ? `${Math.max(1, Math.round(b / 1024))} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`);
-    return LENS_TOOLS.map((t) => t.name !== "lens_open" ? t : {
-      ...t, description: `${t.description} Files: ${files.map((f) => `${f.path} (${kb(f.bytes)})`).join(", ")}.`,
-    });
+    // the files are named here, so lens_list is not offered: in round 21 models called it first in 50-90% of runs,
+    // a model turn for a list they already had (it still answers if called)
+    // the columns too, so the first call can carry the query (round 21: Gemini opened to learn them in 13 of 16 runs)
+    const cols = this.columns(files);
+    // and lens_open is the only tool: it takes a handle for more queries, so a model reads one schema and picks no tool
+    // (round 21: Gemini read jdogo_ctx's schema file in 38-50% of runs); jdogo_ctx still answers if called
+    return LENS_TOOLS.filter((t) => t.name === "lens_open").map((t) => ({
+      ...t,
+      description: `${t.description.replace("Then answer with jdogo_ctx", "Then ask more with lens_open's `handle` and `query`")} Files: ${files.map((f) => `${f.path} (${kb(f.bytes)})`).join(", ")}.${cols ? ` ${cols}` : ""}`,
+      inputSchema: renamePathHint(t.inputSchema),
+    }));
+  }
+
+  /** Whether the server offers only lens_open (the files are named), so its texts point to lens_open, not jdogo_ctx. */
+  oneTool(): boolean {
+    const n = listFiles(this.cfg.roots).length;
+    return n > 0 && n <= FILES_IN_DESCRIPTION;
+  }
+
+  private columns(files: { path: string }[]): string | null {
+    return columnsLine(files.map((f) => {
+      const at = resolveInRoots(this.cfg.roots, f.path);
+      return { path: f.path, full: "path" in at ? at.path : f.path };
+    }));
+  }
+
+  /** The server's instructions: lens_list is named only when it is offered. */
+  instructions(): string {
+    const files = listFiles(this.cfg.roots);
+    const listed = files.length > 0 && files.length <= FILES_IN_DESCRIPTION;
+    // round 21: agy saves each tool's schema as a file and Gemini read lens_open's in 0.6 of its runs, a model step;
+    // with the call's parameters, the files, their columns and the grammar here, the instructions are enough alone
+    const base = "Answer in one call: lens_open with `path` (a file or a pattern) and `query`, e.g. {\"path\": \"app/*.jsonl\", \"query\": \"count where status >= 500\"}. "
+      + "A pattern opens every matching file as one table with a _file column. The files are reachable only through these tools. "
+      + (listed
+        ? "For more queries on the same files, call lens_open again with the handle it returned: {\"handle\": \"ctx_...\", \"query\": \"...\"}."
+        : "For more queries on the same files, use jdogo_ctx (handle, op \"query\", expr) on the handle lens_open returns; lens_list lists the files.");
+    if (!listed) return `${base} ${QUERY_GRAMMAR}`;
+    const cols = this.columns(files);
+    return `${base} Files: ${files.map((f) => f.path).join(", ")}.${cols ? ` ${cols}` : ""} ${QUERY_GRAMMAR}`;
   }
 
   /** Whether the handle reads its rows from disk (for tests and diagnostics). */
@@ -186,22 +288,43 @@ export class Lens {
     return this.streams.has(handle);
   }
 
-  call(name: string, args: Record<string, unknown>): { text: string; isError?: boolean } {
+  /** The running request's cancel and progress hooks (set by call, read by the long loops). */
+  private hooks: LensCallHooks = {};
+
+  /**
+   * Answers one tool call. hooks lets a client stop a long call (MCP notifications/cancelled) and follow it (MCP
+   * progress): both are checked between runs of rows and between files, where the query timeout is checked.
+   */
+  call(name: string, args: Record<string, unknown>, hooks?: LensCallHooks): { text: string; isError?: boolean } {
+    const outer = this.hooks;
+    if (hooks) this.hooks = hooks;
+    try { return this.callNow(name, lensArgs(name, previewArgs(name, args))); } finally { this.hooks = outer; }
+  }
+
+  private callNow(name: string, args: Record<string, unknown>): { text: string; isError?: boolean } {
     // a streamed handle the store dropped (budget, release) frees its index too
     for (const h of this.streams.keys()) if (!this.store.has(h)) this.streams.delete(h);
+    for (const h of this.unions.keys()) if (!this.store.has(h)) { this.unions.delete(h); this.unionCards.delete(h); }
     if (name === "lens_list") {
       const files = listFiles(this.cfg.roots);
       if (!files.length) return { text: "No table files under the allowed folders." };
       return { text: files.map((f) => `${f.path}\t${f.bytes} bytes`).join("\n") + (files.length >= LIST_LIMIT ? `\n(first ${LIST_LIMIT} files)` : "") };
     }
+    if (name === "lens_open" && typeof args.handle === "string" && args.handle.trim() && !(typeof args.path === "string" && args.path.trim())) {
+      // a follow-up on an open handle: the query, or the columns without one (as jdogo_ctx would answer)
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      return this.call("jdogo_ctx", query ? { op: "query", handle: args.handle.trim(), expr: query } : { op: "describe", handle: args.handle.trim() });
+    }
     if (name === "lens_open") {
-      const opened = this.open(String(args.path ?? ""));
+      const path = String(args.path ?? "");
+      // a file whose name holds pattern characters (order[1].csv) opens as that file: the name wins over the pattern
+      const opened = isPattern(path) && "error" in resolveInRoots(this.cfg.roots, path) ? this.openUnion(path) : this.open(path);
       const query = typeof args.query === "string" ? args.query.trim() : "";
       const handle = /ctx_[0-9a-f]{16}/.exec(opened.text)?.[0];
       if (opened.isError || !query || !handle) return opened;
       // open and answer in one call: every call is a model round trip, and the agent benchmark showed most of an
       // agent's tokens go to resending its context on each one
-      const answer = this.call("jdogo_ctx", { op: "query", handle, expr: query });
+      const answer = this.call("jdogo_ctx", { op: "query", handle, expr: query });  // previews too (head 5, schema)
       if (!answer.isError) return { text: `${opened.text}\n\nQuery: ${query}\n${answer.text}` };
       // 4.4.1: the file opened but the query failed. Say so at the tool level (isError) and in a status line a
       // client can parse, so automated recovery does not mistake the card for an answer; the handle stays open.
@@ -213,6 +336,18 @@ export class Lens {
         return { isError: true, text: `Unsupported operation: freshness "${String(args.freshness)}" on a lens file handle. Lens file handles are not refreshed in 4.4; call lens_open again for the file's current contents.` };
       }
       const handle = typeof args.handle === "string" ? args.handle.trim() : "";
+      const files = this.unions.get(handle);
+      if (files) {
+        const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.slice("jdogo_".length);
+        if (op === "release") this.unions.delete(handle);
+        else {
+          // the answer would be about files as they were: say so instead of answering
+          const changed = changedFiles(files);
+          if (changed.length) {
+            return { isError: true, text: `Files changed since lens_open: ${changed.slice(0, 10).join(", ")}${changed.length > 10 ? ` and ${changed.length - 10} more` : ""}. Open the pattern again with lens_open for their current contents.` };
+          }
+        }
+      }
       const t = this.streams.get(handle);
       if (t) {
         const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.slice("jdogo_".length);
@@ -222,6 +357,8 @@ export class Lens {
           return streamedOp(t, {
             handle, tool: this.store.get(handle)!.tool, workBytes: Math.floor(this.cfg.maxMemoryBytes / 2),
             readBytes: this.readBytes, ttlSeconds: Math.round(this.store.ttlMillis / 1000), mode: "readable",
+            deadline: Date.now() + this.timeoutSeconds * 1000, timeoutSeconds: this.timeoutSeconds,
+            cancelled: this.hooks.cancelled, progress: this.hooks.progress,
           }, op, args);
         }
       }
@@ -230,12 +367,138 @@ export class Lens {
     return { isError: true, text: `Unknown tool: ${name}` };
   }
 
+  /** 4.5A: every file matching a pattern, read into one in-memory handle with each row's file and line. */
+  private openUnion(pattern: string): { text: string; isError?: boolean } {
+    const max = this.cfg.maxFiles ?? DEFAULT_MAX_FILES;
+    const found = expandPattern(this.cfg.roots, pattern, max, LENS_EXTENSIONS, (p) => resolveInRoots(this.cfg.roots, p), this.cfg.discovery);
+    if ("error" in found) return { isError: true, text: found.error };
+    const big = found.files.find((f) => f.size > this.cfg.maxFileBytes);
+    if (big) return { isError: true, text: `${big.shown} is ${big.size} bytes, above the limit of ${this.cfg.maxFileBytes} (--max-file-mb).` };
+    // in memory when the rows fit (as for one file), else read from disk: one index per file, one memory budget
+    const total = found.files.reduce((n, f) => n + f.size, 0);
+    const predicted = found.files.reduce((n, f) => n + (streamKind(f.real) ? this.predictParsedBytes(f.real, f.size) : f.size), 0);
+    if (this.cfg.streamUnions || total > this.cfg.maxMemoryBytes || predicted > this.cfg.maxMemoryBytes) {
+      return this.openStreamedUnion(pattern, found, `the files (${total} bytes) need more than --max-memory-mb once parsed`);
+    }
+    const u = readUnion(found.files, this.cfg.maxMemoryBytes, estimateRowBytes, (done, n) => {
+      if (this.hooks.cancelled?.()) return `Cancelled by the client after reading ${done} of ${n} files matching ${pattern}; nothing was opened.`;
+      this.hooks.progress?.(done, n, "files");
+      return undefined;
+    });
+    if ("error" in u && u.stopped) return { isError: true, text: u.error };
+    if ("error" in u) return this.openStreamedUnion(pattern, found, "the files' rows need more than --max-memory-mb once parsed");
+    // a search that may have missed files: every answer says incomplete
+    if (found.incomplete.length) u.incomplete = [...found.incomplete, ...(u.incomplete ? [u.incomplete] : [])].join("; ");
+    if (!u.rows.length) return { isError: true, text: `The files matching ${pattern} have no rows${u.incomplete ? ` (${u.incomplete})` : ""}.` };
+    const memBytes = Math.max(u.textBytes, estimateRowBytes(u.rows));
+    if (memBytes > this.cfg.maxMemoryBytes) {
+      return this.openStreamedUnion(pattern, found, "the files' rows need more than --max-memory-mb once parsed");
+    }
+    const key = createHash("sha256").update(found.files.map((f) => f.real).join("\0")).digest("hex").slice(0, 16);
+    const tool = `lens_open ${pattern}`;
+    const fingerprint = found.files.map((f) => `${f.real}\0${f.size}\0${f.mtimeMs}`).join("\n");
+    // opening the same pattern again keeps its handle (a new version), as opening the same file does
+    this.dropPrevious(tool, key, false);
+    const { entry } = this.store.put(tool, key, u.rows, u.rows, undefined, fingerprint, Math.round(u.textBytes / 4), undefined, memBytes,
+      { persist: false, incomplete: u.incomplete });
+    if (!this.store.get(entry.handle)) {
+      return { isError: true, text: `The files matching ${pattern} could not be kept open within --max-memory-mb; raise it or use a narrower pattern.` };
+    }
+    this.unions.set(entry.handle, found.files);
+    const lines = [formatLazyHandle(entry, "readable"), ...filesLines(u)];
+    const notes = [...found.notes, ...u.notes];
+    if (u.incomplete) lines.push(`Incomplete: ${u.incomplete}. Answers say so instead of "passed".`);
+    if (notes.length) lines.push(`Note: ${notes.join("; ")}.`);
+    return { text: lines.join("\n") };
+  }
+
+  /** A pattern whose files do not fit in memory: each file indexed (row offsets and lines), rows read from disk. */
+  private openStreamedUnion(pattern: string, found: { files: UnionFile[]; notes: string[]; incomplete: string[] }, why: string): { text: string; isError?: boolean } {
+    const json = found.files.find((f) => !streamKind(f.real));
+    if (json) {
+      return { isError: true, text: `The files matching ${pattern} need more than --max-memory-mb, so they are read from disk, and ${json.shown} is JSON, which cannot be read row by row. Save it as JSONL, leave it out of the pattern, or raise --max-memory-mb.` };
+    }
+    const key = createHash("sha256").update(found.files.map((f) => f.real).join("\0")).digest("hex").slice(0, 16);
+    const tool = `lens_open ${pattern}`;
+    // the same files, none changed, already open from disk: the same handle, without reading them again
+    const prev = this.store.getByCall(tool, key);
+    const prevFiles = prev && this.streams.has(prev.handle) ? this.unions.get(prev.handle) : undefined;
+    const card = prev && this.unionCards.get(prev.handle);
+    if (prev && prevFiles && card && this.store.get(prev.handle) && !changedFiles(prevFiles).length &&
+        prevFiles.length === found.files.length && prevFiles.every((f, i) => f.real === found.files[i].real && f.size === found.files[i].size && f.mtimeMs === found.files[i].mtimeMs)) {
+      return { text: card };
+    }
+    const budget = this.cfg.maxMemoryBytes;
+    const deadline = Date.now() + this.timeoutSeconds * 1000;
+    let used = 0, done = 0;
+    const members: { t: StreamedTable; shown: string; lines: Uint32Array }[] = [];
+    const failed: { shown: string; error: string }[] = [];
+    for (const f of found.files) {
+      // checked between files: indexing one file is a single pass that is not interrupted
+      if (this.hooks.cancelled?.()) {
+        return { isError: true, text: `Cancelled by the client after indexing ${done} of ${found.files.length} files matching ${pattern}; nothing was opened.` };
+      }
+      this.hooks.progress?.(done, found.files.length, "files");
+      if (Date.now() > deadline) {
+        return { isError: true, text: `Stopped reading the files matching ${pattern} after ${this.timeoutSeconds} s (--query-timeout-seconds), ${done} of ${found.files.length} files indexed; nothing was opened. Use a narrower pattern or raise --query-timeout-seconds.` };
+      }
+      done++;
+      let t: StreamedTable;
+      try {
+        t = indexTable(f.real, streamKind(f.real)!, { maxIndexBytes: Math.max(8, budget - used), readBytes: this.readBytes });
+      } catch (e) {
+        if (e instanceof IndexLimitError) {
+          return { isError: true, text: `The files matching ${pattern} have too many rows to read from disk within --max-memory-mb (the row index of all of them, 12 bytes a row, must fit). Use a narrower pattern or raise --max-memory-mb.` };
+        }
+        failed.push({ shown: f.shown, error: (e as Error).message });
+        continue;
+      }
+      const lines = rowLines(t, this.readBytes);
+      used += t.indexBytes + lines.byteLength;
+      if (used > budget) {
+        return { isError: true, text: `The files matching ${pattern} have too many rows to read from disk within --max-memory-mb (the row index of all of them, 12 bytes a row, must fit). Use a narrower pattern or raise --max-memory-mb.` };
+      }
+      members.push({ t, shown: f.shown, lines });
+    }
+    const su = streamedUnion(pattern, members, failed);
+    const incomplete = [...found.incomplete, ...(su.incomplete ? [su.incomplete] : [])].join("; ") || undefined;
+    if (incomplete) su.table.incomplete = incomplete; else delete su.table.incomplete;
+    if (!su.table.rowCount) return { isError: true, text: `The files matching ${pattern} have no rows${incomplete ? ` (${incomplete})` : ""}.` };
+    this.dropPrevious(tool, key, true);
+    const sample = readRows(su.table, 0, 1);
+    const memBytes = su.table.indexBytes + estimateRowBytes(sample) + 1024;
+    const fingerprint = found.files.map((f) => `${f.real}\0${f.size}\0${f.mtimeMs}`).join("\n");
+    const { entry } = this.store.put(tool, key, sample, sample, undefined, fingerprint, Math.round(su.table.size / 4), undefined, memBytes, { persist: false, incomplete });
+    if (!this.store.get(entry.handle)) {
+      return { isError: true, text: `The files matching ${pattern} could not be kept open within --max-memory-mb; raise it or use a narrower pattern.` };
+    }
+    this.streams.set(entry.handle, su.table);
+    this.unions.set(entry.handle, found.files);
+    let sampleText: string;
+    try { sampleText = encodeVerbatim(sample); } catch { sampleText = JSON.stringify(sample); }
+    const lines = [
+      `JDogo Lazy Context Handle: ${entry.handle} (jcp/1.0 v1 tool=${tool} rows=${su.table.rowCount} streamed)`,
+      `Schema: ${su.table.fieldTypes}`,
+      `Sample(1/${su.table.rowCount}): ${sampleText}`,
+      `Streamed from disk because ${why}: every op except diff works, reading the rows it needs.`,
+      `Use \`jdogo_ctx\` (handle="${entry.handle}", op=${STREAMED_OPS.join("|")}).`,
+      ...filesLines(su),
+    ];
+    if (incomplete) lines.push(`Incomplete: ${incomplete}. Answers say so instead of "passed".`);
+    const notes = [...found.notes, ...su.notes];
+    if (notes.length) lines.push(`Note: ${notes.join("; ")}.`);
+    this.unionCards.set(entry.handle, lines.join("\n"));
+    return { text: lines.join("\n") };
+  }
+
   /** Drops an earlier handle of the same file when it is of the other kind (streamed or in memory) or streamed. */
   private dropPrevious(tool: string, key: string, streamedNext: boolean): void {
     const prev = this.store.getByCall(tool, key);
     if (prev && (streamedNext || this.streams.has(prev.handle))) {
       this.store.release(prev.handle);
       this.streams.delete(prev.handle);
+      this.unions.delete(prev.handle);
+      this.unionCards.delete(prev.handle);
     }
   }
 
@@ -360,12 +623,15 @@ export class Lens {
 export function parseLensArgs(args: string[]): LensConfig | string {
   const roots: string[] = [];
   let maxFileMb = DEFAULT_MAX_FILE_MB, maxMemMb = DEFAULT_MAX_MEMORY_MB, contextDir: string | undefined, sessionId: string | undefined;
+  let maxFiles = DEFAULT_MAX_FILES, queryTimeoutSeconds = DEFAULT_QUERY_TIMEOUT_SECONDS;
   for (let i = 0; i < args.length; i++) {
     const a = args[i], v = args[i + 1];
     if (a === "--root" && v) { roots.push(v); i++; }
     else if (a === "--max-file-mb" && v && Number(v) > 0) { maxFileMb = Number(v); i++; }
     else if (a === "--max-memory-mb" && v && Number(v) > 0) { maxMemMb = Number(v); i++; }
     else if (a === "--context-dir" && v) { contextDir = v; i++; }
+    else if (a === "--max-files" && v && Number.isInteger(Number(v)) && Number(v) > 0) { maxFiles = Number(v); i++; }
+    else if (a === "--query-timeout-seconds" && v && Number(v) > 0) { queryTimeoutSeconds = Number(v); i++; }
     else if (a === "--session-id" && v && /^[A-Za-z0-9_.-]{1,64}$/.test(v)) { sessionId = v; i++; }
     else if (/^--(refresh-(tools|policy|read-only|rate-limit|timeout-seconds)|freshness-info|clock-file)(=|$)/.test(a)) {
       // 4.4: refreshing file-backed handles (replaced or half-written files, schema changes, moved links) needs its
@@ -383,7 +649,7 @@ export function parseLensArgs(args: string[]): LensConfig | string {
       real.push(p);
     } catch { return `--root does not exist: ${r}`; }
   }
-  return { roots: real, maxFileBytes: maxFileMb * 1024 * 1024, maxMemoryBytes: maxMemMb * 1024 * 1024, contextDir, sessionId };
+  return { roots: real, maxFileBytes: maxFileMb * 1024 * 1024, maxMemoryBytes: maxMemMb * 1024 * 1024, contextDir, sessionId, maxFiles, queryTimeoutSeconds };
 }
 
 export const LENS_USAGE = `Usage: jdogo-mcp-proxy lens --root <folder> [--root <folder> ...] [options]
@@ -395,42 +661,144 @@ sample row and asks exact questions with jdogo_ctx. Read-only; only files under 
   --max-file-mb <N>      Largest file to open (default: ${DEFAULT_MAX_FILE_MB})
   --max-memory-mb <N>    Memory for open files (default: ${DEFAULT_MAX_MEMORY_MB}); the least recently used are closed first.
                          A CSV, TSV or JSONL file that does not fit is read from disk instead (every op but diff)
+  --max-files <N>        Most files one pattern (path: "logs/*.jsonl") may open as one table (default: ${DEFAULT_MAX_FILES})
+  --query-timeout-seconds <N>  Longest a query on a file read from disk may run, and the reading of a pattern's
+                         files (default: ${DEFAULT_QUERY_TIMEOUT_SECONDS}); past it nothing is answered
   --context-dir <path>   Keep handles on disk; --session-id <id> to reuse them after a restart
 `;
 
-/** Runs the server on stdin/stdout until stdin closes. */
+/** Progress notifications at most this often per request (the first one is sent at once). */
+const PROGRESS_EVERY_MS = 250;
+
+type Id = string | number;
+interface Pending { seq: number; id: Id; method: string; params: Record<string, unknown>; progressToken?: string | number; cancelled?: boolean; last?: number }
+type FromWorker = { seq: number; progress: number; total: number; unit: string } | { seq: number; result?: unknown; error?: { code: number; message: string } };
+
+/**
+ * Runs the server on stdin/stdout until stdin closes.
+ *
+ * The files and handles live in a worker thread, so this thread keeps reading requests while a long query runs: it
+ * answers ping, drops a queued call the client cancelled, sets the cancel flag the running call checks between runs
+ * of rows (MCP notifications/cancelled), and forwards progress (MCP notifications/progress). Calls run one at a time,
+ * in the order they came.
+ */
 export function runLens(args: string[]): number {
   if (args.includes("--help") || args.includes("-h")) { process.stdout.write(LENS_USAGE); return 0; }
   const cfg = parseLensArgs(args);
   if (typeof cfg === "string") { process.stderr.write(`Error: ${cfg}\n\n${LENS_USAGE}`); return 1; }
-  const lens = new Lens(cfg);
   const send = (m: unknown) => process.stdout.write(JSON.stringify(m) + "\n");
+  // the seq of the call the client cancelled; the worker compares it with the call it is running
+  const flag = new Int32Array(new SharedArrayBuffer(4));
+  const queue: Pending[] = [];
+  let running: Pending | null = null;
+  let seq = 0;
+  let closing = false;
+  let worker: Worker;
+
+  const start = () => {
+    // the worker gets this process's heap limit, so --max-old-space-size bounds the files it holds
+    const heapMb = Math.floor(getHeapStatistics().heap_size_limit / (1024 * 1024));
+    worker = new Worker(__filename, { workerData: { jdogoLens: true, args, flag: flag.buffer }, resourceLimits: { maxOldGenerationSizeMb: heapMb } });
+    worker.on("message", (m: FromWorker) => {
+      const r = running;
+      if (!r || m.seq !== r.seq) return;
+      if ("progress" in m) {
+        // MCP: progress only for a request that asked for it, and always increasing
+        if (r.progressToken === undefined || r.cancelled || (r.last !== undefined && m.progress <= r.last)) return;
+        r.last = m.progress;
+        send({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: r.progressToken, progress: m.progress, total: m.total, message: `read ${m.progress} of ${m.total} ${m.unit}` } });
+        return;
+      }
+      running = null;
+      // MCP: no response to a cancelled request
+      if (!r.cancelled) send(m.error ? { jsonrpc: "2.0", id: r.id, error: m.error } : { jsonrpc: "2.0", id: r.id, result: m.result });
+      next();
+    });
+    worker.on("error", (e) => stopped(`lens stopped: ${e.message}`));
+    worker.on("exit", (code) => { if (!closing) stopped(`lens stopped (exit ${code})`); });
+  };
+  // the worker died: say so to every waiting request, then start a new one (open handles are gone)
+  const stopped = (why: string) => {
+    for (const r of [running, ...queue.splice(0)]) {
+      if (r && !r.cancelled) send({ jsonrpc: "2.0", id: r.id, error: { code: -32603, message: `${why}; open files again with lens_open` } });
+    }
+    running = null;
+    if (!closing) start();
+  };
+  const next = () => {
+    if (!running && queue.length) {
+      running = queue.shift()!;
+      worker.postMessage({ seq: running.seq, method: running.method, params: running.params, progress: running.progressToken !== undefined });
+    }
+    if (closing && !running && !queue.length) void worker.terminate();
+  };
+  const sameId = (a: unknown, b: unknown) => typeof a === typeof b && a === b;
+
+  start();
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", (line) => {
     if (!line.trim()) return;
     let m: { id?: unknown; method?: string; params?: Record<string, unknown> };
     try { m = JSON.parse(line); } catch { send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); return; }
-    if (m.id === undefined || m.id === null) return; // notifications
-    const ok = (result: unknown) => send({ jsonrpc: "2.0", id: m.id, result });
+    if (m === null || typeof m !== "object") return;
+    if (m.method === "notifications/cancelled") {
+      const target = m.params?.requestId;
+      const i = queue.findIndex((q) => sameId(q.id, target));
+      if (i >= 0) queue.splice(i, 1);
+      else if (running && sameId(running.id, target)) { running.cancelled = true; Atomics.store(flag, 0, running.seq); }
+      return;
+    }
+    if (m.id === undefined || m.id === null) return; // other notifications
+    const id = m.id as Id;
     switch (m.method) {
       case "initialize":
-        ok({ protocolVersion: (m.params?.protocolVersion as string) || "2025-06-18", capabilities: { tools: {} },
-             serverInfo: { name: "jdogo-lens", version: require("../package.json").version },
-             instructions: "Use lens_open to open a table file (its description names them; lens_list lists them too) and answer with jdogo_ctx, or pass `query` to lens_open to open and answer in one call." });
+        send({ jsonrpc: "2.0", id, result: {
+          protocolVersion: (m.params?.protocolVersion as string) || "2025-06-18", capabilities: { tools: {} },
+          serverInfo: { name: "jdogo-lens", version: require("../package.json").version },
+          // round 21: agy has the model read this before any call; one-call answers save it a turn per question
+          instructions: new Lens(cfg).instructions(),
+        } });
         return;
-      case "ping": ok({}); return;
-      case "tools/list": ok({ tools: lens.tools() }); return;
-      case "tools/call": {
-        const p = m.params ?? {};
-        let r;
-        try { r = lens.call(String(p.name ?? ""), (p.arguments as Record<string, unknown>) ?? {}); }
-        catch (e) { r = { isError: true, text: `lens error: ${(e as Error).message}` }; }
-        ok({ content: [{ type: "text", text: r.text }], ...(r.isError ? { isError: true } : {}) });
-        return;
+      // answered at once, even while a call runs: the client can tell the server is alive
+      case "ping": send({ jsonrpc: "2.0", id, result: {} }); return;
+      default: {
+        // in order with the calls before it, so answers come back in the order asked
+        const params = m.params ?? {};
+        const meta = params._meta as { progressToken?: unknown } | undefined;
+        const token = meta && (typeof meta.progressToken === "string" || typeof meta.progressToken === "number") ? meta.progressToken : undefined;
+        queue.push({ seq: ++seq, id, method: String(m.method), params, progressToken: token });
+        next();
       }
-      default:
-        send({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } });
     }
   });
+  rl.on("close", () => { closing = true; next(); });
   return 0;
 }
+
+/** The worker thread of runLens: one Lens, one call at a time. */
+function lensWorker(): void {
+  const cfg = parseLensArgs(workerData.args as string[]) as LensConfig;
+  const lens = new Lens(cfg);
+  const flag = new Int32Array(workerData.flag as SharedArrayBuffer);
+  parentPort!.on("message", (m: { seq: number; method: string; params: Record<string, unknown>; progress: boolean }) => {
+    if (m.method === "tools/list") { parentPort!.postMessage({ seq: m.seq, result: { tools: lens.tools() } }); return; }
+    if (m.method !== "tools/call") { parentPort!.postMessage({ seq: m.seq, error: { code: -32601, message: `Method not found: ${m.method}` } }); return; }
+    let last = 0;
+    const hooks: LensCallHooks = {
+      cancelled: () => Atomics.load(flag, 0) === m.seq,
+      progress: m.progress ? (done, total, unit) => {
+        const now = Date.now();
+        if (last && now - last < PROGRESS_EVERY_MS) return;
+        last = now;
+        parentPort!.postMessage({ seq: m.seq, progress: done, total, unit });
+      } : undefined,
+    };
+    let r: { text: string; isError?: boolean };
+    try { r = lens.call(String(m.params.name ?? ""), (m.params.arguments as Record<string, unknown>) ?? {}, hooks); }
+    catch (e) { r = { isError: true, text: `lens error: ${(e as Error).message}` }; }
+    const text = compactForModel(String(m.params.name ?? ""), r.text, r.isError, lens.oneTool());  // shorter for a model to read (lens-compact.ts)
+    parentPort!.postMessage({ seq: m.seq, result: { content: toContent(text), ...(r.isError ? { isError: true } : {}) } });
+  });
+}
+
+if (!isMainThread && workerData && (workerData as { jdogoLens?: boolean }).jdogoLens) lensWorker();

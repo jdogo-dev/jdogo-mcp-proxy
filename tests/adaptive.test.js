@@ -363,12 +363,15 @@ function respMsg(id, text) {
   })));
   assert.ok(!multiColRes.result.isError, multiColRes.result.content[0].text);
   const multiPayload = JSON.parse(multiColRes.result.content[0].text);
-  assert.deepStrictEqual(multiPayload.columns, ["action", "result"]);
+  // since 4.5: the one-column answer shape over the group values, checked like any group by
+  assert.deepStrictEqual(multiPayload.group_columns, ["action", "result"]);
   assert.strictEqual(multiPayload.total_groups, 2);
-  assert.deepStrictEqual(multiPayload.value[0].group, { action: "login", result: "failure" });
-  assert.strictEqual(multiPayload.value[0].score, 387); // 107 + 104 + 94 + 82
-  assert.deepStrictEqual(multiPayload.value[1].group, { action: "login", result: "success" });
-  assert.strictEqual(multiPayload.value[1].score, 1);
+  assert.deepStrictEqual(multiPayload.value, { action: "login", result: "failure" });
+  assert.deepStrictEqual(multiPayload.groups[0].group, { action: "login", result: "failure" });
+  assert.strictEqual(multiPayload.groups[0].value, 387); // 107 + 104 + 94 + 82
+  assert.deepStrictEqual(multiPayload.groups[1].group, { action: "login", result: "success" });
+  assert.strictEqual(multiPayload.groups[1].value, 1);
+  assert.strictEqual(multiPayload.verified, "passed");
 
   // Missing 'with' in 'top 2 group by region sum(amount)'
   assert.strictEqual(

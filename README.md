@@ -293,11 +293,56 @@ files, `lens_open`'s description names them, so the agent can open one without c
 open and answer in one call; the handle stays open for more `jdogo_ctx` calls. It is read-only and opens only files
 under the `--root` folders (no `..`, no absolute paths outside them, no symlinks that lead out).
 
+**Many files as one table (unreleased, 4.5).** `path` can be a pattern: `lens_open {path: "app/*.jsonl"}` opens
+every matching file (`*`, `**` for any folders, `?`, `[abc]`) as one handle, so a question over a week of daily logs
+is one query instead of an open and a query per file. Every row gets `_file` (its file) and `_line` (its line there,
+or its position in a JSON array); if a file already has those columns they become `_source_file` and `_source_line`.
+The card lists the files with their row counts, and says which columns are missing from some files (null there) and
+which have different types across files. A file that cannot be read, or has lines that could not be read, makes every
+answer `incomplete: ...` instead of `passed`. Files are read once, in path order; two names for one file count once.
+If a file changes after `lens_open`, `jdogo_ctx` refuses to answer from the old rows and asks to open the pattern
+again (same files: same handle, new version). A path that names an existing file opens that file even if its name
+holds pattern characters (`order[1].csv`). Discovery searches only folders the pattern can reach; a folder that could
+hold a match but cannot be listed, or lies more than 16 folders deep, makes every answer `incomplete`, and a search
+that looks at more than 100,000 folder entries is refused. Limits: at most `--max-files` (200) distinct files (links
+to one file count once), each within `--max-file-mb`. When the files do not fit in `--max-memory-mb` they are read
+from disk like one large file: one index per file (row offsets and lines, 12 bytes a row) within one memory budget,
+the same answers as in memory, every op but `diff`. JSON files cannot be read row by row, so such a pattern must not
+include one. A query on data read from disk stops after `--query-timeout-seconds` (30) with no answer; reading a
+pattern's files stops between files at the same limit.
+
+Time buckets: `hour(ts)`, `day(ts)` and `month(ts)` work wherever a column does (`top 1 group by hour(ts) with count
+where service = "payments"`, `count where day(ts) = "2026-12-23"`, `group by service, day(ts)`), in memory and from
+disk. Values are ISO 8601 text (`2026-12-23`, `2026-12-23T16:05:09.123Z`, `2026-12-23 16:05+02:00`); a value with an
+offset is converted, one without is read as UTC, and buckets are in UTC unless the call names an offset
+(`hour(ts, "+02:00")`). The zone is never guessed from the data. A named offset is fixed: it does not follow
+daylight saving (`"+01:00"` is +01:00 in summer too), and zone names such as `Europe/Berlin` are not supported. Labels sort as text: `2026-12-23T16:00Z`, `2026-12-23`, `2026-12`. A value that is not such a
+time (a number included: seconds and milliseconds cannot be told apart) has no bucket and makes the answer
+`incomplete`; the answer's `time_buckets` says how many values were converted, had no zone, were missing or were not
+times. `hour(ts)` compared with a number is the hour of the day, 0-23, in the call's zone (`count where hour(ts) = 14`,
+`hour(ts) in (9, 10)`); `day(ts)` and `month(ts)` compare with text (`day(ts) = "2026-12-23"`).
+
+Other spellings the lens accepts: `ts like "2026-12-24T14:%"` (a prefix ending in `%`, read as the range of text it
+matches; other `like` patterns are an error that says what to write), `status in (500, 503)` as well as
+`in [500, 503]`, and the aggregate or `where` before `group by` with several columns (`count where status >= 500 group
+by service, _file`, `top 5 where status >= 500 group by service, day(ts)`), several aggregates in one query
+(`min(ts), max(ts) where service = "payments"`: each value is checked on its own and listed in `values`), and
+`order by` at the end (by the value it changes nothing, `asc` turns `top` into `bottom`; any other `order by` is
+dropped and the answer says so in `ignored`).
+
+The lens server keeps reading requests while a call runs: it answers `ping` at once, and a client's
+`notifications/cancelled` stops the running call at its next run of rows or file (with no answer, as MCP asks) or
+drops a call still waiting its turn. A call sent with `_meta.progressToken` gets `notifications/progress` (rows or
+files read so far). Calls run one at a time and are answered in the order sent. Not interruptible: parsing one file
+into memory, and a query over rows already in memory (both bounded by `--max-memory-mb`).
+
 | Option | Default | What it does |
 |---|---|---|
 | `--root <folder>` | required | A folder the agent may read from (repeatable) |
 | `--max-file-mb <N>` | `256` | Largest file to open |
 | `--max-memory-mb <N>` | `512` | Memory for open files; the least recently used close first. A CSV, TSV or JSONL file that does not fit is read from disk (below) |
+| `--max-files <N>` | `200` | Most files one pattern may open as one table (unreleased, 4.5) |
+| `--query-timeout-seconds <N>` | `30` | Longest a query on data read from disk may run, and the reading of a pattern's files; past it nothing is answered (unreleased, 4.5) |
 | `--context-dir <path>` | none | Keep handles on disk; with `--session-id <id>` they survive a restart |
 
 **Files bigger than `--max-memory-mb` (since 4.2).** A CSV, TSV or JSONL file that does not fit in memory (on disk,
@@ -312,7 +357,7 @@ headers renamed.
 | `slice`, `snapshot` | Reads only the rows asked for |
 | `lookup` | One pass over the file, a run of rows at a time |
 | `describe` | From the index, no pass |
-| `query` | `count`, `sum`, `avg`, `min`, `max`, `count distinct` and `group by` one column (with `count`, `sum` or `avg`, `top`/`bottom`/`rank`/`having`), each with `where`, run in one pass over the file, 10,000 rows at a time, at any size: each part goes through the same evaluator and its independent recount, and the parts add up exactly. Other queries (`median`, `ratio`, group by several columns) run as in memory when the columns they name fit in half of `--max-memory-mb` and the file has at most 1,000,000 rows, and otherwise return an error naming the limit |
+| `query` | `count`, `sum`, `avg`, `min`, `max`, `count distinct` and `group by` one or more columns (with `count`, `sum` or `avg`, `top`/`bottom`/`rank`/`having`), each with `where`, run in one pass over the file, 10,000 rows at a time, at any size: each part goes through the same evaluator and its independent recount, and the parts add up exactly. Other queries (`median`, `ratio`) run as in memory when the columns they name fit in half of `--max-memory-mb` and the file has at most 1,000,000 rows, and otherwise return an error naming the limit |
 | `diff` | Not available: it needs two versions of every row in memory |
 
 Totals of parts are added as exact decimals, so a streamed `sum` or `avg` is the value one pass gives and is checked

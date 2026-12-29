@@ -67,7 +67,14 @@ try {
   const r = spawnSync(process.execPath, [path.join(__dirname, "..", "dist", "cli.js"), "lens", "--root", root], { input: msgs, encoding: "utf8" });
   const out = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
   assert.strictEqual(out.length, 4);
-  assert.deepStrictEqual(out[1].result.tools.map((x) => x.name), ["lens_list", "lens_open", "jdogo_ctx"]);
+  // one file, named in lens_open's description: lens_list is not offered (round 21), and the instructions say so
+  // the files are named: lens_open is the only tool (it takes a handle for more queries); jdogo_ctx still answers
+  assert.deepStrictEqual(out[1].result.tools.map((x) => x.name), ["lens_open"]);
+  // the instructions are enough alone (round 21: Gemini read the schema files): files, columns and grammar, no lens_list
+  const ins = out[0].result.instructions;
+  assert.ok(/call lens_open again with the handle/.test(ins) && !/jdogo_ctx/.test(ins), ins);
+  // (no columns here: link.csv leads outside the root, so its columns are not read and the line is left out)
+  assert.ok(/Files: link\.csv, sub\/t\.csv\./.test(ins) && !/Columns: /.test(ins) && /Grammar: /.test(ins) && !/lens_list/.test(ins), ins);
   assert.ok(out[2].result.content[0].text.startsWith("JDogo Lazy Context Handle"));
   assert.strictEqual(out[3].error.code, -32601);
 } finally {
@@ -731,6 +738,8 @@ console.log("✓ lens 4.3.1: every accepted group-by spelling gets the same grou
     for (let i = 0; i < 41; i++) fs.writeFileSync(path.join(many, `f${i}.csv`), "a\n1\n");
     const m = new Lens({ roots: [many], maxFileBytes: 1e9, maxMemoryBytes: 512 * MB });
     assert.ok(!/Files:/.test(m.tools().find((t) => t.name === "lens_open").description));
+    assert.deepStrictEqual(m.tools().map((t) => t.name), ["lens_list", "lens_open", "jdogo_ctx"], "too many to name: lens_list is offered");
+    assert.ok(/lens_list lists the files/.test(m.instructions()));
     fs.rmSync(many, { recursive: true, force: true });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

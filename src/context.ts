@@ -6,13 +6,16 @@
 //   * 7 Virtual Deterministic MCP Tools:
 //     jdogo_describe, jdogo_query, jdogo_slice, jdogo_lookup, jdogo_snapshot, jdogo_diff, jdogo_release
 // - Cross-Turn Stateful Delta Sync (UNCHANGED / typed +added/~changed/-removed patches)
+import { addBuckets, bucketQuery, emptyStats, withBuckets } from "./buckets";
+import { runSpelled } from "./spellings";
+import { renameColumns, renameInText } from "./rename";
 import { createHash, randomBytes } from "crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { join } from "path";
 import { encode } from "jdogo";
 import { encodeVerbatim } from "jdogo/prompt";
 import { runCompute, verifyResult, schemaCard } from "jdogo/compute";
-import { GroupAccumulator, computeRows, groupSpec, pickGroups } from "./aggregate";
+import { GroupAccumulator, computeRows, groupSpec, pickGroups, tieAnswer } from "./aggregate";
 import { deriveArithmetic, Derivation } from "./arith";
 import { exactAggregate } from "./exact-aggregate";
 import { listRows, parseListing } from "./listing";
@@ -821,6 +824,49 @@ export interface VirtualToolResult {
  * - "[top|bottom [N]] group by <col> [where <cond>]" (no aggregate) -> "[top|bottom [N]] group by <col> with count [where <cond>]"
  * - "[rank | top [N] | bottom [N]] group by <col> <agg>" (missing 'with') -> "... group by <col> with <agg>"
  */
+/** How many row references an answer lists (row_refs_total counts them all): 20, or what the caller asks for. */
+export const REFS_ARG = "__jdogo_refs";
+const refsShown = (args: Record<string, unknown>) =>
+  typeof args[REFS_ARG] === "number" && Number.isInteger(args[REFS_ARG]) && (args[REFS_ARG] as number) >= 0 ? (args[REFS_ARG] as number) : 20;
+
+const AGG = "count\\s+distinct\\([^)]+\\)|(?:count|sum|avg|min|max|median)\\s*\\([^)]+\\)|count";
+const COLS = "[A-Za-z_][A-Za-z0-9_.]*(?:\\s*,\\s*[A-Za-z_][A-Za-z0-9_.]*)*";
+const sameAgg = (a: string, b: string) => a.replace(/\s+/g, "").toLowerCase() === b.replace(/\s+/g, "").toLowerCase();
+
+/**
+ * `col like "text%"` (a prefix, the one pattern models write for times: ts like "2026-12-24T14:%") as the range that
+ * holds the same text values: col >= "text" and col < the text with its last character raised by one. `like "text"`
+ * with no wildcard is `=`. Any other pattern (%, _ inside, a leading %) is left alone and gets the hint in likeHint.
+ * Text in quotes elsewhere is never read as a like.
+ */
+export function likePrefix(expr: string): string {
+  const quoted = [...expr.matchAll(/"(?:[^"\\]|\\.)*"/g)].map((q) => [q.index!, q.index! + q[0].length]);
+  return expr.replace(/\b([A-Za-z_][A-Za-z0-9_.]*)\s+like\s+"([^"\\%_]*)(%?)"/gi, (whole, col: string, text: string, pct: string, at: number) => {
+    if (quoted.some(([a, b]) => at >= a && at < b) || col.toLowerCase() === "not") return whole;
+    if (!pct) return `${col} = ${JSON.stringify(text)}`;
+    if (!text) return whole; // like "%": any text, a different question (is present)
+    const last = text.charCodeAt(text.length - 1);
+    if (last >= 0xd800) return whole; // surrogates and the top of the range: leave it to the hint
+    const upper = text.slice(0, -1) + String.fromCharCode(last + 1);
+    return `(${col} >= ${JSON.stringify(text)} and ${col} < ${JSON.stringify(upper)})`;
+  });
+}
+
+/** `col in (1, 2)` and `col not in ("a")` as the grammar's `in [...]`; text in quotes is left alone. */
+export function inParens(expr: string): string {
+  const quoted = [...expr.matchAll(/"(?:[^"\\]|\\.)*"/g)].map((q) => [q.index!, q.index! + q[0].length]);
+  return expr.replace(/\b(in\s*)\(((?:\s*(?:"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|null)\s*,?)+)\)/gi,
+    (whole, kw: string, list: string, at: number) => quoted.some(([a, b]) => at >= a && at < b) ? whole : `${kw}[${list.trim()}]`);
+}
+
+/** What to write instead, for a like the grammar cannot take (added to its parse error). */
+export function likeHint(expr: string): string {
+  const unquoted = expr.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+  if (!/\blike\b/i.test(unquoted)) return "";
+  return '. like matches only a prefix ending in %, as in ts like "2026-12-24T14:%"; for other text compare a range'
+    + ' (col >= "a" and col < "b") or list the values (col in ["x", "y"])';
+}
+
 export function normalizeQueryExpr(raw: string): string {
   let s = raw.trim().replace(/\s+/g, " ");
   // Single-quoted string literals -> double-quoted (only simple literals without embedded double quotes)
@@ -833,18 +879,32 @@ export function normalizeQueryExpr(raw: string): string {
   // count(*) or count() -> count
   s = s.replace(/\bcount\s*\(\s*\*?\s*\)/gi, "count");
 
-  // Reorder "<agg> [group] by <col> [where <cond>] [having ...]" -> "group by <col> with <agg> [where <cond>] [having ...]"
-  const aggByCol = /^(count\s+distinct\([^)]+\)|(?:count|sum|avg|min|max|median)\s*\([^)]+\)|count)\s+(?:group\s+)?by\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s+where\s+(.+?))?(?:\s+(having\s+.+))?$/i.exec(s);
+  // <col> in (a, b) -> <col> in [a, b], the grammar's list (round 21: models write SQL's parentheses)
+  s = inParens(s);
+  // <col> like "prefix%" -> <col> >= "prefix" and <col> < "prefi<next>": the same rows, in the grammar (4.5A, round 21)
+  s = likePrefix(s);
+
+  // Reorder "<agg> [group] by <cols> [where <cond>] [having ...]" -> "group by <cols> with <agg> [where <cond>] [having ...]"
+  const aggByCol = new RegExp(`^(${AGG})\\s+(?:group\\s+)?by\\s+(${COLS})(?:\\s+where\\s+(.+?))?(?:\\s+(having\\s+.+))?$`, "i").exec(s);
   if (aggByCol) {
     const [, agg, col, wherePart, havingPart] = aggByCol;
     s = `group by ${col} with ${agg}` + (wherePart ? ` where ${wherePart}` : "") + (havingPart ? ` ${havingPart}` : "");
   }
 
-  // Reorder "<agg> [where <cond>] [group] by <col> [having ...]" -> "group by <col> with <agg> [where <cond>] [having ...]"
-  const aggFirst = /^(count\s+distinct\([^)]+\)|(?:count|sum|avg|min|max|median)\s*\([^)]+\)|count)\s+(?:where\s+(.+?)\s+)?(?:group\s+)?by\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s+(having\s+.+))?$/i.exec(s);
+  // Reorder "<agg> [where <cond>] [group] by <cols> [with <agg>] [having ...]" -> "group by <cols> with <agg> [where <cond>] [having ...]"
+  // ("count where ... group by service, day with count": a plain count before and an aggregate after mean the one after)
+  const aggFirst = new RegExp(`^(${AGG})\\s+(?:where\\s+(.+?)\\s+)?(?:group\\s+)?by\\s+(${COLS})(?:\\s+with\\s+(${AGG}))?(?:\\s+(having\\s+.+))?$`, "i").exec(s);
   if (aggFirst) {
-    const [, agg, wherePart, col, havingPart] = aggFirst;
-    s = `group by ${col} with ${agg}` + (wherePart ? ` where ${wherePart}` : "") + (havingPart ? ` ${havingPart}` : "");
+    const [, before, wherePart, col, after, havingPart] = aggFirst;
+    const agg = !after ? before : /^count$/i.test(before) || sameAgg(before, after) ? after : null;
+    if (agg) s = `group by ${col} with ${agg}` + (wherePart ? ` where ${wherePart}` : "") + (havingPart ? ` ${havingPart}` : "");
+  }
+
+  // Reorder "[rank | top [N] | bottom [N]] where <cond> group by <cols> [with <agg>] [having ...]" -> "... group by <cols> with <agg> where <cond> ..."
+  const whereFirst = new RegExp(`^((?:rank|(?:top|bottom)(?:\\s+\\d+)?))\\s+where\\s+(.+?)\\s+group\\s+by\\s+(${COLS})(?:\\s+with\\s+(${AGG}))?(?:\\s+(having\\s+.+))?$`, "i").exec(s);
+  if (whereFirst) {
+    const [, head, wherePart, col, agg, havingPart] = whereFirst;
+    s = `${head} group by ${col} with ${agg ?? "count"} where ${wherePart}` + (havingPart ? ` ${havingPart}` : "");
   }
 
   // Reorder "[rank | top [N] | bottom [N]] group by <cols> where <cond> with <agg>" -> "... group by <cols> with <agg> where <cond>"
@@ -874,6 +934,74 @@ export function normalizeQueryExpr(raw: string): string {
  * Handles multi-column group-by expressions (e.g. `group by action, result with count where ...`)
  * by synthesizing a composite key `__jdogo_gb_key` and delegating filtering/aggregation to `runCompute`.
  */
+// ------------------------------------------------------------------ group by several columns (4.5A)
+
+const MULTI_GROUP = /^((?:rank\s+|(?:top|bottom)(?:\s+\d+)?\s+)?group\s+by\s+)([A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)+)(\s+with\s+.+)$/i;
+
+export interface MultiGroup {
+  /** The group columns, in the order written. */
+  cols: string[];
+  /** A column no row has, holding each row's group key. */
+  keyCol: string;
+  /** The query as a one-column group by over keyCol. */
+  expr: string;
+}
+
+/**
+ * `top 3 group by service, day with count where ...` as a one-column group by over a key column, so it gets the
+ * one-column path's answer, tie handling and independent check. Null when the query does not group by several columns.
+ */
+export function multiGroup(expr: string, taken: Iterable<string>): MultiGroup | null {
+  const m = MULTI_GROUP.exec(expr.trim());
+  if (!m) return null;
+  const cols = m[2].split(",").map((c) => c.trim());
+  if (new Set(cols).size !== cols.length) return null;
+  const used = new Set(taken);
+  let keyCol = "__jdogo_group";
+  for (let k = 2; used.has(keyCol); k++) keyCol = `__jdogo_group_${k}`;
+  return { cols, keyCol, expr: `${m[1]}${keyCol}${m[3]}` };
+}
+
+/** A row's group key: its group values as JSON, so 1 and "1", null and "null", and "a | b" stay apart. */
+export function groupKey(r: Record<string, unknown>, cols: string[]): string {
+  return JSON.stringify(cols.map((c) => {
+    const v = c.includes(".") ? getDotPath(r, c) : r[c];
+    return v === undefined ? null : v;
+  }));
+}
+
+/** An answer over the key column with each key turned back into its group values ({service, day}). */
+export function withGroupTuples(inner: VirtualToolResult, asked: string, mg: MultiGroup): VirtualToolResult {
+  const names = new Map([[mg.keyCol, mg.cols.join(", ")]]);
+  let payload: Record<string, unknown>;
+  try { payload = JSON.parse(inner.text); } catch {
+    return { ...inner, text: renameInText(inner.text, names, mg.expr, asked) };
+  }
+  const tuple = (k: unknown): unknown => {
+    if (typeof k !== "string") return k;
+    let vals: unknown;
+    try { vals = JSON.parse(k); } catch { return k; }
+    if (!Array.isArray(vals) || vals.length !== mg.cols.length) return k;
+    return Object.fromEntries(mg.cols.map((c, i) => [c, vals[i]]));
+  };
+  const label = (k: unknown) => {
+    // JSON for every value, so "1" and 1 read differently: "payments" | "app/2026-12-24.jsonl", "x" | 1
+    try { return (JSON.parse(String(k)) as unknown[]).map((v) => JSON.stringify(v)).join(" | "); } catch { return String(k); }
+  };
+  const groupList = (xs: unknown) => Array.isArray(xs)
+    ? xs.map((g) => (g && typeof g === "object" && "group" in g ? { ...(g as object), group: tuple((g as { group: unknown }).group), key: label((g as { group: unknown }).group) } : tuple(g)))
+    : xs;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (k === "expr") { out.expr = asked; out.group_columns = mg.cols; continue; }
+    if (k === "value") out.value = Array.isArray(v) ? v.map(tuple) : tuple(v);
+    else if (k === "groups" || k === "leaders") out[k] = groupList(v);
+    else if (k === "tied_at_cutoff" || k === "tied_groups") out[k] = Array.isArray(v) ? v.map(tuple) : v;
+    else out[k] = renameColumns(v, names, k); // structure only: data values are never changed
+  }
+  return { ...inner, text: JSON.stringify(out) };
+}
+
 function runMultiColumnGroupBy(
   expr: string,
   rows: Record<string, unknown>[],
@@ -999,6 +1127,14 @@ function resolveGroupByTie(
 const GROUP_CHECK_LIMIT = 1000;
 /** Groups listed in a group-by result. */
 const GROUPS_SHOWN = 10;
+/** At most this many groups in all: every group is listed (round 21: 6 services x 5 days = 30 groups, 10 listed, and
+ *  Haiku asked for each service on its own, up to 23 calls). */
+const ALL_GROUPS_UP_TO = 50;
+/** Groups listed with their values: without `top N`, all of them up to 50; else 10, or the N of `top N` up to 50. */
+export function groupsShown(spec: { limit?: number }, total = Infinity): number {
+  if (spec.limit === undefined && total <= ALL_GROUPS_UP_TO) return total;
+  return Math.min(50, Math.max(GROUPS_SHOWN, spec.limit ?? 0));
+}
 
 /**
  * For a single-column group-by (`[top N | bottom N | rank] group by <col> with count|sum(x)|avg(x) [where <cond>]`),
@@ -1041,7 +1177,7 @@ function groupByDetails(
     const rank = runCompute(`rank group by ${spec.col} with ${spec.agg === "count" ? "count" : `${spec.agg}(${spec.aggCol})`}` + (spec.where ? ` where ${spec.where}` : ""), rows);
     if (!rank.ok || !Array.isArray(rank.value)) return null;
     const names = spec.order === "bottom" && !spec.rankAll ? [...(rank.value as unknown[])].reverse() : (rank.value as unknown[]);
-    const listed = names.slice(0, GROUPS_SHOWN);
+    const listed = names.slice(0, groupsShown(spec, names.length));
     const scored: Array<{ group: unknown; value: number }> = [];
     for (const g of listed) {
       const p = parts.get(g);
@@ -1063,7 +1199,7 @@ function groupByDetails(
     if ("error" in picked) verified = `mismatch: compute=${JSON.stringify(value)}, recount: ${picked.error}`;
     else if (JSON.stringify(picked.value) !== JSON.stringify(value)) verified = `mismatch: compute=${JSON.stringify(value)}, recount=${JSON.stringify(picked.value)}`;
   }
-  return { groups: ordered.slice(0, GROUPS_SHOWN).map((s) => ({ group: s.group, value: s.value })), total_groups: scores.length, verified };
+  return { groups: ordered.slice(0, groupsShown(spec, scores.length)).map((s) => ({ group: s.group, value: s.value })), total_groups: scores.length, verified };
 }
 
 /**
@@ -1227,7 +1363,9 @@ export function executeVirtualTool(
   }
 
   if (name === "jdogo_query") {
-    return queryRows({ handle, version: snap.version, tool: entry.tool, pagedArgs: snap.pagedArgs, incomplete: snap.incomplete }, snap.rows, args);
+    const at = { handle, version: snap.version, tool: entry.tool, pagedArgs: snap.pagedArgs, incomplete: snap.incomplete };
+    // several aggregates in one query, order by (spellings.ts): each part as a query of its own
+    return runSpelled(args, (a) => queryRows(at, snap.rows, a)) ?? queryRows(at, snap.rows, args);
   }
 
   if (name === "jdogo_slice") {
@@ -1293,6 +1431,10 @@ export function executeVirtualTool(
 }
 
 const DERIVED_ARG = "__jdogo_derived";
+/** Set on the inner query of a multi-column group by, so it is not rewritten twice. */
+const MULTI_ARG = "__jdogo_multi";
+/** Set on the inner query of a query with time buckets. */
+const BUCKET_ARG = "__jdogo_buckets";
 const DERIVED_COLS_ARG = "__jdogo_derived_columns";
 
 /** Labels a result computed over derived columns with the query as asked and how each column was made. */
@@ -1375,6 +1517,28 @@ export function queryRows(
     : {};
   let expr = rawExpr;
   let res = computeRows(expr, rows, { withRefs: true });
+  // time buckets (hour(ts), day(ts), month(ts)): the query over derived label columns, told back in its own words
+  if (!res.ok && args[BUCKET_ARG] !== true) {
+    const taken = new Set<string>();
+    for (const r of rows) for (const k in r) taken.add(k);
+    const bq = bucketQuery(rawExpr, taken);
+    if (bq && "error" in bq) return { isError: true, text: `jdogo_query: ${bq.error}` };
+    if (bq) {
+      const stats = emptyStats(bq.buckets);
+      const derived = addBuckets(rows, bq.buckets, stats);
+      return withBuckets(queryRows(ctx, derived, { ...args, expr: bq.expr, [BUCKET_ARG]: true }), rawExpr, bq.buckets, stats, bq.expr);
+    }
+  }
+  // group by several columns: a one-column group by over an exact key (checked, ties handled), keys mapped back
+  if (!res.ok && args[MULTI_ARG] !== true) {
+    const taken = new Set<string>();
+    for (const r of rows) for (const k in r) taken.add(k);
+    const mg = multiGroup(rawExpr, taken) ?? multiGroup(normalizeQueryExpr(rawExpr), taken);
+    if (mg) {
+      const keyed = rows.map((r) => ({ ...r, [mg.keyCol]: groupKey(r, mg.cols) }));
+      return withGroupTuples(queryRows(ctx, keyed, { ...args, expr: mg.expr, [MULTI_ARG]: true }), rawExpr, mg);
+    }
+  }
   // Arithmetic between columns (`errors / requests > 0.01`, `avg(price * qty)`) and comparisons between two columns
   // are not in jdogo/compute's grammar: run the query again over derived columns (see arith.ts).
   if (!res.ok && args[DERIVED_ARG] !== true) {
@@ -1412,6 +1576,24 @@ export function queryRows(
     }
   }
   if (!res.ok && res.error && /tie/i.test(res.error)) {
+    // exact scores for every group, then the same tie answer as a file read from disk
+    const spec = groupSpec(normalizeQueryExpr(expr));
+    if (spec && !spec.having && !spec.rankAll) {
+      const acc = new GroupAccumulator(spec, Infinity, GROUP_CHECK_LIMIT, true);
+      let scores: ReturnType<GroupAccumulator["scores"]> | null = null;
+      try { acc.add(rows, 0); scores = acc.scores(); } catch { scores = null; }
+      if (scores?.length) {
+        const reasons = incompleteReasons(ctx);
+        return {
+          text: JSON.stringify({
+            // the 4.3.1 shape (a frozen transcript pins it); `complete: false` only when rows are missing
+            handle, version: ctx.version, expr, ...tieAnswer(spec, scores), total_rows: rows.length,
+            ...(reasons.length ? { complete: false, incomplete: reasons.join("; ") } : {}), verified: "not checked: group-by-tie", ...partialFields,
+          }),
+          verified: false,
+        };
+      }
+    }
     const tie = resolveGroupByTie(normalizeQueryExpr(expr), res.error, rows);
     if (tie) {
       return {
@@ -1557,7 +1739,7 @@ export function queryRows(
     }
   }
   if (!res.ok) {
-    return { isError: true, text: `jdogo_query error on ${handle} (v${ctx.version}): ${res.error ?? "evaluation failed"}` };
+    return { isError: true, text: `jdogo_query error on ${handle} (v${ctx.version}): ${res.error ?? "evaluation failed"}${/Parse error/.test(res.error ?? "") ? likeHint(rawExpr) : ""}` };
   }
   const grouped = groupByDetails(expr, rows, res.value);
   const reasons = incompleteReasons(ctx);
@@ -1579,7 +1761,8 @@ export function queryRows(
     verified: verification,
     ...partialFields,
     ...(zeroHints ? { hint: zeroHints } : {}),
-    ...(res.row_refs ? { row_refs: res.row_refs.slice(0, 20), row_refs_total: res.row_refs.length } : {}),
+    // the lens shows three (round 21: refs were 24% of its answers); the proxy keeps 20, as its frozen transcripts pin
+    ...(res.row_refs ? { row_refs: res.row_refs.slice(0, refsShown(args)), row_refs_total: res.row_refs.length } : {}),
   };
   return { text: JSON.stringify(payload), verified: verification === "passed" };
 }

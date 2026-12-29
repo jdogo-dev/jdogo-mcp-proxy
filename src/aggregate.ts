@@ -330,6 +330,29 @@ export function pickGroups(spec: GroupSpec, scores: GroupScore[]): { value: unkn
   return { value: ordered[0].group };
 }
 
+/** Most groups tied at the cut that a tie answer names. */
+const MAX_TIED_RETURNED = 200;
+
+/**
+ * The answer to a `top N` / `bottom N` group by whose cut falls in a tie: the groups strictly ahead of the cut, then the
+ * groups tied at it (by first appearance), each with its score. The same answer in memory and from disk.
+ */
+export function tieAnswer(spec: GroupSpec, scores: GroupScore[]): Record<string, unknown> {
+  const sign = spec.order === "bottom" ? 1 : -1;
+  const ordered = [...scores].sort((a, b) => (sign * a.value - sign * b.value) || (a.first - b.first));
+  const limit = spec.limit ?? 1;
+  const cut = ordered[Math.min(limit, ordered.length) - 1].value;
+  const leaders = ordered.filter((x) => Math.abs(x.value - cut) >= TIE && sign * x.value < sign * cut);
+  const tiedAll = ordered.filter((x) => Math.abs(x.value - cut) < TIE); // equal scores: already by first appearance
+  const tied = tiedAll.slice(0, MAX_TIED_RETURNED);
+  const scored = (xs: GroupScore[]) => xs.map((x) => ({ group: x.group, score: x.value }));
+  return {
+    value: [...leaders, ...tied].map((x) => x.group), leaders: scored(leaders), tied: true, tied_at_position: limit,
+    cutoff_score: cut, tied_at_cutoff: tied.map((x) => x.group), tied_at_cutoff_count: tiedAll.length,
+    groups: scored([...leaders, ...tied]), ...(tiedAll.length > tied.length ? { truncated: true } : {}),
+  };
+}
+
 // ------------------------------------------------------------------ count distinct, across parts
 
 const DISTINCT_RE = new RegExp(`^count\\s+distinct\\s*\\(\\s*(${NAME})\\s*\\)(?:\\s+where\\s+(.+))?$`, "i");
