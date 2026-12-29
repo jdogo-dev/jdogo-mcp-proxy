@@ -293,7 +293,7 @@ files, `lens_open`'s description names them, so the agent can open one without c
 open and answer in one call; the handle stays open for more `jdogo_ctx` calls. It is read-only and opens only files
 under the `--root` folders (no `..`, no absolute paths outside them, no symlinks that lead out).
 
-**Many files as one table (unreleased, 4.5).** `path` can be a pattern: `lens_open {path: "app/*.jsonl"}` opens
+**Many files as one table (since 4.5.0).** `path` can be a pattern: `lens_open {path: "app/*.jsonl"}` opens
 every matching file (`*`, `**` for any folders, `?`, `[abc]`) as one handle, so a question over a week of daily logs
 is one query instead of an open and a query per file. Every row gets `_file` (its file) and `_line` (its line there,
 or its position in a JSON array); if a file already has those columns they become `_source_file` and `_source_line`.
@@ -341,8 +341,8 @@ into memory, and a query over rows already in memory (both bounded by `--max-mem
 | `--root <folder>` | required | A folder the agent may read from (repeatable) |
 | `--max-file-mb <N>` | `256` | Largest file to open |
 | `--max-memory-mb <N>` | `512` | Memory for open files; the least recently used close first. A CSV, TSV or JSONL file that does not fit is read from disk (below) |
-| `--max-files <N>` | `200` | Most files one pattern may open as one table (unreleased, 4.5) |
-| `--query-timeout-seconds <N>` | `30` | Longest a query on data read from disk may run, and the reading of a pattern's files; past it nothing is answered (unreleased, 4.5) |
+| `--max-files <N>` | `200` | Most files one pattern may open as one table (since 4.5.0) |
+| `--query-timeout-seconds <N>` | `30` | Longest a query on data read from disk may run, and the reading of a pattern's files; past it nothing is answered (since 4.5.0) |
 | `--context-dir <path>` | none | Keep handles on disk; with `--session-id <id>` they survive a restart |
 
 **Files bigger than `--max-memory-mb` (since 4.2).** A CSV, TSV or JSONL file that does not fit in memory (on disk,
