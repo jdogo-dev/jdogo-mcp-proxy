@@ -1,6 +1,8 @@
 // 4.4 rollback path: with no refresh options the proxy answers byte for byte as 4.3.1 + the merged main did. The
 // fixture was written by this same script running main's build (763c79e):
 //   REFRESH_OFF_WRITE=1 REFRESH_OFF_DIST=<main checkout>/dist node tests/refresh-off.test.js
+// Rewritten after 4.5.0 for one intended change: the injected jdogo_ctx in step 3 (tools/list) now carries MCP tool
+// annotations; the other 25 steps were checked to be identical to the earlier fixture.
 const assert = require("assert");
 const fs = require("fs");
 const path = require("path");

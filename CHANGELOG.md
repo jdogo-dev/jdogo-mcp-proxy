@@ -2,6 +2,18 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## Unreleased
+
+- **MCP tool annotations on the proxy's own tools.** `jdogo_ctx`, `lens_list` and `lens_open` declare `readOnlyHint: true`,
+  `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: false`. Every op reads the proxy's copy of a result
+  or files under lens's roots, and `release` only drops that copy, so no source data ever changes. The `jdogo_ctx` the
+  proxy offers with `--refresh-tools` says `openWorldHint: true`, because it may call the source tool again (only
+  tools the operator confirmed read-only). Before, these tools had no annotations, so clients and registries had to
+  assume the MCP defaults (may write, may destroy, open world), and a third-party registry scan flagged them as missing. The
+  annotations add 27 tokens to `jdogo_ctx`'s schema (295 to 322), read once with the tool list. A wrapped server's
+  own annotations are passed on unchanged. `tests/annotations.test.js` checks the definitions, what the proxy injects
+  (with and without refresh) and what the lens server lists.
+
 ## 4.5.0 - 2026-12-29
 
 - **`lens`: many files as one table (4.5A).** `lens_open {path: "logs/*.jsonl"}` opens every file the pattern matches (`*`, `**`, `?`, `[...]`, under the `--root` folders only) as one handle. Each row has `_file` and `_line` (its source line; for JSON its array position), renamed `_source_file`/`_source_line` if a file already uses those names. The card lists the files with row counts and reports columns missing from some files and columns whose type differs between files. An unreadable file, skipped JSONL lines or ragged CSV rows make answers `incomplete: ...`, never `passed`. Files are read in path order and once per real file (aliases and symlinks deduplicated; links out of the roots left out). A file changed or removed after opening makes `jdogo_ctx` refuse with the file names until the pattern is opened again (the same files keep the same handle). Limits: `--max-files` (default 200) counts distinct permitted files, `--max-file-mb` per file. One-file behaviour is unchanged.
