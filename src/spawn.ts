@@ -10,8 +10,22 @@ export function quoteWindowsArg(arg: string): string {
   return a.replace(CMD_META, "^$1");
 }
 
+const UNSAFE_ARG_CHARS = /[\r\n\0]/;
+
+function assertSafeSpawnInput(cmd: string, args: string[]): void {
+  if (UNSAFE_ARG_CHARS.test(cmd)) {
+    throw new Error("Command contains disallowed control characters (CR, LF, or NUL).");
+  }
+  for (const arg of args) {
+    if (UNSAFE_ARG_CHARS.test(arg)) {
+      throw new Error("Argument contains disallowed control characters (CR, LF, or NUL).");
+    }
+  }
+}
+
 /** The command line passed to `cmd.exe /d /s /c`: every part quoted and escaped, so no argument is re-parsed as cmd syntax. */
 export function windowsCommandLine(cmd: string, args: string[]): string {
+  assertSafeSpawnInput(cmd, args);
   const exe = cmd.replace(CMD_META, "^$1");
   return [exe, ...args.map(quoteWindowsArg)].join(" ");
 }
