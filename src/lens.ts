@@ -475,6 +475,8 @@ export class Lens {
       lines.push(`${t.name}: ${files}, ${t.rows.length} rows. Schema: ${compactFieldTypes(t.rows.slice(0, 200))}`);
       if (t.incomplete) lines.push(`  Incomplete: ${t.incomplete}. Answers say so instead of "passed".`);
       if (t.notes.length) lines.push(`  Note: ${t.notes.join("; ")}.`);
+      const dates = dateRanges(t.rows);
+      if (dates) lines.push(`  Dates: ${dates}.`);
     }
     const keys = likelyKeys([...tables.values()], 4);
     if (keys.length) lines.push(`Likely join keys: ${keys.map((k) => `${k.left} = ${k.right} (${k.matching})`).join("; ")}.`);
@@ -934,3 +936,20 @@ function lensWorker(): void {
 }
 
 if (!isMainThread && workerData && (workerData as { jdogoLens?: boolean }).jdogoLens) lensWorker();
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+/** "issued 2026-01-01..2026-12-31, paid_at ..." for the columns whose every value is an ISO date or time; "" when none. */
+export function dateRanges(rows: Record<string, unknown>[]): string {
+  const cols = new Map<string, { lo: string; hi: string } | null>();
+  for (const r of rows) {
+    for (const [c, v] of Object.entries(r)) {
+      if (c.startsWith("_") || v === null || v === undefined || v === "") continue;
+      const cur = cols.get(c);
+      if (cur === null) continue;
+      if (typeof v !== "string" || !ISO_DATE.test(v)) { cols.set(c, null); continue; }
+      if (!cur) cols.set(c, { lo: v, hi: v });
+      else { if (v < cur.lo) cur.lo = v; if (v > cur.hi) cur.hi = v; }
+    }
+  }
+  return [...cols].filter(([, r]) => r).map(([c, r]) => `${c} ${r!.lo}..${r!.hi}`).join(", ");
+}

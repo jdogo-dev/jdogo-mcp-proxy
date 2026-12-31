@@ -74,6 +74,13 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
     rows that do not fit what is left are aggregated part by part. `totals()` keeps its source rows as row numbers.
     Checked with Node's heap capped at the limit: 100k invoices answer from 192 MB and 1M from 1,536 MB, and below
     that the questions are refused, never run out of memory.
+- **`lens`: what models checked again after a right answer in round 22's test set (2026-12-31).**
+  - **Duplicated join keys say how many of them joined:** `duplicate_keys_left` and `duplicate_keys_right` gain
+    `matched`, the duplicated keys that found a row on the other side. Only those can repeat rows; customers listed
+    twice with no invoices (`matched: 0`) do not change a sum over invoices, and the answer now says so.
+  - **The tables card lists date ranges:** a `Dates:` line under each table for the columns whose every value is
+    an ISO date or time (`issued 2026-01-01..2026-12-31`), so a question about a year or a month needs no
+    `min`/`max` calls first.
 - **`lens`: what models wrote over joins in round 22's pilot (2026-12-31).**
   - **The `fan_out` note names only a table the answer counts or sums:** the tables a sum, average or median reads,
     and for a plain `count` the from table. Before, every repeated table was noted, so in any many-to-one join

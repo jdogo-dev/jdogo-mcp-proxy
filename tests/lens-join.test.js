@@ -57,7 +57,7 @@ try {
     assert.deepStrictEqual(
       [j.kind, j.left_rows, j.right_rows, j.matched_left, j.unmatched_left, j.matched_right, j.unmatched_right, j.output_rows],
       ["inner", 2, 3, 1, 1, 2, 1, 2]);
-    assert.deepStrictEqual(j.duplicate_keys_right, { count: 1, examples: ["INV-001"] }, "two payments on one invoice: a repeated key, reported");
+    assert.deepStrictEqual(j.duplicate_keys_right, { count: 1, examples: ["INV-001"], matched: 1 }, "two payments on one invoice: a repeated key, reported");
     assert.strictEqual(j.recount, "passed");
     // round 22 pilot: the note names only a repeated table the answer counts or sums; here payments are summed and
     // the repeated invoices rows do not change the answer, so there is no note
@@ -274,6 +274,21 @@ try {
     assert.match(minus.error, /arithmetic between aggregates .* has no form/);
     assert.match(minus.error, /left join totals\(payments\)/);
     assert.doesNotMatch(ask(R, g, "sum(invoices.amount) - sum(invoices.amount) from invoices").error, /totals\(payments\)/, "no join: no join hint");
+  }
+
+  // ---------------------------------------------------------------- round 22 test set (2026-12-31): what Gemini checked again
+  {
+    // a customer listed twice with no invoices, and one listed twice with an invoice; dates on the card
+    write("r22b/customers.csv", "customer_id,region,since\nK1,EU,2025-03-01\nK2,US,2024-11-30\nK2,US,2024-11-30\nK3,EU,2025-01-15\nK3,EU,2025-01-15\n");
+    write("r22b/invoices.csv", "invoice_id,customer_id,issued,amount\nI1,K1,2026-01-05,10\nI2,K3,2026-02-10,4\n");
+    const B = lens();
+    const { r: card, handle: h } = open(B, { customers: "r22b/customers.csv", invoices: "r22b/invoices.csv" });
+    assert.match(card.text, /Dates: since 2024-11-30\.\.2025-03-01\./, card.text);
+    assert.match(card.text, /Dates: issued 2026-01-05\.\.2026-02-10\./, card.text);
+    // duplicated keys say how many of them joined: K2 found no invoice, K3 did (and repeats I2)
+    const j = ask(B, h, "sum(invoices.amount) from invoices join customers on invoices.customer_id = customers.customer_id").join;
+    assert.deepStrictEqual(j.duplicate_keys_right, { count: 2, examples: ["K2", "K3"], matched: 1 }, JSON.stringify(j));
+    assert.strictEqual(j.output_rows, 3);
   }
 
   // ---------------------------------------------------------------- keys: composite, nulls, types, leading zeroes

@@ -335,8 +335,8 @@ export interface JoinBlock {
   matched_right: number;
   unmatched_right: number;
   output_rows: number;
-  duplicate_keys_left: { count: number; examples: unknown[] };
-  duplicate_keys_right: { count: number; examples: unknown[] };
+  duplicate_keys_left: { count: number; examples: unknown[]; matched: number };
+  duplicate_keys_right: { count: number; examples: unknown[]; matched: number };
   null_keys: { left: number; right: number };
   key_types?: string;
   /** For totals(table): the rows summed, the keys they made and rows left out for a null key. */
@@ -532,8 +532,9 @@ export function runJoin(tables: Map<string, JoinTable>, clause: JoinClause, limi
         matched_left: matchedLeft, unmatched_left: unmatchedLeft,
         matched_right: usedR, unmatched_right: right.rows.length - usedR,
         output_rows: outCount,
-        duplicate_keys_left: { count: dupLeft.length, examples: dupLeft.slice(0, KEY_EXAMPLES).map(([k]) => shownKey(k)) },
-        duplicate_keys_right: { count: dupRight.length, examples: dupRight.slice(0, KEY_EXAMPLES).map(([k]) => shownKey(k)) },
+        // matched: how many of the duplicated keys found a row on the other side (only those can repeat rows)
+        duplicate_keys_left: { count: dupLeft.length, examples: dupLeft.slice(0, KEY_EXAMPLES).map(([k]) => shownKey(k)), matched: dupLeft.filter(([k]) => rIdx.has(k)).length },
+        duplicate_keys_right: { count: dupRight.length, examples: dupRight.slice(0, KEY_EXAMPLES).map(([k]) => shownKey(k)), matched: dupRight.filter(([k]) => leftKeys.has(k)).length },
         null_keys: { left: nullLeft, right: nullRight },
         ...(mixed.length ? { key_types: mixed.join("; ") } : {}),
         ...(right.totals ? { totals: { rows: right.totals.inRows, keys: right.rows.length, null_keys: right.totals.nullKeys, ...(right.totals.where ? { where: right.totals.where } : {}), summed: right.totals.sums.map((c) => `${right.name}.${c}`) } } : {}),
