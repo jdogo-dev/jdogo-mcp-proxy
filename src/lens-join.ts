@@ -714,7 +714,7 @@ export function joinQuery(
   if (Array.isArray(out.row_refs)) {
     out.row_refs = (out.row_refs as unknown[]).map((ref) => typeof ref === "number" && ref >= 0 && ref < joined.count ? sourcesOf(joined, ref) : ref);
   }
-  if (joined.blocks.length) out.join = blockOut(joined);
+  if (joined.blocks.length) out.join = blockOut(joined, countedTables(rw.expr, map, clause.from));
   if (!joined.count && joined.blocks.length) {
     out.join_note = `the join gives no rows: ${joined.blocks.map((b) => `${b.matched_left} of ${b.left_rows} ${b.left} rows match ${b.right}`).join("; ")} (see key_types and null_keys)`;
   }
@@ -825,9 +825,21 @@ function sourcesOf(j: Joined, t: number): Record<string, string | null> {
   return out;
 }
 
-function blockOut(j: Joined): unknown {
+/**
+ * The tables a query's answer depends on being counted once: those a sum, average or median reads, and for a plain
+ * count (not count distinct) the from table. Round 22's pilot (2026-12-31): a note on every repeated table (customers
+ * repeat once per invoice in any many-to-one join) made models check answers that were already passed.
+ */
+export function countedTables(expr: string, map: ColumnMap, from: string): Set<string> {
+  const out = summedTables(expr, map);
+  const plainCount = tokens(expr).some((t, i, all) => t.kind === "word" && lower(t) === "count" && !(all[i + 1] && /^(distinct|\()$/i.test(all[i + 1].text)));
+  if (plainCount || /\bcount\s*\(\s*\*?\s*\)/i.test(expr)) out.add(from);
+  return out;
+}
+
+function blockOut(j: Joined, counted: Set<string> = new Set()): unknown {
   const blocks = j.blocks.map((b) => {
-    const fan = [b.left.split(" + ").filter((n) => j.repeated.has(n)), j.repeated.has(b.right) ? [b.right] : []].flat();
+    const fan = [b.left.split(" + ").filter((n) => j.repeated.has(n)), j.repeated.has(b.right) ? [b.right] : []].flat().filter((n) => counted.has(n));
     return {
       ...b,
       ...(fan.length ? { fan_out: `${fan.map((t) => rowsAppear(j.repeated.get(t)!, t)).join(" and ")} more than once in the joined rows: count counts joined rows (count distinct(table.id) counts the table's own), and a sum over a repeated table is not checked` } : {}),
@@ -1307,6 +1319,16 @@ export function likelyKeys(tables: JoinTable[], limit = 6): { left: string; righ
   };
   const cache = new Map<string, Set<string>>();
   const get = (t: JoinTable, c: string) => { const k = `${t.name}\0${c}`; if (!cache.has(k)) cache.set(k, distinct(t, c)); return cache.get(k)!; };
+  const decimals = (t: JoinTable, c: string) => {
+    let seen = 0;
+    for (const r of t.rows) {
+      const v = r[c];
+      if (v === null || v === undefined) continue;
+      if (typeof v === "number" && !Number.isInteger(v)) return true;
+      if (++seen >= 1000) break;
+    }
+    return false;
+  };
   const stem = (n: string) => n.toLowerCase().replace(/(?:ies)$/, "y").replace(/s$/, "");
   for (let a = 0; a < tables.length; a++) for (let b = 0; b < tables.length; b++) {
     if (a === b) continue;
@@ -1318,6 +1340,9 @@ export function likelyKeys(tables: JoinTable[], limit = 6): { left: string; righ
         const sameName = ca === cb && a < b;
         const fk = cb.toLowerCase() === "id" && [`${stem(B.name)}_id`, `${stem(B.name)}id`].includes(ca.toLowerCase());
         if (!sameName && !fk) continue;
+        // a column of decimals is a measure, not a key: invoices.amount = payments.amount matched only because
+        // amounts coincide (round 22's pilot, 2026-12-31)
+        if (sameName && (decimals(A, ca) || decimals(B, cb))) continue;
         const va = get(A, ca), vb = get(B, cb);
         if (!va.size) continue;
         let hit = 0;

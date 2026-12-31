@@ -11,6 +11,7 @@ import { compactForModel, toContent } from "./lens-compact";
 import { columnsLine } from "./lens-columns";
 import { ContextStore, REFS_ARG, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, compactFieldTypes, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
 import { JoinTable, TABLE_NAME, joinQuery, likelyKeys } from "./lens-join";
+import { runSpelled } from "./spellings";
 import { countTokens } from "./tokens";
 import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, raggedNote, quoteLongNumbers, typedRows } from "./table";
 import { IndexLimitError, STREAMED_OPS, StreamKind, StreamedTable, indexTable, readRows, rowLines, streamedOp } from "./stream";
@@ -379,10 +380,13 @@ export class Lens {
           return { isError: true, text: `op ${op || "(none)"} is not offered on a handle of several tables: ask with op "query", naming the table ('count from ${[...tables.keys()][0]}') or a join; describe lists the tables and likely keys.` };
         }
         const tablesBytes = this.multiBytes.get(handle) ?? 0;
-        return joinQuery({ handle, version: entry.version, tool: entry.tool }, tables, args, {
-          maxBytes: Math.max(0, this.cfg.maxMemoryBytes - tablesBytes), tablesBytes, deadline: Date.now() + this.timeoutSeconds * 1000,
+        const deadline = Date.now() + this.timeoutSeconds * 1000;
+        const ask = (a: Record<string, unknown>) => joinQuery({ handle, version: entry.version, tool: entry.tool }, tables, a, {
+          maxBytes: Math.max(0, this.cfg.maxMemoryBytes - tablesBytes), tablesBytes, deadline,
           timeoutSeconds: this.timeoutSeconds, cancelled: this.hooks.cancelled,
         });
+        // several aggregates in one query, order by (spellings.ts), as on one table: each part a query of its own
+        return runSpelled(args, ask) ?? ask(args);
       }
       const t = this.streams.get(handle);
       if (t) {

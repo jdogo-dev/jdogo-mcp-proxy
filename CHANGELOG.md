@@ -74,6 +74,20 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
     rows that do not fit what is left are aggregated part by part. `totals()` keeps its source rows as row numbers.
     Checked with Node's heap capped at the limit: 100k invoices answer from 192 MB and 1M from 1,536 MB, and below
     that the questions are refused, never run out of memory.
+- **`lens`: what models wrote over joins in round 22's pilot (2026-12-31).**
+  - **The `fan_out` note names only a table the answer counts or sums:** the tables a sum, average or median reads,
+    and for a plain `count` the from table. Before, every repeated table was noted, so in any many-to-one join
+    (each customer once per invoice) a `passed` sum over invoices carried "customers rows appear more than once",
+    and a model checked the answer again with several more calls. The `fan-out` verdict itself is unchanged.
+  - **Several aggregates in one query work over joins,** as on one table: `sum(invoices.amount), count from invoices
+    join customers on ...` (and with a trailing `group by`) runs each aggregate as its own query and lists every
+    value with its check and groups; the join block is kept.
+  - **`sum(a) - sum(b)` says what to write** instead of the parser's "Unexpected character '-'": both aggregates in
+    one query, or the arithmetic inside one (`sum(a - b)`), and over a join the `totals(...)` form for balances.
+  - **Likely join keys leave out columns of decimals:** `invoices.amount = payments.amount` was offered because amounts
+    coincide.
+  - `tests/lens-join.test.js` has a block for each; the DuckDB oracle (2,200 answers) and the round 19 replay (8/8 in
+    9 calls) are unchanged.
 
 - **MCP tool annotations on the proxy's own tools.** `jdogo_ctx`, `lens_list` and `lens_open` declare `readOnlyHint: true`,
   `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: false`. Every op reads the proxy's copy of a result

@@ -59,12 +59,20 @@ try {
       ["inner", 2, 3, 1, 1, 2, 1, 2]);
     assert.deepStrictEqual(j.duplicate_keys_right, { count: 1, examples: ["INV-001"] }, "two payments on one invoice: a repeated key, reported");
     assert.strictEqual(j.recount, "passed");
-    assert.match(j.fan_out, /1 invoices row appears more than once/);
+    // round 22 pilot: the note names only a repeated table the answer counts or sums; here payments are summed and
+    // the repeated invoices rows do not change the answer, so there is no note
+    assert.strictEqual(j.fan_out, undefined, JSON.stringify(j));
 
     // INV-001 counted twice gives 240 billed (190 outstanding): never "passed"
     const twice = ask(L, h, "sum(invoices.amount) from invoices left join payments on payments.invoice_id = invoices.id");
     assert.strictEqual(twice.value, 240);
     assert.match(twice.verified, /^not checked: fan-out \(1 invoices row appears more than once/);
+    assert.match(twice.join.fan_out, /1 invoices row appears more than once/);
+    assert.match(ask(L, h, "count from invoices join payments on payments.invoice_id = invoices.id").join.fan_out, /1 invoices row appears/,
+      "a plain count counts the from table's repeated rows: noted");
+    assert.strictEqual(ask(L, h, "count distinct(invoices.id) from invoices join payments on payments.invoice_id = invoices.id").join.fan_out, undefined);
+    assert.strictEqual(ask(L, h, "count from payments join invoices on payments.invoice_id = invoices.id").join.fan_out, undefined,
+      "many-to-one: each payment once, the invoice repeated, and the count is the payments'");
     const outstanding = ask(L, h, "sum(invoices.amount - payments.amount) from invoices left join payments on payments.invoice_id = invoices.id");
     assert.ok(!String(outstanding.verified).startsWith("passed"), JSON.stringify(outstanding));
     // count distinct counts the invoices themselves, whatever the fan-out
@@ -238,6 +246,34 @@ try {
     const h2 = /ctx_[0-9a-f]{16}/.exec(one.text)[0];
     const again = L.call("lens_open", { handle: h2, query: "sum(payments.amount) from payments" });
     assert.strictEqual(JSON.parse(again.text).value, 57);
+  }
+
+  // ---------------------------------------------------------------- round 22 pilot (2026-12-31): what models wrote
+  {
+    write("r22/customers.csv", "customer_id,region\nK1,EU\nK2,US\n");
+    write("r22/invoices.csv", "invoice_id,customer_id,amount\nI1,K1,10.25\nI2,K1,5.50\nI3,K2,7.75\n");
+    write("r22/payments.csv", "payment_id,invoice_id,amount\nQ1,I1,10.25\nQ2,I2,2.50\nQ3,I2,3.00\n");
+    const R = lens();
+    const { r: c22, handle: g } = open(R, { customers: "r22/customers.csv", invoices: "r22/invoices.csv", payments: "r22/payments.csv" });
+    // amounts coincide (10.25 on both sides): a measure, never offered as a key
+    assert.doesNotMatch(c22.text, /amount = /, c22.text);
+    assert.match(c22.text, /invoices\.invoice_id = payments\.invoice_id/);
+    // many-to-one: each customer repeats once per invoice; summing invoices is passed and carries no fan-out note
+    const eu = ask(R, g, 'sum(invoices.amount) from invoices join customers on invoices.customer_id = customers.customer_id where customers.region = "EU"');
+    assert.strictEqual(eu.value, 15.75);
+    assert.strictEqual(eu.verified, "passed");
+    assert.strictEqual(eu.join.fan_out, undefined, JSON.stringify(eu.join));
+    // several aggregates over a join: each its own query, the join block kept
+    const both = ask(R, g, "sum(invoices.amount), count from invoices join customers on invoices.customer_id = customers.customer_id");
+    assert.deepStrictEqual(both.values.map((v) => [v.aggregate, v.value, v.verified]), [["sum(invoices.amount)", 23.5, "passed"], ["count", 3, "passed"]]);
+    assert.strictEqual(both.join.output_rows, 3);
+    const per = ask(R, g, "sum(invoices.amount), sum(payments.amount) from invoices left join totals(payments) on payments.invoice_id = invoices.invoice_id group by invoices.customer_id");
+    assert.deepStrictEqual(per.values[1].groups.map((x) => [x.group, x.value]), [["K1", 15.75], ["K2", 0]], JSON.stringify(per));
+    // arithmetic between aggregates: an error that says what to write
+    const minus = ask(R, g, "sum(invoices.amount) - sum(payments.amount) from invoices left join payments on payments.invoice_id = invoices.invoice_id");
+    assert.match(minus.error, /arithmetic between aggregates .* has no form/);
+    assert.match(minus.error, /left join totals\(payments\)/);
+    assert.doesNotMatch(ask(R, g, "sum(invoices.amount) - sum(invoices.amount) from invoices").error, /totals\(payments\)/, "no join: no join hint");
   }
 
   // ---------------------------------------------------------------- keys: composite, nulls, types, leading zeroes
@@ -449,7 +485,7 @@ try {
     assert.deepStrictEqual(es([0.30000000000000004, 0.3], [1, -1]), [4e-17, "0.00000000000000004"]);
   }
 
-  console.log("✓ lens joins: named tables, inner and left joins, totals per key, unmatched and duplicates, per-key money check, redistribution, fan-out never passed, sources, limits, joins in parts, 200 seeds");
+  console.log("✓ lens joins: named tables, inner and left joins, totals per key, unmatched and duplicates, per-key money check, redistribution, fan-out never passed, sources, limits, joins in parts, round 22 spellings, 200 seeds");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

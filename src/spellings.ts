@@ -24,10 +24,14 @@ export function splitOrderBy(expr: string): { expr: string; by: string; dir: "as
   return { expr: expr.slice(0, m.index).trim(), by: expr.slice(m.index, m.index + m[0].length).replace(/^\s*order\s+by\s+/i, "").replace(/\s+(asc|desc)\s*$/i, "").trim(), dir: m[2] ? (m[2].toLowerCase() as "asc" | "desc") : null };
 }
 
-/** `min(ts), max(ts) where ...` as one query per aggregate, each with the same where. Null when it is not that. */
+/**
+ * `min(ts), max(ts) where ...` as one query per aggregate, each with the same rest: the where, a trailing group by,
+ * and on a handle of several tables the from clause (`sum(invoices.amount), sum(payments.amount) from invoices join
+ * ...`, round 22's pilot). Null when it is not that.
+ */
 export function splitAggregates(expr: string): string[] | null {
   const blank = blankQuotes(expr);
-  const w = /\s+where\s+/i.exec(blank);
+  const w = /\s+(?:where|from|group\s+by)\s+/i.exec(blank);
   const head = w ? expr.slice(0, w.index) : expr;
   const where = w ? expr.slice(w.index).trim() : "";
   const parts: string[] = [];
@@ -42,6 +46,9 @@ export function splitAggregates(expr: string): string[] | null {
   if (parts.length < 2 || parts.length > MAX_PARTS || !parts.every((p) => AGG_PART.test(p))) return null;
   return parts.map((p) => (where ? `${p} ${where}` : p));
 }
+
+/** The aggregate of one part, without the rest it was given. */
+const aggOf = (part: string) => part.replace(/\s+(?:where|from|group\s+by)\s+[\s\S]*$/i, "");
 
 const isRankedValueOrder = (by: string, expr: string) => {
   const b = by.replace(/\s+/g, "").toLowerCase();
@@ -78,6 +85,8 @@ export function runSpelled(args: Record<string, unknown>, run: (args: Record<str
     }
   }
   const parts = splitAggregates(expr);
+  const between = !parts && aggregateArithmetic(expr);
+  if (between) return { isError: true, text: between };
   if (!parts && !ob) return null;
   if (!parts) return note(run({ ...args, expr }), asked, ignored);
   const answers: Record<string, unknown>[] = [];
@@ -89,22 +98,42 @@ export function runSpelled(args: Record<string, unknown>, run: (args: Record<str
     answers.push(o);
   }
   const first = answers[0];
+  // on a handle of several tables every part runs over the same join: its block once, the one with a fan-out note if any
+  const join = (answers.find((o) => o.join && JSON.stringify(o.join).includes('"fan_out"')) ?? first).join;
   const verdicts = answers.map((o) => o.verified);
   const allPassed = verdicts.every((v) => typeof v === "string" && v.startsWith("passed"));
   const incomplete = answers.some((o) => o.complete === false);
   const out: Record<string, unknown> = {
     handle: first.handle, version: first.version, expr: asked,
     values: answers.map((o, i) => ({
-      aggregate: parts[i].replace(/\s+where\s+[\s\S]*$/i, ""), value: o.value,
-      ...(o.matched_rows !== undefined ? { matched_rows: o.matched_rows } : {}), verified: o.verified,
+      aggregate: aggOf(parts[i]), value: o.value,
+      ...(o.matched_rows !== undefined ? { matched_rows: o.matched_rows } : {}),
+      ...(Array.isArray(o.groups) ? { groups: o.groups, total_groups: o.total_groups } : {}), verified: o.verified,
       ...(o.complete === false ? { complete: false, incomplete: o.incomplete } : {}),
     })),
     total_rows: first.total_rows,
     ...(incomplete ? { complete: false } : { complete: true }),
-    verified: allPassed ? "passed" : `not all checked: ${verdicts.map((v, i) => `${parts[i].replace(/\s+where\s+[\s\S]*$/i, "")}: ${v}`).join("; ")}`,
+    verified: allPassed ? "passed" : `not all checked: ${verdicts.map((v, i) => `${aggOf(parts[i])}: ${v}`).join("; ")}`,
     ...(ignored ? { ignored } : {}),
+    ...(join ? { join } : {}),
   };
   return { text: JSON.stringify(out), verified: allPassed && !incomplete };
+}
+
+const AGG_CALL = String.raw`(?:sum|avg|min|max|median|count(?:\s+distinct)?)\s*\([^()]*\)`;
+const BETWEEN = new RegExp(String.raw`^\s*${AGG_CALL}\s*[-+*/]\s*${AGG_CALL}`, "i");
+
+/**
+ * `sum(a) - sum(b) ...` (round 22's pilot): arithmetic between aggregates has no form in the grammar. Instead of the
+ * parser's "Unexpected character", the error says what to write. Null when the query is not that.
+ */
+function aggregateArithmetic(expr: string): string | null {
+  const blank = blankQuotes(expr);
+  if (!BETWEEN.test(blank)) return null;
+  const join = /\bjoin\b/i.test(blank);
+  return `jdogo_query: arithmetic between aggregates (${JSON.stringify(expr.slice(0, BETWEEN.exec(blank)![0].length).trim())}) has no form. ` +
+    `Ask for both in one query and do the arithmetic yourself ("sum(a), sum(b) ..."), or put it inside one aggregate ("sum(a - b) ...")` +
+    (join ? `. For balances over a join (invoices minus their payments), sum the many side per key first: 'sum(invoices.amount - payments.amount) from invoices left join totals(payments) on payments.invoice_id = invoices.id', with 'top N group by invoices.customer_id with ...' per customer` : "") + ".";
 }
 
 function note(r: QueryResult, asked: string, ignored: string | undefined): QueryResult {
