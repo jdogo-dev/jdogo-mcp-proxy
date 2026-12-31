@@ -6,7 +6,8 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { Lens, parseLensArgs } = require("../dist/lens");
-const { runJoin, parseFrom, tokens } = require("../dist/lens-join");
+const { runJoin, parseFrom, tokens, collapse, columnMap, rewriteColumns, joinedRows, moneyCheck } = require("../dist/lens-join");
+const { queryRows } = require("../dist/context");
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-join-")));
 const root = path.join(tmp, "root");
@@ -96,6 +97,111 @@ try {
     assert.deepStrictEqual(multi.group_columns, ["customers.region", "invoices.id"]);
     assert.ok(!JSON.stringify(multi).includes("__"), "no internal column names in answers");
     assert.ok(!JSON.stringify(multi).includes("_join_row_id"));
+  }
+
+
+  // ---------------------------------------------------------------- step C: totals per key, reconciliation statements
+  {
+    const T = lens();
+    const { handle: ht } = open(T, { invoices: "erp/invoices.csv", payments: "bank/payments.csv", customers: "crm/customers.csv" });
+    const out = ask(T, ht, "sum(invoices.amount - payments.amount) from invoices left join totals(payments) on payments.invoice_id = invoices.id");
+    assert.strictEqual(out.value, 90, "outstanding: 100 - 50 and 40 - 0");
+    assert.strictEqual(out.verified, "passed");
+    assert.match(out.money_check, /^passed: 2 joined rows recomputed from the source rows, each total recounted/);
+    assert.deepStrictEqual(out.row_refs, [
+      { invoices: "erp/invoices.csv:2", payments: "bank/payments.csv:2, bank/payments.csv:3" },
+      { invoices: "erp/invoices.csv:3", payments: null },
+    ]);
+    assert.deepStrictEqual(out.join.totals, { rows: 3, keys: 2, null_keys: 0, summed: ["payments.amount"] });
+    assert.strictEqual(out.join.duplicate_keys_right.count, 0, "one total per invoice: no fan-out");
+    const perInvoice = ask(T, ht, "top 5 group by invoices.id with sum(invoices.amount - payments.amount) from invoices left join totals(payments) on payments.invoice_id = invoices.id");
+    assert.deepStrictEqual(perInvoice.groups, [{ group: "INV-001", value: 50 }, { group: "INV-002", value: 40 }]);
+    assert.strictEqual(perInvoice.verified, "passed");
+    const perCustomer = ask(T, ht, "top 5 group by customers.name with sum(invoices.amount - payments.amount) from invoices join customers on customers.id = invoices.customer_id left join totals(payments) on payments.invoice_id = invoices.id");
+    assert.deepStrictEqual(perCustomer.groups, [{ group: "Acme", value: 50 }, { group: "Beta", value: 40 }]);
+    assert.strictEqual(perCustomer.verified, "passed");
+    // the matched payments and the billed amount from the same join: 50 and 140
+    assert.strictEqual(ask(T, ht, "sum(payments.amount) from invoices left join totals(payments) on payments.invoice_id = invoices.id").value, 50);
+    assert.strictEqual(ask(T, ht, "sum(invoices.amount) from invoices left join totals(payments) on payments.invoice_id = invoices.id").verified, "passed");
+    // a join with no rows: arithmetic over nothing is 0, not a parse error
+    const none = ask(T, ht, "sum(invoices.amount - payments.amount) from invoices join totals(payments where amount > 1000) on payments.invoice_id = invoices.id");
+    assert.deepStrictEqual([none.value, none.matched_rows, none.verified], [0, 0, "passed"]);
+    assert.match(none.join_note, /the join gives no rows/);
+    // unpaid invoices: _rows = 0
+    const unpaid = ask(T, ht, "count from invoices left join totals(payments) on payments.invoice_id = invoices.id where payments._rows = 0");
+    assert.strictEqual(unpaid.value, 1);
+    // totals with a where: only the payments above 25
+    const big = ask(T, ht, "sum(payments.amount) from invoices join totals(payments where amount > 25) on payments.invoice_id = invoices.id");
+    assert.strictEqual(big.value, 30);
+    assert.strictEqual(big.join.totals.where, "amount > 25");
+    // the fan-out answer points to totals
+    assert.match(ask(T, ht, "sum(invoices.amount) from invoices left join payments on payments.invoice_id = invoices.id").verified, /join totals\(payments\) instead of payments/);
+    // errors
+    assert.match(ask(T, ht, "count from invoices join totals(payments) on payments.invoice_id = invoices.id where payments.id = \"P1\"").error, /payments has no column id: totals\(payments\) has its keys, the sums of its number columns and _rows/);
+    assert.match(ask(T, ht, "count from totals(payments) join invoices on invoices.id = payments.invoice_id").error, /totals\(\.\.\.\) goes after join/);
+    // money outside the check's reach is not checked, never passed
+    assert.match(ask(T, ht, "sum(payments.amount * 2) from invoices join payments on payments.invoice_id = invoices.id").verified, /^not checked: the per-key money check covers/);
+    assert.match(ask(T, ht, "median(payments.amount) from invoices join payments on payments.invoice_id = invoices.id").verified, /^not checked/);
+    assert.strictEqual(ask(T, ht, "avg(payments.amount) from invoices join payments on payments.invoice_id = invoices.id").value, 25);
+
+    // unmatched, both ways, and with a where
+    const orphans = ask(T, ht, "unmatched payments vs invoices on payments.invoice_id = invoices.id");
+    assert.deepStrictEqual([orphans.value, orphans.rows_checked, orphans.verified], [1, 3, "passed"]);
+    assert.deepStrictEqual(orphans.totals, { "payments.amount": 7 });
+    assert.deepStrictEqual(orphans.rows, [{ source: "bank/payments.csv:4", "payments.id": "P3", "payments.invoice_id": "INV-404", "payments.amount": 7 }]);
+    const unpaidInv = ask(T, ht, "unmatched invoices vs payments on invoices.id = payments.invoice_id");
+    assert.deepStrictEqual([unpaidInv.value, unpaidInv.totals["invoices.amount"], unpaidInv.rows[0].source], [1, 40, "erp/invoices.csv:3"]);
+    assert.strictEqual(ask(T, ht, "unmatched payments vs invoices on payments.invoice_id = invoices.id where amount < 5").value, 0);
+    assert.match(ask(T, ht, "unmatched payments vs invoices on payments.invoice_id = invoices.id where invoices.amount > 1").error, /unmatched is about payments/);
+    assert.match(ask(T, ht, "unmatched payments invoices").error, /write it as: unmatched/);
+
+    // duplicates: two payments on one invoice is a repeated key, not a repeated payment
+    const sameInvoice = ask(T, ht, "duplicates payments on invoice_id");
+    assert.deepStrictEqual([sameInvoice.value, sameInvoice.rows_in_duplicates, sameInvoice.verified], [1, 2, "passed"]);
+    assert.deepStrictEqual(sameInvoice.keys, [{ key: "INV-001", count: 2, rows: ["bank/payments.csv:2", "bank/payments.csv:3"] }]);
+    assert.strictEqual(ask(T, ht, "duplicates payments on id").value, 0, "no payment ID repeats");
+    write("dup/payments.csv", "id,invoice_id,amount\nP1,INV-001,30.00\nP2,INV-001,20.00\nP1,INV-001,30.00\nP4,,5.00\n");
+    const D = lens();
+    const { handle: hd } = open(D, { invoices: "erp/invoices.csv", payments: "dup/payments.csv" });
+    const repeated = ask(D, hd, "duplicates payments on id");
+    assert.deepStrictEqual([repeated.value, repeated.keys[0].key, repeated.keys[0].rows], [1, "P1", ["dup/payments.csv:2", "dup/payments.csv:4"]]);
+    const pair = ask(D, hd, "duplicates payments on invoice_id, amount");
+    assert.deepStrictEqual(pair.keys[0], { key: ["INV-001", 30], count: 2, rows: ["dup/payments.csv:2", "dup/payments.csv:4"] });
+    assert.strictEqual(ask(D, hd, "duplicates payments on invoice_id").null_keys, 1);
+    assert.match(ask(D, hd, "duplicates payments on nope").error, /payments has no column nope/);
+  }
+
+  // ---------------------------------------------------------------- the redistribution test (design §7)
+  {
+    // P2 moves from INV-001 to INV-002: the same rows, the same total paid, the same outstanding grand total (90),
+    // but different balances per invoice, and each must be the right one
+    write("redis/payments.csv", "id,invoice_id,amount\nP1,INV-001,30.00\nP2,INV-002,20.00\nP3,INV-404,7.00\n");
+    const R = lens();
+    const { handle: hr } = open(R, { invoices: "erp/invoices.csv", payments: "redis/payments.csv" });
+    const q = "top 5 group by invoices.id with sum(invoices.amount - payments.amount) from invoices left join totals(payments) on payments.invoice_id = invoices.id";
+    const moved = ask(R, hr, q);
+    assert.deepStrictEqual(moved.groups, [{ group: "INV-001", value: 70 }, { group: "INV-002", value: 20 }]);
+    assert.strictEqual(moved.verified, "passed");
+    assert.strictEqual(ask(R, hr, "sum(invoices.amount - payments.amount) from invoices left join totals(payments) on payments.invoice_id = invoices.id").value, 90);
+
+    // the check sees a misattribution that keeps every count and the grand total: the same answer with two
+    // invoices' balances swapped is a mismatch
+    const tables = R.multis.get(hr);
+    const p = parseFrom(q, tables);
+    const eff = new Map(tables);
+    eff.set("payments", collapse(tables.get("payments"), p.clause.steps[0]));
+    const order = ["invoices", "payments"].map((n) => eff.get(n));
+    const map = columnMap(order);
+    const rw = rewriteColumns(p.rest, map, ["invoices", "payments"], ["invoices", "payments"]);
+    const j = runJoin(eff, p.clause, { maxBytes: 1e9, deadline: Date.now() + 1e4, timeoutSeconds: 10 });
+    const rows = joinedRows(j, map, { maxBytes: 1e9, deadline: Date.now() + 1e4, timeoutSeconds: 10 });
+    const answer = JSON.parse(queryRows({ handle: "h", version: 1, tool: "t" }, rows, { expr: rw.expr }).text);
+    assert.strictEqual(moneyCheck(j, map, rw.expr, rows, answer, tables).ok, true);
+    const swapped = { ...answer, groups: [{ group: "INV-001", value: 20 }, { group: "INV-002", value: 70 }] };
+    const verdict = moneyCheck(j, map, rw.expr, rows, swapped, tables);
+    assert.strictEqual(verdict.ok, false);
+    assert.match(verdict.detail, /group "INV-001": the answer is 20, the source rows give 70/);
+    assert.strictEqual(moneyCheck(j, map, rw.expr.replace(/^top 5 group by \S+ with /, ""), rows, { value: 91 }, tables).ok, false, "a grand total off by one");
   }
 
   // ---------------------------------------------------------------- errors an agent can act on
@@ -251,12 +357,34 @@ try {
       // a sum over r is "passed" only when no r row repeats among the rows summed
       const rRepeats = new Set(pairs.map(([, b]) => b)).size < pairs.length;
       if (rRepeats) assert.ok(!String(sum.verified).startsWith("passed"), `seed ${seed}: fan-out never passed`);
+      if (!rRepeats && pairs.some(([a]) => a.g === "a")) assert.strictEqual(sum.verified, "passed", `seed ${seed}: ${sum.verified}`);
       const unmatched = ask(S, hs, "count from l left join r on r.k = l.k where r.id is missing");
       assert.strictEqual(unmatched.value, leftOut.length, `seed ${seed}: unmatched left rows`);
+      // totals: each left row against the sum of its right rows (0 when none)
+      const paid = (a) => rightRows.filter((b) => a.k && b.k === a.k).reduce((n, b) => n + cents(Number(b.amt)), 0);
+      const bal = ask(S, hs, "sum(l.amt - r.amt) from l left join totals(r) on r.k = l.k");
+      assert.strictEqual(cents(bal.value), left.reduce((n, a) => n + cents(Number(a.amt)) - paid(a), 0), `seed ${seed}: balances`);
+      // a total joins once per left row with its key: with a repeated left key it repeats, and summing it is fan-out
+      const leftKeys = left.filter((a) => a.k).map((a) => a.k);
+      const totalRepeats = rightRows.some((b) => b.k && leftKeys.filter((k) => k === b.k).length > 1);
+      if (totalRepeats) assert.match(bal.verified, /^not checked: fan-out \(\d+ r rows? appears? more than once/, `seed ${seed}`);
+      else assert.strictEqual(bal.verified, "passed", `seed ${seed}: ${bal.verified}`);
+      const byG = ask(S, hs, "top 2 group by l.g with sum(l.amt - r.amt) from l left join totals(r) on r.k = l.k");
+      for (const g of byG.groups) {
+        assert.strictEqual(cents(g.value), left.filter((a) => a.g === g.group).reduce((n, a) => n + cents(Number(a.amt)) - paid(a), 0), `seed ${seed}: group ${g.group}`);
+      }
+      assert.strictEqual(byG.verified, totalRepeats ? byG.verified.startsWith("not checked: fan-out") && byG.verified : "passed", `seed ${seed}: ${byG.verified}`);
+      const orphanR = ask(S, hs, "unmatched r vs l on r.k = l.k");
+      assert.strictEqual(orphanR.value, rightRows.filter((b) => !b.k || !left.some((a) => a.k === b.k)).length, `seed ${seed}: unmatched r`);
+      assert.strictEqual(orphanR.verified, "passed");
+      const dk = ask(S, hs, "duplicates l on k");
+      const counts = new Map();
+      for (const a of left) if (a.k) counts.set(a.k, (counts.get(a.k) ?? 0) + 1);
+      assert.strictEqual(dk.value, [...counts.values()].filter((n) => n > 1).length, `seed ${seed}: duplicate keys`);
     }
   }
 
-  console.log("✓ lens joins: named tables, inner and left joins, unmatched and duplicate keys, fan-out never passed, sources, limits, 200 seeds");
+  console.log("✓ lens joins: named tables, inner and left joins, totals per key, unmatched and duplicates, per-key money check, redistribution, fan-out never passed, sources, limits, 200 seeds");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

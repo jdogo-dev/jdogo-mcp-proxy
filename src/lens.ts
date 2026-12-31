@@ -468,6 +468,7 @@ export class Lens {
     const k = keys[0];
     const example = k ? `count from ${k.left.split(".")[0]} join ${k.right.split(".")[0]} on ${k.right} = ${k.left}` : `count from ${names[0]} join ${names[1]} on ${names[1]}.<key> = ${names[0]}.<key>`;
     lines.push(`Ask with a query naming the join, e.g. '${example}' (left join keeps unmatched rows; columns as table.column). Answers count unmatched rows, duplicate and null keys.`);
+    lines.push(`To sum a table per key before joining (balances): '... left join totals(payments) on payments.invoice_id = invoices.id' (one row per key, number columns summed, _rows; 0 when none). Also 'unmatched payments vs invoices on payments.invoice_id = invoices.id' and 'duplicates payments on id'.`);
     return { text: lines.join("\n") };
   }
 

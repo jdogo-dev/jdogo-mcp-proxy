@@ -28,7 +28,33 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
   - `lens_open`'s schema grows by 85 tokens (483 to 568). `tests/lens-join.test.js`: the fixture, composite and null keys,
     leading zeroes, a table over many files, incomplete input, each limit, and 200 random seeds against a nested loop
     (counts, unmatched rows, exact sums; fan-out never `passed`). The round 19 replay is unchanged (8/8 in 9 calls).
-  - Not yet (step C): `unmatched` and `duplicates` statements, summing per key before joining, per-key money checks.
+- **`lens`: reconciliation over joined tables (4.6 step C).**
+  - **`totals(table [where ...])` after `join`** sums a table per key before the join: one row per key, every column
+    whose values are all numbers summed exactly, `_rows` with how many rows the key has, and 0 (not null) for a key
+    with no rows. So `sum(invoices.amount - payments.amount) from invoices left join totals(payments) on
+    payments.invoice_id = invoices.id` is the outstanding balance (90 on the design's fixture, `passed`), per invoice
+    or per customer with `group by`; `where payments._rows = 0` finds unpaid invoices. Each total cites its source
+    rows; the `join` block reports the rows summed, keys made and rows left out for a null key. A fan-out answer
+    now says to join `totals(...)` instead.
+  - **`unmatched payments vs invoices on payments.invoice_id = invoices.id [where ...]`**: the rows of the first table
+    with no match (a null key counts as no match), their count, exact totals of number columns and up to 20 rows with
+    file and line; recounted against the second table's keys as a set.
+  - **`duplicates payments on id[, other] [where ...]`**: keys that occur more than once, with counts and source rows
+    (up to 20 keys, 10 rows each), null keys apart; recounted by sorting the keys. Two payments on one invoice is a
+    repeated `invoice_id`, not a repeated payment: the fixture tests both.
+  - **Money over a join is `passed` only after a per-key check:** sums and averages of columns added or subtracted
+    (optionally grouped by one column, with a where) are recomputed from the source rows, each operand read from its
+    own table's row and each total summed again from its rows, as exact decimals, and compared exactly with the
+    answer and its groups. Other money over a join (median, multiplication, several group columns) is `not checked`,
+    never `passed`. The redistribution test moves a payment to another invoice (same rows, same grand total):
+    balances per invoice change and are checked, and the same answer with two balances swapped is a `mismatch`.
+  - **The join recount also compares every joined pair's keys** value by value (type and value).
+  - **DuckDB as an oracle in CI** (`tests/oracle/duckdb_joins.py`, job "Joins vs DuckDB", `duckdb==2.0.1` in its own
+    virtual environment, never a dependency): 200 seeds of customers, invoices and payments with orphans, null keys,
+    repeated payment IDs and several payments per invoice, 11 questions each (counts, sums with where, balances
+    overall and per customer, totals with where, unpaid invoices, unmatched, duplicates, three-table group by):
+    2,200 answers, all `passed`, 0 disagreements. It found two gaps, fixed: a `totals(... where ...)` keeping no rows
+    lost its number columns, and arithmetic over a join with no rows did not parse.
 
 - **MCP tool annotations on the proxy's own tools.** `jdogo_ctx`, `lens_list` and `lens_open` declare `readOnlyHint: true`,
   `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: false`. Every op reads the proxy's copy of a result
