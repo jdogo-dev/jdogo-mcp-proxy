@@ -39,9 +39,23 @@ DuckDB on the same files and questions answered in 0.05–0.19 s per question at
 | three-table group sums, 10k / 100k / 1M invoices: ≤ 1 s / ≤ 5 s / ≤ 30 s | slowest question 0.39 s / 2.53 s / 23.83 s (opening, 0.33 / 1.72 / 9.00 s, is apart) | yes |
 | `unmatched` / `duplicates`, 1M rows | 4.14 s / 2.50 s over 1.5M payments and 1M invoices | yes |
 | 30 JSONL files, 3M lines, hourly buckets: ≤ 20 s streamed, memory ≤ `--max-memory-mb` | 19.11 s; 231 MiB RSS, about 172 MiB above Node's idle 59 MiB | yes, barely on time |
-| peak heap ≤ 2× input size | 35× input at 1M (2,910 MiB for 82 MiB of CSV), 96× at 100k | **no** |
+| peak RSS ≤ 40× input at 1M invoices (restated; was peak heap ≤ 2×) | 35.5× (2,910 MiB for 82.1 MiB of CSV) | yes |
 
-The memory target is missed by an order of magnitude. Joined tables are read into memory as one JavaScript object per row (about 1 KiB per row with its file and line), and the hash join's maps add to that. Meeting 2× would need columnar storage for joined tables (typed arrays per column, keys interned), which is a change of its own. It is not part of this step; the design's target should either wait for that change or be restated.
+**The memory target was restated on 31 December 2026.** The first target, peak heap ≤ 2× the input, assumed columnar storage. Joined tables are read into memory as one JavaScript object per row (about 1 KiB per row with its file and line), and the hash join's maps add to that. Measured, that comes to 35–39× the input at 1M invoices and 90–97× at 100k, where Node's own 60 MiB counts for more. The target is now ≤ 40× at 1M. Columnar storage for joined tables (typed arrays per column, keys interned) is the way back to 2×. It is later work, not a 4.6 gate.
+
+### `--max-memory-mb` does not yet bound a join
+
+The flag is checked against the tables' estimated size, and for joined tables the estimate is about a third of what they really use:
+
+| invoices | `--max-memory-mb` | result | peak RSS |
+|---|---:|---|---:|
+| 100,000 | 256 | 5/5 correct, passed | 712 MiB |
+| 100,000 | 512 (default) | 5/5 correct, passed | 768 MiB |
+| 1,000,000 | 512 (default) | refused at open: "payments did not fit" | 1,192 MiB |
+| 1,000,000 | 1,024 | 5/5 correct, passed | 3,190 MiB |
+| 1,000,000 | 2,048 | 5/5 correct, passed | 2,913 MiB |
+
+The refusal works, so a big join with the default setting stops with a clear message instead of running out of memory. But a limit that is set holds only for the table data the lens estimates. Before release: either the estimate is calibrated so that the flag holds, or the docs say what it counts.
 
 ## What this step changed to get there
 

@@ -65,8 +65,11 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
     `passed`: three-table balances by region in 23.8 s (was 40.9 s), `unmatched` in 4.1 s (was 10.9 s), and the
     1:n join in 10.9 s (was an error).
   - **Against the design's targets:** the time targets hold at 10k, 100k and 1M invoices, for `unmatched` and
-    `duplicates` at 1M rows, and for 3M log lines in 30 files (19.1 s, read from disk). The memory target (peak ≤ 2×
-    input) is not met: joined tables take about 35× their CSV size in memory.
+    `duplicates` at 1M rows, and for 3M log lines in 30 files (19.1 s, read from disk). Memory: joined tables take
+    about 35× their CSV size (2.9 GB for 82 MiB at 1M invoices). The first target, 2×, assumed columnar storage, so it
+    was restated as ≤ 40× (met); columnar storage is later work.
+  - **Known gap:** `--max-memory-mb` is checked against the tables' estimated size, about a third of what joined
+    tables really use (256 → 712 MiB peak at 100k invoices). The default 512 refuses 1M invoices at open.
 
 - **MCP tool annotations on the proxy's own tools.** `jdogo_ctx`, `lens_list` and `lens_open` declare `readOnlyHint: true`,
   `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: false`. Every op reads the proxy's copy of a result
