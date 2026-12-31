@@ -55,6 +55,18 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
     overall and per customer, totals with where, unpaid invoices, unmatched, duplicates, three-table group by):
     2,200 answers, all `passed`, 0 disagreements. It found two gaps, fixed: a `totals(... where ...)` keeping no rows
     lost its number columns, and arithmetic over a join with no rows did not parse.
+- **`lens`: joins at scale (4.6 step E, performance).** `scripts/benchmark-lens-join.js`, results in
+  `scripts/benchmark-lens-join.md`.
+  - **Joins giving more rows than one query holds (1,000,000) are aggregated part by part** (count, sum, avg, min,
+    max, count distinct, group by), never held all at once; before, they failed with "Dataset exceeds maximum limit".
+    Sums of columns added or subtracted work the same way; other arithmetic over such a join asks to filter first.
+  - **Faster joins and exact sums.** One-column keys are their own map keys, key rows and row numbers are compact,
+    and decimal sums are added as scaled integers. At 1M invoices (1.5M payments) every question is correct and
+    `passed`: three-table balances by region in 23.8 s (was 40.9 s), `unmatched` in 4.1 s (was 10.9 s), and the
+    1:n join in 10.9 s (was an error).
+  - **Against the design's targets:** the time targets hold at 10k, 100k and 1M invoices, for `unmatched` and
+    `duplicates` at 1M rows, and for 3M log lines in 30 files (19.1 s, read from disk). The memory target (peak ≤ 2×
+    input) is not met: joined tables take about 35× their CSV size in memory.
 
 - **MCP tool annotations on the proxy's own tools.** `jdogo_ctx`, `lens_list` and `lens_open` declare `readOnlyHint: true`,
   `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: false`. Every op reads the proxy's copy of a result

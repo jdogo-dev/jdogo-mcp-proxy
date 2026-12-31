@@ -6,7 +6,8 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { Lens, parseLensArgs } = require("../dist/lens");
-const { runJoin, parseFrom, tokens, collapse, columnMap, rewriteColumns, joinedRows, moneyCheck } = require("../dist/lens-join");
+const { runJoin, parseFrom, tokens, collapse, columnMap, rewriteColumns, joinedRows, moneyCheck, joinQuery, ExactSum } = require("../dist/lens-join");
+const { decToText } = require("../dist/decimal");
 const { queryRows } = require("../dist/context");
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-join-")));
@@ -384,7 +385,59 @@ try {
     }
   }
 
-  console.log("✓ lens joins: named tables, inner and left joins, totals per key, unmatched and duplicates, per-key money check, redistribution, fan-out never passed, sources, limits, 200 seeds");
+  // ---------------------------------------------------------------- joins too big for one query: in parts
+  {
+    const lines = ["id,customer_id,amount,status"], pay = ["id,invoice_id,amount,method"], cust = ["id,region"];
+    for (let c = 1; c <= 40; c++) cust.push(`${c},R${c % 5}`);
+    let p = 0;
+    for (let i = 1; i <= 3000; i++) {
+      lines.push(`I${i},${1 + (i % 43)},${((i * 37 % 9000) / 100 + 10).toFixed(2)},${i % 3 ? "open" : "closed"}`);
+      for (let k = 0; k < i % 4; k++) pay.push(`P${++p},I${i},${(((i + k) * 13 % 900) / 100 + 1).toFixed(2)},${k % 2 ? "card" : "wire"}`);
+    }
+    for (let q = 0; q < 30; q++) pay.push(`P${++p},${q % 3 ? `I${9000 + q}` : ""},2.5,card`);
+    write("big/invoices.csv", lines.join("\n") + "\n");
+    write("big/payments.csv", pay.join("\n") + "\n");
+    write("big/customers.csv", cust.join("\n") + "\n");
+    const B = new Lens(parseLensArgs(["--root", path.join(root, "big")]));
+    const ob = B.call("lens_open", { paths: { customers: "customers.csv", invoices: "invoices.csv", payments: "payments.csv" } });
+    const hb = /ctx_[0-9a-f]{16}/.exec(ob.text)[0];
+    const tables = B.multis.get(hb);
+    const lim = (maxBytes) => ({ maxBytes, deadline: Date.now() + 60000, timeoutSeconds: 60 });
+    const qs = [
+      "count from invoices join payments on payments.invoice_id = invoices.id",
+      'sum(payments.amount) from invoices join payments on payments.invoice_id = invoices.id where invoices.status = "open"',
+      "sum(invoices.amount - payments.amount) from invoices left join totals(payments) on payments.invoice_id = invoices.id",
+      "top 10 group by customers.region with sum(invoices.amount - payments.amount) from invoices join customers on customers.id = invoices.customer_id left join totals(payments) on payments.invoice_id = invoices.id",
+      'avg(invoices.amount - payments.amount + 1) from invoices left join totals(payments) on payments.invoice_id = invoices.id where invoices.status = "open"',
+      "top 3 group by payments.method with count from invoices join payments on payments.invoice_id = invoices.id",
+      "count distinct(invoices.customer_id) from invoices join payments on payments.invoice_id = invoices.id",
+      "max(payments.amount - invoices.amount) from invoices join payments on payments.invoice_id = invoices.id",
+    ];
+    for (const q of qs) {
+      const a = JSON.parse(joinQuery({ handle: hb, version: 1, tool: "t" }, tables, { expr: q }, lim(1e9)).text);
+      const r = joinQuery({ handle: hb, version: 1, tool: "t" }, tables, { expr: q }, lim(150000));
+      assert.ok(!r.isError, `${q}: ${r.text}`);
+      const b = JSON.parse(r.text);
+      assert.match(b.streamed, /joined rows aggregated in \d+ parts/, q);
+      assert.ok(!a.streamed, q);
+      assert.deepStrictEqual([b.value, b.groups], [a.value, a.groups], q);
+      assert.strictEqual(b.verified, a.verified, q);
+      assert.strictEqual(!!b.money_check, !!a.money_check, q);
+      assert.ok(!JSON.stringify(b).includes("__sum"), `${q}: derived column told back`);
+    }
+    // in parts, arithmetic other than + and - asks to filter first instead of answering wrong
+    const mul = joinQuery({ handle: hb, version: 1, tool: "t" }, tables, { expr: "sum(invoices.amount * 2) from invoices join payments on payments.invoice_id = invoices.id" }, lim(150000));
+    assert.ok(mul.isError || JSON.parse(mul.text).verified !== "passed");
+    // exact sums: decimals as written, past 2^53, and exponents
+    const es = (xs, signs = []) => { const e = new ExactSum(); xs.forEach((x, i) => e.add(x, signs[i] ?? 1)); return [e.value(), decToText(e.dec()).text]; };
+    assert.deepStrictEqual(es([0.1, 0.2]), [0.3, "0.3"]);
+    assert.deepStrictEqual(es([9007199254740991, 1, 0.01]), ["9007199254740992.01", "9007199254740992.01"]);
+    assert.deepStrictEqual(es([1e-7, 3]), [3.0000001, "3.0000001"]);
+    assert.deepStrictEqual(es([10, 2.5], [1, -1]), [7.5, "7.5"]);
+    assert.deepStrictEqual(es([0.30000000000000004, 0.3], [1, -1]), [4e-17, "0.00000000000000004"]);
+  }
+
+  console.log("✓ lens joins: named tables, inner and left joins, totals per key, unmatched and duplicates, per-key money check, redistribution, fan-out never passed, sources, limits, joins in parts, 200 seeds");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
