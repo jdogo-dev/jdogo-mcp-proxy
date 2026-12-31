@@ -54,7 +54,11 @@ export interface Totals {
   nullKeys: number;
   where?: string;
   /** Each total's source rows, as file:line. */
-  sources: string[][];
+  /** For each total row, the source rows it sums: rows srcRows[srcStart[g]] .. srcRows[srcStart[g + 1] - 1] of the table. */
+  srcRows: Int32Array;
+  srcStart: Int32Array;
+  /** The table the totals were made from (its rows give the file and line). */
+  from: JoinTable;
 }
 
 export interface ColumnRef { table: string; column: string }
@@ -70,8 +74,12 @@ export interface JoinStep {
 export interface JoinClause { from: string; steps: JoinStep[]; text: string }
 
 export interface JoinLimits {
-  /** Bytes the joined rows may take (pairs of row numbers, then the rows the query reads). */
+  /** Bytes a query may use beyond the tables it reads (--max-memory-mb less the open tables). */
   maxBytes: number;
+  /** Working memory charged per row of the tables a query reads (hash maps, totals, checks); WORK_BYTES_PER_ROW. */
+  perRowBytes?: number;
+  /** The tables' bytes and the limit, for the message when a query does not fit. */
+  tablesBytes?: number;
   /** Epoch milliseconds after which the join stops. */
   deadline: number;
   timeoutSeconds: number;
@@ -85,6 +93,24 @@ const KEY_EXAMPLES = 5;
 const CHECK_EVERY = 4096;
 /** The hidden first column of joined rows: unique, ends in _id, so the engine's row references are joined row numbers. */
 export const JOIN_ROW_ID = "_join_row_id";
+
+/**
+ * Working memory a join query takes per row of its tables: the hash join's maps, totals() and the checks. Measured
+ * (V8 heap at the smallest --max-old-space-size that answers) at 100k and 1M invoices with 1.5 payments each: at most
+ * about 200 bytes per row beyond the tables; 300 leaves room. scripts/benchmark-lens-join.md.
+ */
+export const WORK_BYTES_PER_ROW = 300;
+
+const MiB = 1048576;
+
+/** The work memory a query over these tables needs, charged before it runs: what is left, or why it does not fit. */
+function reserve(limits: JoinLimits, tables: JoinTable[], what: string): JoinLimits | { error: string } {
+  const rows = tables.reduce((n, t) => n + t.rows.length, 0);
+  const need = rows * (limits.perRowBytes ?? WORK_BYTES_PER_ROW);
+  if (need <= limits.maxBytes) return { ...limits, maxBytes: limits.maxBytes - need };
+  const total = Math.ceil(((limits.tablesBytes ?? 0) + need) / MiB * 1.1);
+  return { error: `${what} reads ${rows} rows and needs about ${Math.ceil(need / MiB)} MB to work in, beyond the ${Math.ceil((limits.tablesBytes ?? 0) / MiB)} MB the open tables take: more than --max-memory-mb leaves. Raise --max-memory-mb to about ${total}, or open the tables filtered or fewer.` };
+}
 
 // ------------------------------------------------------------------ tokens
 
@@ -427,7 +453,7 @@ export function runJoin(tables: Map<string, JoinTable>, clause: JoinClause, limi
         out[s + 1].push(r);
         outCount++;
         if (outCount * tupleBytes > limits.maxBytes) {
-          throw new JoinStop(`The join of ${leftNames.join(", ")} with ${right.name} gives more than ${Math.floor(limits.maxBytes / tupleBytes)} rows, more than half of --max-memory-mb holds. Filter the tables first (where), join on more keys, or raise --max-memory-mb.`);
+          throw new JoinStop(`The join of ${leftNames.join(", ")} with ${right.name} gives more than ${Math.floor(limits.maxBytes / tupleBytes)} rows, more than --max-memory-mb leaves room for. Filter the tables first (where), join on more keys, or raise --max-memory-mb.`);
         }
       };
       for (let t = 0; t < count; t++) {
@@ -534,7 +560,7 @@ export function runJoin(tables: Map<string, JoinTable>, clause: JoinClause, limi
 export function joinedRows(j: Joined, map: ColumnMap, limits: JoinLimits): Record<string, unknown>[] | { error: string } {
   const first = materialize(j, map, 0);
   if (first && j.count * (estimateOneRowBytes(first) + 64) > limits.maxBytes) {
-    return { error: `The ${j.count} joined rows need more than half of --max-memory-mb. Filter the tables first (where), or raise --max-memory-mb.` };
+    return { error: `The ${j.count} joined rows need more memory than --max-memory-mb leaves. Filter the tables first (where), or raise --max-memory-mb.` };
   }
   const rows: Record<string, unknown>[] = new Array(j.count);
   for (let t = 0; t < j.count; t++) {
@@ -621,7 +647,7 @@ export function joinQuery(
   const fail = (m: string): VirtualToolResult => ({ isError: true, text: `jdogo_query: ${m}` });
   const head = lower(tokens(raw)[0]);
   if (head === "unmatched") return unmatchedStatement(ctx, tables, raw, limits);
-  if (head === "duplicates") return duplicatesStatement(ctx, tables, raw);
+  if (head === "duplicates") return duplicatesStatement(ctx, tables, raw, limits);
   let parsed = parseFrom(raw, tables);
   if (parsed && "error" in parsed) return fail(parsed.error);
   if (!parsed) {
@@ -640,6 +666,10 @@ export function joinQuery(
   const { clause, rest } = parsed;
   if (!rest) return fail(`say what to compute with the from clause, e.g. 'count ${clause.text}' or 'sum(<table>.<column>) ${clause.text}'`);
   const inClause = [clause.from, ...clause.steps.map((s) => s.table)];
+  // the work memory is charged first, so a query that does not fit stops before any of it runs
+  const lim = reserve(limits, inClause.map((n) => tables.get(n)!), "This query");
+  if ("error" in lim) return fail(lim.error);
+  limits = lim;
   // totals(table): that table summed per key before the join
   const eff = new Map(tables);
   for (const st of clause.steps) {
@@ -785,7 +815,11 @@ function sourcesOf(j: Joined, t: number): Record<string, string | null> {
   j.order.forEach((tab, q) => {
     const r = j.picks[q][t];
     if (r < 0) out[tab.name] = null;
-    else if (tab.totals) { const src = tab.totals.sources[r]; out[tab.name] = src.length <= 5 ? src.join(", ") : `${src.slice(0, 5).join(", ")} and ${src.length - 5} more`; }
+    else if (tab.totals) {
+      const tt = tab.totals, a = tt.srcStart[r], b = tt.srcStart[r + 1], n = b - a;
+      const src = Array.from(tt.srcRows.subarray(a, Math.min(b, a + 5)), (i) => sourceOf(tt.from, tt.from.rows[i]));
+      out[tab.name] = n <= 5 ? src.join(", ") : `${src.join(", ")} and ${n - 5} more`;
+    }
     else out[tab.name] = `${String(tab.rows[r][tab.fileColumn])}:${String(tab.rows[r][tab.lineColumn])}`;
   });
   return out;
@@ -1071,7 +1105,9 @@ function unmatchedStatement(ctx: { handle: string; version: number }, tables: Ma
     if ("error" in only) return fail(`${only.error} (the where clause of unmatched is about ${a}'s rows)`);
     try { wm = matchingRows(A.rows, bareWhere(where, a)); } catch (e) { return fail((e as Error).message); }
   }
-  const j = runJoin(tables, p.clause, limits);
+  const lim = reserve(limits, [A, B], "unmatched");
+  if ("error" in lim) return fail(lim.error);
+  const j = runJoin(tables, p.clause, lim);
   if ("error" in j) return { isError: true, text: j.error };
   const left: Record<string, unknown>[] = [];
   for (let t = 0; t < j.count; t++) {
@@ -1105,7 +1141,7 @@ function unmatchedStatement(ctx: { handle: string; version: number }, tables: Ma
 }
 
 /** `duplicates payments on id[, other] [where ...]`: key values that occur more than once, with their rows. */
-function duplicatesStatement(ctx: { handle: string; version: number }, tables: Map<string, JoinTable>, raw: string): VirtualToolResult {
+function duplicatesStatement(ctx: { handle: string; version: number }, tables: Map<string, JoinTable>, raw: string, limits?: JoinLimits): VirtualToolResult {
   const fail = (m: string): VirtualToolResult => ({ isError: true, text: `jdogo_query: ${m}` });
   const tk = tokens(raw);
   const usage = "write it as: duplicates payments on id (or on invoice_id, amount) [where ...]";
@@ -1127,6 +1163,7 @@ function duplicatesStatement(ctx: { handle: string; version: number }, tables: M
   }
   if (!cols.length) return fail(usage);
   if (i < tk.length && lower(tk[i]) !== "where") return fail(usage);
+  if (limits) { const lim = reserve(limits, [t], "duplicates"); if ("error" in lim) return fail(lim.error); }
   const where = i < tk.length ? raw.slice(tk[i].end).trim() : "";
   let wm: Uint8Array | null = null;
   if (where) { try { wm = matchingRows(t.rows, bareWhere(where, t.name)); } catch (e) { return fail((e as Error).message); } }
@@ -1216,7 +1253,9 @@ export function collapse(table: JoinTable, step: JoinStep): JoinTable | { error:
   });
   let rowsColumn = "_rows";
   for (let k = 2; table.columns.includes(rowsColumn); k++) rowsColumn = `_rows_${k}`;
-  const groups = new KeyMap<{ key: unknown[]; sums: ExactSum[]; seen: boolean[]; n: number; src: string[] }>();
+  const groups = new KeyMap<{ key: unknown[]; sums: ExactSum[]; seen: boolean[]; n: number; idx: number }>();
+  const groupOf = new Int32Array(table.rows.length).fill(-1);
+  let ng = 0;
   let inRows = 0, nullKeys = 0;
   for (let i = 0; i < table.rows.length; i++) {
     if (mask && !mask[i]) continue;
@@ -1225,27 +1264,34 @@ export function collapse(table: JoinTable, step: JoinStep): JoinTable | { error:
     const kv = keys.map((c) => r[c]);
     if (kv.some((v) => v === null || v === undefined)) { nullKeys++; continue; }
     let g = groups.get(kv);
-    if (!g) { g = { key: kv, sums: numeric.map(() => new ExactSum()), seen: numeric.map(() => false), n: 0, src: [] }; groups.set(kv, g); }
+    if (!g) { g = { key: kv, sums: numeric.map(() => new ExactSum()), seen: numeric.map(() => false), n: 0, idx: ng++ }; groups.set(kv, g); }
     g.n++;
-    g.src.push(`${String(r[table.fileColumn])}:${String(r[table.lineColumn])}`);
+    groupOf[i] = g.idx;
     for (let q = 0; q < numeric.length; q++) {
       const v = r[numeric[q]];
       if (typeof v === "number" && g.sums[q].add(v)) g.seen[q] = true;
     }
   }
   const rows: Record<string, unknown>[] = [];
-  const sources: string[][] = [];
-  for (const g of groups.values()) {
+  // the source rows of each total, grouped: a counting sort of the row numbers by group
+  const srcStart = new Int32Array(ng + 1);
+  for (let i = 0; i < groupOf.length; i++) if (groupOf[i] >= 0) srcStart[groupOf[i] + 1]++;
+  for (let g = 0; g < ng; g++) srcStart[g + 1] += srcStart[g];
+  const fill = srcStart.slice(0, ng);
+  const srcRows = new Int32Array(srcStart[ng]);
+  for (let i = 0; i < groupOf.length; i++) if (groupOf[i] >= 0) srcRows[fill[groupOf[i]]++] = i;
+  // in the order the keys were first seen, the order srcStart counts them in
+  const byIdx = [...groups.values()].sort((a, b) => a.idx - b.idx);
+  for (const g of byIdx) {
     const row: Record<string, unknown> = {};
     keys.forEach((c, q) => { row[c] = g.key[q]; });
     numeric.forEach((c, q) => { row[c] = g.seen[q] ? g.sums[q].value() : 0; });
     row[rowsColumn] = g.n;
     rows.push(row);
-    sources.push(g.src);
   }
   return {
     ...table, rows, columns: [...keys, ...numeric, rowsColumn],
-    totals: { keys, sums: numeric, rowsColumn, inRows, nullKeys, ...(where ? { where } : {}), sources },
+    totals: { keys, sums: numeric, rowsColumn, inRows, nullKeys, ...(where ? { where } : {}), srcRows, srcStart, from: table },
   };
 }
 

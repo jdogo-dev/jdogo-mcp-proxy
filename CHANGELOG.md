@@ -68,8 +68,12 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
     `duplicates` at 1M rows, and for 3M log lines in 30 files (19.1 s, read from disk). Memory: joined tables take
     about 35× their CSV size (2.9 GB for 82 MiB at 1M invoices). The first target, 2×, assumed columnar storage, so it
     was restated as ≤ 40× (met); columnar storage is later work.
-  - **Known gap:** `--max-memory-mb` is checked against the tables' estimated size, about a third of what joined
-    tables really use (256 → 712 MiB peak at 100k invoices). The default 512 refuses 1M invoices at open.
+  - **`--max-memory-mb` bounds joins.** Opening tables to join needs 1.25 × their estimated size plus 32 MB. Each
+    join query, `unmatched` and `duplicates` is charged about 300 bytes per row of its tables before it runs, and one
+    that does not fit is refused at once with the memory it needs ("Raise --max-memory-mb to about 1652"). Joined
+    rows that do not fit what is left are aggregated part by part. `totals()` keeps its source rows as row numbers.
+    Checked with Node's heap capped at the limit: 100k invoices answer from 192 MB and 1M from 1,536 MB, and below
+    that the questions are refused, never run out of memory.
 
 - **MCP tool annotations on the proxy's own tools.** `jdogo_ctx`, `lens_list` and `lens_open` declare `readOnlyHint: true`,
   `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: false`. Every op reads the proxy's copy of a result

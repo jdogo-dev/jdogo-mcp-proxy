@@ -6,6 +6,10 @@
 //   npm run build
 //   node scripts/benchmark-lens-join.js [--invoices 10000,100000,1000000] [--max-memory-mb 4096] [--logs 3000000]
 //                                       [--duckdb-python <python with duckdb>] [--dir <dir>] [--keep] [--json <out>]
+//                                       [--cap-heap]
+//
+// --cap-heap starts the server with Node's heap capped at --max-memory-mb (--max-old-space-size): a check that the
+// limit holds, where each question must answer or refuse with a message, never run the process out of memory.
 //
 // An answer counts only when it is correct, complete and "passed". Peak memory is the server process's peak resident
 // set (VmHWM in /proc/<pid>/status, Linux only), Node.js itself included (about 40 MiB idle). Each cell runs in a
@@ -18,7 +22,7 @@ const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 
 function parseArgs(argv) {
-  const o = { invoices: [10000, 100000, 1000000], maxMemoryMb: 4096, logs: 3000000, logMemoryMb: 200, duckPy: null, dir: null, keep: false, json: null };
+  const o = { capHeap: false, invoices: [10000, 100000, 1000000], maxMemoryMb: 4096, logs: 3000000, logMemoryMb: 200, duckPy: null, dir: null, keep: false, json: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i], v = argv[i + 1];
     if (a === "--invoices") { o.invoices = v ? v.split(",").filter(Boolean).map(Number) : []; i++; }
@@ -29,6 +33,7 @@ function parseArgs(argv) {
     else if (a === "--dir") { o.dir = path.resolve(v); i++; }
     else if (a === "--json") { o.json = path.resolve(v); i++; }
     else if (a === "--keep") o.keep = true;
+    else if (a === "--cap-heap") o.capHeap = true;
     else throw new Error(`unknown option ${a}`);
   }
   return o;
@@ -161,16 +166,22 @@ function rpcClient(child) {
       if (w) { waiting.delete(m.id); w(m); }
     }
   });
+  // a server that dies (out of memory) answers every pending call with an error instead of leaving it waiting
+  child.on("exit", (code, signal) => {
+    for (const [id, w] of waiting) { waiting.delete(id); w({ id, error: { message: `server exited (code ${code}, signal ${signal})` } }); }
+    child.dead = true;
+  });
   return (method, params) => new Promise((resolve) => {
+    if (child.dead) { resolve({ error: { message: "server exited" } }); return; }
     const id = next++;
     waiting.set(id, resolve);
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
   });
 }
 
-async function server(root, maxMemoryMb, fn) {
+async function server(root, maxMemoryMb, fn, capHeap = false) {
   const cli = path.join(__dirname, "..", "dist", "cli.js");
-  const child = spawn(process.execPath, [cli, "lens", "--root", root, "--max-memory-mb", String(maxMemoryMb), "--query-timeout-seconds", "300"], { stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(process.execPath, [...(capHeap ? [`--max-old-space-size=${maxMemoryMb}`] : []), cli, "lens", "--root", root, "--max-memory-mb", String(maxMemoryMb), "--query-timeout-seconds", "300"], { stdio: ["pipe", "pipe", "inherit"] });
   const call = rpcClient(child);
   await call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "bench", version: "1" } });
   const baseMb = peakRssMb(child.pid);
@@ -184,8 +195,8 @@ async function server(root, maxMemoryMb, fn) {
   const out = await fn(tool);
   out.baseMb = baseMb;
   out.peakMb = peakRssMb(child.pid);
-  child.stdin.end();
-  await new Promise((res) => child.on("exit", res));
+  out.crashed = !!child.dead;
+  if (!child.dead) { child.stdin.end(); await new Promise((res) => child.on("exit", res)); }
   return out;
 }
 
@@ -214,7 +225,7 @@ async function runJoinCell(dir, gen, opts) {
       res.queries.push({ id: q.id, ms: r.ms, correct: ok, complete: p?.complete, verified: p?.verified, error: r.isError ? r.text.slice(0, 300) : undefined });
     }
     return res;
-  });
+  }, opts.capHeap);
 }
 
 async function runLogCell(dir, gen, opts) {
@@ -272,7 +283,8 @@ async function main() {
   const root = opts.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), "lens-join-bench-"));
   const runs = [];
   try {
-    console.log(`Node ${process.version}, ${os.cpus().length} × ${os.cpus()[0].model}, load ${os.loadavg().map((x) => x.toFixed(1)).join(" ")}`);
+    if (opts.capHeap) console.log(`server heap capped at --max-memory-mb ${opts.maxMemoryMb} (--max-old-space-size)`);
+  console.log(`Node ${process.version}, ${os.cpus().length} × ${os.cpus()[0].model}, load ${os.loadavg().map((x) => x.toFixed(1)).join(" ")}`);
     for (const n of opts.invoices) {
       const dir = path.join(root, `join-${n}`);
       const t0 = Date.now();
@@ -286,6 +298,7 @@ async function main() {
       const target = TARGET_S[n];
       const input = gen.bytes / 1048576;
       console.log(`\n${n} invoices, ${gen.customers} customers, ${gen.want.payments} payments, ${input.toFixed(1)} MiB of CSV`);
+      if (lens.crashed) console.log("  SERVER CRASHED (out of memory)");
       console.log(`  open ${s(lens.openMs)} s, peak RSS ${lens.peakMb?.toFixed(0)} MiB (${(lens.peakMb / input).toFixed(1)} × input; Node idle ${lens.baseMb?.toFixed(0)} MiB)${lens.error ? `  ERROR ${lens.error}` : ""}`);
       for (const q of lens.queries) {
         console.log(`  ${q.id.padEnd(36)} ${s(q.ms).padStart(7)} s  ${q.correct ? "correct" : "WRONG"}  ${q.verified}${q.error ? `  ${q.error}` : ""}`);

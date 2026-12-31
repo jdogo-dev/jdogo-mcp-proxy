@@ -294,12 +294,24 @@ try {
     const n = 3000;
     write("big/a.csv", "k,v\n" + Array.from({ length: n }, (_, i) => `x,${i}`).join("\n") + "\n");
     write("big/b.csv", "k,w\n" + Array.from({ length: n }, (_, i) => `x,${i}`).join("\n") + "\n");
-    // 3,000 × 3,000 rows on one key: 9 million pairs, more than 4 MiB of memory holds
-    const S = lens(["--max-memory-mb", "4"]);
+    // reading tables to join needs 1.25 × their rows' estimate plus 32 MB: 4 MiB refuses at open
+    const tiny = open(lens(["--max-memory-mb", "4"]), { a: "big/a.csv", b: "big/b.csv" }).r;
+    assert.ok(tiny.isError && /did not fit/.test(tiny.text), tiny.text);
+    // 3,000 × 3,000 rows on one key: 9 million pairs, more than 40 MiB of memory holds
+    const S = lens(["--max-memory-mb", "40"]);
     const { r, handle: hs } = open(S, { a: "big/a.csv", b: "big/b.csv" });
     assert.ok(!r.isError, r.text);
     const big = S.call("jdogo_ctx", { op: "query", handle: hs, expr: "count from a join b on b.k = a.k" });
-    assert.ok(big.isError && /more than half of --max-memory-mb holds/.test(big.text), big.text);
+    assert.ok(big.isError && /more than --max-memory-mb leaves room for/.test(big.text), big.text);
+    // a query's working memory (300 bytes a row of its tables) is charged before it runs
+    const two = S.multis.get(hs);
+    const short = joinQuery({ handle: hs, version: 1, tool: "t" }, two, { expr: "count from a join b on b.k = a.k" }, { maxBytes: 1_000_000, tablesBytes: 5 * 1048576, deadline: Date.now() + 9e5, timeoutSeconds: 900 });
+    assert.ok(short.isError && /reads 6000 rows and needs about 2 MB to work in, beyond the 5 MB the open tables take/.test(short.text), short.text);
+    assert.match(short.text, /Raise --max-memory-mb to about 8\b/);
+    for (const e of ["unmatched a vs b on b.k = a.k", "duplicates a on k"]) {
+      const x = joinQuery({ handle: hs, version: 1, tool: "t" }, two, { expr: e }, { maxBytes: 100_000, deadline: Date.now() + 9e5, timeoutSeconds: 900 });
+      assert.ok(x.isError && /needs about \d+ MB to work in/.test(x.text), x.text);
+    }
     // a cancel from the client stops the loop
     const C = lens();
     const { handle: hc } = open(C, { a: "big/a.csv", b: "big/b.csv" });
@@ -402,7 +414,7 @@ try {
     const ob = B.call("lens_open", { paths: { customers: "customers.csv", invoices: "invoices.csv", payments: "payments.csv" } });
     const hb = /ctx_[0-9a-f]{16}/.exec(ob.text)[0];
     const tables = B.multis.get(hb);
-    const lim = (maxBytes) => ({ maxBytes, deadline: Date.now() + 60000, timeoutSeconds: 60 });
+    const lim = (maxBytes) => ({ maxBytes, perRowBytes: 0, deadline: Date.now() + 60000, timeoutSeconds: 60 });
     const qs = [
       "count from invoices join payments on payments.invoice_id = invoices.id",
       'sum(payments.amount) from invoices join payments on payments.invoice_id = invoices.id where invoices.status = "open"',

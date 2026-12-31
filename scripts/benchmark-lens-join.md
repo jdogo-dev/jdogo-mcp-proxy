@@ -43,19 +43,34 @@ DuckDB on the same files and questions answered in 0.05–0.19 s per question at
 
 **The memory target was restated on 31 December 2026.** The first target, peak heap ≤ 2× the input, assumed columnar storage. Joined tables are read into memory as one JavaScript object per row (about 1 KiB per row with its file and line), and the hash join's maps add to that. Measured, that comes to 35–39× the input at 1M invoices and 90–97× at 100k, where Node's own 60 MiB counts for more. The target is now ≤ 40× at 1M. Columnar storage for joined tables (typed arrays per column, keys interned) is the way back to 2×. It is later work, not a 4.6 gate.
 
-### `--max-memory-mb` does not yet bound a join
+### `--max-memory-mb` bounds a join (calibrated 31 December 2026)
 
-The flag is checked against the tables' estimated size, and for joined tables the estimate is about a third of what they really use:
+At first the flag was checked only against the tables' estimated size, and joined tables use more than that. Measured at the smallest Node heap that answers (`--max-old-space-size`, found by bisection):
 
-| invoices | `--max-memory-mb` | result | peak RSS |
+| | open | by region | outstanding | 1:n sum | unmatched | duplicates |
+|---|---:|---:|---:|---:|---:|---:|
+| 100k invoices, estimate 75 MB | 110 MB | 144 | 127 | 110 | 110 | 110 |
+| 1M invoices, estimate 755 MB | 860 MB | 1,256 | 1,204 | 843 | 860 | 894 |
+
+The lens now charges what it measured, with room to spare:
+- **Opening tables to join:** 1.25 × their estimate plus 32 MB must fit, which covers the text and the parse.
+- **Each join query, `unmatched` and `duplicates`:** about 300 bytes per row of the tables it reads (hash maps, `totals()`, the checks) is charged before anything runs. A query that does not fit is refused at once with the memory it needs. Joined rows that do not fit what is left are aggregated part by part.
+- **Totals keep their source rows as row numbers,** not as file:line texts. That took the 1M balance query from more than 1.4 GB of heap to less.
+
+The check uses the same benchmark with `--cap-heap`: the server's heap is capped at `--max-memory-mb`. Each question must answer or refuse; going over the cap would crash the server.
+
+| invoices | `--max-memory-mb` (heap capped at it) | result | peak RSS |
 |---|---:|---|---:|
-| 100,000 | 256 | 5/5 correct, passed | 712 MiB |
-| 100,000 | 512 (default) | 5/5 correct, passed | 768 MiB |
-| 1,000,000 | 512 (default) | refused at open: "payments did not fit" | 1,192 MiB |
-| 1,000,000 | 1,024 | 5/5 correct, passed | 3,190 MiB |
-| 1,000,000 | 2,048 | 5/5 correct, passed | 2,913 MiB |
+| 100,000 | 128 | 1/5 answered, 4 refused with "Raise --max-memory-mb to about 165" | 244 MiB |
+| 100,000 | 192 | 5/5 correct, passed | 315 MiB |
+| 100,000 | 256 | 5/5 correct, passed | 343 MiB |
+| 1,000,000 | 512 (default) | refused at open | — |
+| 1,000,000 | 1,024 | 0/5, all refused with the memory needed | 1,083 MiB |
+| 1,000,000 | 1,280 | 1/5 answered (duplicates), 4 refused | 1,285 MiB |
+| 1,000,000 | 1,536 | 5/5 correct, passed; slowest 25.3 s | 1,698 MiB |
+| 1,000,000 | 2,048 | 5/5 correct, passed; slowest 23.5 s | 2,092 MiB |
 
-The refusal works, so a big join with the default setting stops with a clear message instead of running out of memory. But a limit that is set holds only for the table data the lens estimates. Before release: either the estimate is calibrated so that the flag holds, or the docs say what it counts.
+The server never ran out of memory. So the data and the work a join holds stay within `--max-memory-mb`. The process's RSS is a little above the limit: Node itself takes about 60 MB, and it keeps young-generation space and code. Without `--cap-heap`, Node collects garbage lazily and its RSS can grow to the ~35× shown earlier, though what is live stays within the limit. To cap the process as well, start Node with `--max-old-space-size` set near `--max-memory-mb`.
 
 ## What this step changed to get there
 

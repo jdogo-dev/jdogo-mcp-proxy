@@ -147,6 +147,9 @@ export function listFiles(roots: string[]): { path: string; bytes: number }[] {
 const FILES_IN_DESCRIPTION = 40;
 /** Tables one lens_open `paths` may name. */
 const MAX_TABLES = 8;
+/** Reading tables to join peaks at this many times their rows' estimated size, plus OPEN_PEAK_FIXED (measured). */
+const OPEN_PEAK_FACTOR = 1.25;
+const OPEN_PEAK_FIXED = 32 * 1048576;
 
 /** lens only reads files under its roots: read-only, never destructive, the same answer again, nothing outside them. */
 const LENS_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
@@ -229,6 +232,8 @@ export class Lens {
   private readonly unionCards = new Map<string, string>();
   /** Handles over several named tables (4.6 joins): each table's rows, with their file and line. */
   private readonly multis = new Map<string, Map<string, JoinTable>>();
+  /** The memory charged for each tables handle's rows (their estimated size). */
+  private readonly multiBytes = new Map<string, number>();
   constructor(readonly cfg: LensConfig) {
     this.store = new ContextStore({
       maxBytes: cfg.maxMemoryBytes, persistDir: cfg.contextDir, sessionId: cfg.sessionId,
@@ -317,7 +322,7 @@ export class Lens {
     // a streamed handle the store dropped (budget, release) frees its index too
     for (const h of this.streams.keys()) if (!this.store.has(h)) this.streams.delete(h);
     for (const h of this.unions.keys()) if (!this.store.has(h)) { this.unions.delete(h); this.unionCards.delete(h); }
-    for (const h of this.multis.keys()) if (!this.store.has(h)) this.multis.delete(h);
+    for (const h of this.multis.keys()) if (!this.store.has(h)) { this.multis.delete(h); this.multiBytes.delete(h); }
     if (name === "lens_list") {
       const files = listFiles(this.cfg.roots);
       if (!files.length) return { text: "No table files under the allowed folders." };
@@ -367,14 +372,15 @@ export class Lens {
       if (tables) {
         const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.slice("jdogo_".length);
         const entry = this.store.get(handle);
-        if (op === "release") { this.multis.delete(handle); this.unions.delete(handle); return executeVirtualTool(this.store, "jdogo_release", { handle }, "readable"); }
-        if (!entry) { this.multis.delete(handle); return { isError: true, text: `Context handle "${handle}" not found or expired.` }; }
+        if (op === "release") { this.multis.delete(handle); this.multiBytes.delete(handle); this.unions.delete(handle); return executeVirtualTool(this.store, "jdogo_release", { handle }, "readable"); }
+        if (!entry) { this.multis.delete(handle); this.multiBytes.delete(handle); return { isError: true, text: `Context handle "${handle}" not found or expired.` }; }
         if (op === "describe") return { text: JSON.stringify(this.describeTables(handle, tables)) };
         if (op !== "query") {
           return { isError: true, text: `op ${op || "(none)"} is not offered on a handle of several tables: ask with op "query", naming the table ('count from ${[...tables.keys()][0]}') or a join; describe lists the tables and likely keys.` };
         }
+        const tablesBytes = this.multiBytes.get(handle) ?? 0;
         return joinQuery({ handle, version: entry.version, tool: entry.tool }, tables, args, {
-          maxBytes: Math.floor(this.cfg.maxMemoryBytes / 2), deadline: Date.now() + this.timeoutSeconds * 1000,
+          maxBytes: Math.max(0, this.cfg.maxMemoryBytes - tablesBytes), tablesBytes, deadline: Date.now() + this.timeoutSeconds * 1000,
           timeoutSeconds: this.timeoutSeconds, cancelled: this.hooks.cancelled,
         });
       }
@@ -440,7 +446,9 @@ export class Lens {
       }
       if (!u.rows.length) return { isError: true, text: `${name} (${p}) has no rows${u.incomplete ? ` (${u.incomplete})` : ""}.` };
       used += Math.max(u.textBytes, estimateRowBytes(u.rows));
-      if (used > this.cfg.maxMemoryBytes) return { isError: true, text: `The tables need more than --max-memory-mb once parsed (joins read their tables into memory): ${name} did not fit. Raise --max-memory-mb, or open fewer or smaller files.` };
+      // reading takes more than the rows it keeps (the text and the parse): measured at most 1.25 × their estimate
+      // plus a fixed 32 MB (scripts/benchmark-lens-join.md)
+      if (used * OPEN_PEAK_FACTOR + OPEN_PEAK_FIXED > this.cfg.maxMemoryBytes) return { isError: true, text: `The tables need more than --max-memory-mb once parsed (joins read their tables into memory): ${name} did not fit. Raise --max-memory-mb, or open fewer or smaller files.` };
       const incomplete = [...extra, ...(u.incomplete ? [u.incomplete] : [])].join("; ") || undefined;
       tables.set(name, { name, source: p, rows: u.rows, columns: u.columns, fileColumn: u.fileColumn, lineColumn: u.lineColumn, perFile: u.perFile, notes: u.notes, ...(incomplete ? { incomplete } : {}) });
       all.push(...files);
@@ -455,6 +463,7 @@ export class Lens {
     const { entry } = this.store.put(tool, key, summary, summary, undefined, fingerprint, 0, undefined, used, { persist: false, ...(incomplete ? { incomplete } : {}) });
     if (!this.store.get(entry.handle)) return { isError: true, text: `The tables could not be kept open within --max-memory-mb; raise it or open smaller files.` };
     this.multis.set(entry.handle, tables);
+    this.multiBytes.set(entry.handle, used);
     this.unions.set(entry.handle, all);
     const lines = [`JDogo tables handle: ${entry.handle} (v${entry.version}, ${names.length} tables: ${names.join(", ")})`];
     for (const t of tables.values()) {
@@ -617,7 +626,7 @@ export class Lens {
       this.streams.delete(prev.handle);
       this.unions.delete(prev.handle);
       this.unionCards.delete(prev.handle);
-      this.multis.delete(prev.handle);
+      this.multis.delete(prev.handle); this.multiBytes.delete(prev.handle);
     }
   }
 
