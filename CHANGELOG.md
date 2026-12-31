@@ -74,6 +74,18 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
     rows that do not fit what is left are aggregated part by part. `totals()` keeps its source rows as row numbers.
     Checked with Node's heap capped at the limit: 100k invoices answer from 192 MB and 1M from 1,536 MB, and below
     that the questions are refused, never run out of memory.
+- **`lens`: where Gemini's tokens went in round 22's second test set (2027-01-01).**
+  - **A tie at the cut names the places left and 5 more, not up to 200 groups:** `top 20 group by customer_id with
+    count` over 2,000 customers (4 listed twice) named 200 groups tied at 1, about 4,400 tokens for 4 groups. Every
+    group ahead of the tie is still listed, `tied_at_cutoff_count` still counts them all, and a `tie_hint` says how to
+    ask for only the groups ahead (`having > 1`). Before, a tie listed up to 200 tied groups.
+  - **SQL's `having count > 1`** is read as the grammar's `with count ... having > 1`, also without `with`; a
+    different aggregate after `having` is still an error.
+  - **A where comparing two columns is money-checked over joins:** `sum(payments.amount - invoices.amount) ... where
+    payments.amount > invoices.amount` was `not checked`, and models summed each side again to check it; the check
+    now evaluates the comparison over derived columns, as the answer does.
+  - **A bare `count` on a handle of several tables answers each table's rows** instead of an error; a group by with
+    `count distinct` (which the grammar has no form for) says to join `totals(...)` instead.
 - **`lens`: what models checked again after a right answer in round 22's test set (2026-12-31).**
   - **Duplicated join keys say how many of them joined:** `duplicate_keys_left` and `duplicate_keys_right` gain
     `matched`, the duplicated keys that found a row on the other side. Only those can repeat rows; customers listed

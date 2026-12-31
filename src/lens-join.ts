@@ -18,6 +18,7 @@
  */
 import { qualifyVerification, queryRows, type VirtualToolResult } from "./context";
 import { matchingRows } from "./aggregate";
+import { deriveArithmetic } from "./arith";
 import { type Dec, add, cmp, decOfNumber, decToText, div, parseDec, sub, toNumber } from "./decimal";
 import { estimateOneRowBytes } from "./table";
 import { COMPUTE_MAX_ROWS, streamedOp, type StreamedTable } from "./stream";
@@ -655,6 +656,17 @@ export function joinQuery(
     // no from clause: the one table the query names, if it names one
     const used = new Set<string>();
     for (const t of tokens(raw)) if (t.kind === "word" && t.text.includes(".")) { const n = t.text.slice(0, t.text.indexOf(".")); if (tables.has(n)) used.add(n); }
+    // a bare count names no table: every table's rows (round 22: models asked it first, and got an error)
+    if (!used.size && /^count$/i.test(raw.replace(/\s*\(\s*\*?\s*\)\s*$/, ""))) {
+      const value: Record<string, number> = {};
+      for (const [n, t] of tables) value[n] = t.rows.length;
+      const partial = [...tables.values()].filter((t) => t.incomplete).map((t) => `${t.name}: ${t.incomplete}`);
+      return {
+        text: JSON.stringify({ expr: raw, statement: "count per table", value,
+          ...(partial.length ? { complete: false, incomplete: partial.join("; ") } : { complete: true }),
+          verified: partial.length ? "not checked: incomplete" : "passed" }),
+      };
+    }
     if (used.size !== 1) {
       const example = names.length > 1 ? ` from ${names[0]} join ${names[1]} on ${names[1]}.<key> = ${names[0]}.<key>` : ` from ${names[0]}`;
       return fail(used.size
@@ -666,6 +678,13 @@ export function joinQuery(
   }
   const { clause, rest } = parsed;
   if (!rest) return fail(`say what to compute with the from clause, e.g. 'count ${clause.text}' or 'sum(<table>.<column>) ${clause.text}'`);
+  // round 22: models asked for a distinct count per group to guard against repeated rows; the grammar has none
+  if (/\bgroup\s+by\b/i.test(rest) && /\bcount\s*(?:\(\s*distinct\b|\s+distinct\s*\(|_distinct\s*\()/i.test(rest)) {
+    const many = clause.steps.length ? clause.steps[clause.steps.length - 1].table : clause.from;
+    return fail(`a group by counts with count, sum or avg, not count distinct. To count each row of a table once per group ` +
+      `over a join, join the other side as one row per key: 'left join totals(${many}) on ...' (then 'with count' counts the ` +
+      `from table's rows; '${many}._rows = 0' finds rows with none). The answer's join block says whether any table's rows repeat.`);
+  }
   const inClause = [clause.from, ...clause.steps.map((s) => s.table)];
   // the work memory is charged first, so a query that does not fit stops before any of it runs
   const lim = reserve(limits, inClause.map((n) => tables.get(n)!), "This query");
@@ -855,6 +874,20 @@ type Check = { applicable: false; why: string } | { applicable: true; ok: boolea
 
 const LINEAR = /^\s*-?\s*(?:[A-Za-z_]\w*|\d+(?:\.\d+)?)(?:\s*[+-]\s*(?:[A-Za-z_]\w*|\d+(?:\.\d+)?))*\s*$/;
 const NOT_COVERED = "the per-key money check covers sum or avg of columns added or subtracted, optionally grouped by one column, with a where clause";
+/**
+ * The rows a where clause keeps, by the engine's evaluator; a clause that compares two columns (which the grammar has
+ * no form for) is first rewritten over derived columns, as the answer itself was (round 22: `where payments.amount >
+ * invoices.amount` left every overpayment total not checked).
+ */
+function whereMask(rows: Record<string, unknown>[], where: string): Uint8Array {
+  try { return matchingRows(rows, where); } catch (e) {
+    const d = deriveArithmetic(`count where ${where}`, rows);
+    const w = d ? /^count where (.+)$/is.exec(d.expr) : null;
+    if (!d || !w || d.rows.length !== rows.length) throw e;
+    return matchingRows(d.rows, w[1]);
+  }
+}
+
 /** A key as text for the check: its own encoding, not the join's. */
 const checkKey = (vs: unknown[]) => JSON.stringify(vs.map((v) => [typeof v, v]));
 
@@ -919,7 +952,7 @@ export function moneyCheck(j: Joined, map: ColumnMap, expr: string, rowsIn: Reco
     if (t === partStart + part.length || t === 0) {
       partStart = t;
       part = (by || where) ? rowsOf(t, Math.min(j.count, t + PART)) : new Array(Math.min(PART, j.count - t));
-      if (where) { try { mask = matchingRows(part, where); } catch { return { applicable: false, why: NOT_COVERED }; } }
+      if (where) { try { mask = whereMask(part, where); } catch { return { applicable: false, why: NOT_COVERED }; } }
     }
     if (mask && !mask[t - partStart]) continue;
     // every group the rows make, even one whose rows all have a null term (its sum is 0, as the engine gives it)

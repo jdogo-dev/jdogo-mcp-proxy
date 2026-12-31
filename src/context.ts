@@ -15,7 +15,7 @@ import { join } from "path";
 import { encode } from "jdogo";
 import { encodeVerbatim } from "jdogo/prompt";
 import { runCompute, verifyResult, schemaCard } from "jdogo/compute";
-import { GroupAccumulator, computeRows, groupSpec, pickGroups, tieAnswer } from "./aggregate";
+import { GroupAccumulator, computeRows, groupSpec, pickGroups, tieAnswer, tieHint, tiedShown } from "./aggregate";
 import { deriveArithmetic, Derivation } from "./arith";
 import { exactAggregate } from "./exact-aggregate";
 import { listRows, parseListing } from "./listing";
@@ -920,6 +920,17 @@ export function normalizeQueryExpr(raw: string): string {
     s = `${head} with ${agg} where ${wherePart}` + (havingPart ? ` ${havingPart}` : "");
   }
 
+  // SQL's "having <agg> > n" -> the grammar's "with <agg> ... having > n" (round 22: models write the aggregate again)
+  const havingNoWith = new RegExp(`^((?:rank\\s+|(?:top|bottom)(?:\\s+\\d+)?\\s+)?group\\s+by\\s+${COLS})(?:\\s+(where\\s+.+?))?\\s+having\\s+(${AGG})\\s*(<=|>=|!=|=|<|>)`, "i").exec(s);
+  if (havingNoWith && !/\swith\s/i.test(havingNoWith[1])) {
+    const [whole, head, wherePart, agg, op] = havingNoWith;
+    s = `${head} with ${agg}` + (wherePart ? ` ${wherePart}` : "") + ` having ${op}` + s.slice(whole.length);
+  }
+  const havingAgain = new RegExp(`\\swith\\s+(${AGG})(?=\\s|$)(.*?)\\shaving\\s+(${AGG})\\s*(?=<=|>=|!=|=|<|>)`, "i").exec(s);
+  if (havingAgain && (sameAgg(havingAgain[1], havingAgain[3]) || havingAgain[1].replace(/\s+/g, "").toLowerCase() === havingAgain[3].replace(/\s+/g, "").toLowerCase())) {
+    s = s.slice(0, havingAgain.index) + ` with ${havingAgain[1]}${havingAgain[2]} having ` + s.slice(havingAgain.index + havingAgain[0].length);
+  }
+
   // Insert missing "with" in "[rank | top [N] | bottom [N]] group by <col> <agg> ..."
   s = s.replace(
     /\b(group\s+by\s+[A-Za-z_][A-Za-z0-9_.]*)\s+(?!with\b)(count\s+distinct\(|(?:count|sum|avg|min|max|median)\b)/i,
@@ -1077,6 +1088,7 @@ function resolveGroupByTie(
   tied_at_position: number;
   groups: Array<{ group: string; score: number }>;
   truncated: boolean;
+  tie_hint?: string;
 } | null {
   if (!/tie/i.test(errorMsg)) return null;
   const gm = /^(?:(top|bottom)(?:\s+(\d+))?\s+)?group\s+by\s+([A-Za-z_][A-Za-z0-9_.]*)\s+with\s+(count|(?:sum|avg)\s*\([^)]+\))(?:\s+where\s+(.+))?$/i.exec(expr.trim());
@@ -1114,9 +1126,8 @@ function resolveGroupByTie(
   const leaders = scored.filter((x) => (order === "bottom" ? x.score < cutoffScore : x.score > cutoffScore));
   const allTiedAtCutoff = scored.filter((x) => x.score === cutoffScore);
 
-  const MAX_TIED_RETURNED = 200;
-  const truncated = allTiedAtCutoff.length > MAX_TIED_RETURNED;
-  const tiedSlice = allTiedAtCutoff.slice(0, MAX_TIED_RETURNED);
+  const tiedSlice = allTiedAtCutoff.slice(0, tiedShown(limit, leaders.length, allTiedAtCutoff.length));
+  const truncated = allTiedAtCutoff.length > tiedSlice.length;
 
   return {
     leaders,
@@ -1126,6 +1137,7 @@ function resolveGroupByTie(
     tied_at_position: limit,
     groups: [...leaders, ...tiedSlice],
     truncated,
+    ...(truncated ? { tie_hint: tieHint(order, cutoffScore, allTiedAtCutoff.length, tiedSlice.length, leaders.length) } : {}),
   };
 }
 
@@ -1615,7 +1627,7 @@ export function queryRows(
           tied_at_cutoff: tie.tied_at_cutoff,
           tied_at_cutoff_count: tie.tied_at_cutoff_count,
           groups: tie.groups,
-          ...(tie.truncated ? { truncated: true } : {}),
+          ...(tie.truncated ? { truncated: true, tie_hint: tie.tie_hint } : {}),
           total_rows: rows.length,
           verified: "not checked: group-by-tie",
           ...partialFields,

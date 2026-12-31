@@ -222,7 +222,8 @@ try {
     assert.match(err("count from invoices join invoices on invoices.id = invoices.id"), /already in the from clause/);
     assert.match(err("count from invoices right join payments on payments.invoice_id = invoices.id"), /right joins are not supported/);
     assert.match(err("count from invoices join payments on payments.amount > invoices.amount"), /only = joins/);
-    assert.match(err("count"), /name the table, e.g. 'count from invoices'/);
+    assert.match(err("max(amount)"), /name the table, e.g. 'count from invoices'/);
+    assert.deepStrictEqual(ask(L, h, "count(*)").value, { invoices: 2, payments: 3, customers: 3 }, "a bare count: each table's rows");
     assert.match(err("sum(payments.amount) where invoices.id = \"INV-001\""), /say how they join/);
     assert.match(err("count from invoices where payments.id = \"P1\""), /payments is not in the from clause/);
     assert.match(err("from invoices join payments on payments.invoice_id = invoices.id"), /say what to compute/);
@@ -289,6 +290,36 @@ try {
     const j = ask(B, h, "sum(invoices.amount) from invoices join customers on invoices.customer_id = customers.customer_id").join;
     assert.deepStrictEqual(j.duplicate_keys_right, { count: 2, examples: ["K2", "K3"], matched: 1 }, JSON.stringify(j));
     assert.strictEqual(j.output_rows, 3);
+    // a bare count names no table: each table's rows
+    const all = ask(B, h, "count");
+    assert.deepStrictEqual([all.value, all.verified], [{ customers: 5, invoices: 2 }, "passed"], JSON.stringify(all));
+    // a distinct count per group has no form: the error says to join one row per key
+    const cd = ask(B, h, "group by customers.region with count distinct(invoices.invoice_id) from invoices join customers on invoices.customer_id = customers.customer_id");
+    assert.match(cd.error, /not count distinct.*totals\(customers\)/s, cd.error);
+    // a where comparing two columns is recomputed by the per-key money check, and a wrong total is still caught
+    write("r22b/paid.csv", "payment_id,invoice_id,amount\nP1,I1,12\nP2,I1,0.5\nP3,I2,3\n");
+    const C = lens();
+    const { handle: hc } = open(C, { invoices: "r22b/invoices.csv", paid: "r22b/paid.csv" });
+    const over = ask(C, hc, "sum(paid.amount - invoices.amount) from invoices join totals(paid) on paid.invoice_id = invoices.invoice_id where paid.amount > invoices.amount");
+    assert.deepStrictEqual([over.value, over.verified], [2.5, "passed"], JSON.stringify(over));
+    assert.match(over.money_check, /^passed/);
+  }
+
+  // ---------------------------------------------------------------- round 22 test set 2: ties at the cut, SQL's having
+  {
+    const ids = Array.from({ length: 300 }, (_, i) => `C${String(i).padStart(3, "0")}`);
+    write("tie/customers.csv", "customer_id,region\n" + [...ids, "C007", "C123"].map((c) => `${c},EU`).join("\n") + "\n");
+    const T = lens();
+    const r = T.call("lens_open", { path: "tie/customers.csv", query: "top 20 group by customer_id with count" });
+    const o = JSON.parse(r.text.slice(r.text.indexOf("{", r.text.indexOf("Query:")), r.text.lastIndexOf("}") + 1));
+    assert.deepStrictEqual(o.leaders.map((x) => x.group), ["C007", "C123"], "every group ahead of the tie listed");
+    assert.strictEqual(o.tied_at_cutoff_count, 298);
+    assert.strictEqual(o.tied_at_cutoff.length, 23, "the 18 places left, and 5 more; not 200");
+    assert.ok(o.truncated && /having > 1/.test(o.tie_hint), o.tie_hint);
+    for (const q of ["group by customer_id having count > 1", "group by customer_id with count having count > 1", "group by customer_id with count having > 1"]) {
+      const h = T.call("lens_open", { path: "tie/customers.csv", query: q });
+      assert.match(h.text, /"value":\["C007","C123"\]/, `${q}: ${h.text.slice(0, 400)}`);
+    }
   }
 
   // ---------------------------------------------------------------- keys: composite, nulls, types, leading zeroes
@@ -500,7 +531,7 @@ try {
     assert.deepStrictEqual(es([0.30000000000000004, 0.3], [1, -1]), [4e-17, "0.00000000000000004"]);
   }
 
-  console.log("✓ lens joins: named tables, inner and left joins, totals per key, unmatched and duplicates, per-key money check, redistribution, fan-out never passed, sources, limits, joins in parts, round 22 spellings, 200 seeds");
+  console.log("✓ lens joins: named tables, inner and left joins, totals per key, unmatched and duplicates, per-key money check, redistribution, fan-out never passed, sources, limits, joins in parts, round 22 spellings and test sets, 200 seeds");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
