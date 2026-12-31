@@ -4,6 +4,32 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
 
 ## Unreleased
 
+- **`lens`: tables joined in one query (4.6 step B).** `lens_open {paths: {invoices: "erp/invoices.csv", payments: "bank/*.csv"}}`
+  opens two to eight named tables (each a file or a pattern) as one handle, and a query names the join in a `from`
+  clause anywhere in it: `sum(payments.amount) from invoices left join payments on payments.invoice_id = invoices.id where ...`.
+  Inner and left equi-joins, one or more `=` keys (`and`), several joins in a row; columns as `table.column` (a bare name
+  when one table of the clause has it). Without a `from` clause, a query that names one table's columns runs on that table.
+  - **Every join answer has a `join` block:** rows on each side, matched and unmatched on both sides, rows out,
+    duplicate keys on each side with examples, null keys (never matched, as in SQL) and key types that differ
+    (`"007"` is text and never matches `7`; mixed types are reported). Row references name each table's file and line:
+    `{"invoices": "erp/invoices.csv:2", "payments": "bank/payments.csv:3"}` (`null` for a left join's missing side).
+  - **Fan-out is never `passed`:** a sum, average or median over a table whose rows repeat in the join (an invoice
+    matching two payments) is `not checked: fan-out (...)`. Summing the many side (payments) is checked as usual;
+    `count distinct(invoices.id)` counts the invoices. The reconciliation fixture (design §7) answers billed 140,
+    matched payments 50, the orphan payment 7 from its own line, and refuses 240 (an invoice counted twice).
+  - **The join is recounted:** for every key, the rows it gives must equal left × right (inner) or left × max(1, right)
+    (left), counted in a second pass over the inputs; a difference makes the answer `mismatch: join recount`.
+  - **Limits inside the match loop:** the joined rows may use half of `--max-memory-mb`, and `--query-timeout-seconds`
+    and the client's cancel are checked every 4,096 rows, also while one key matches many rows. Tables are read into
+    memory (a table that does not fit is refused with its name). `table.column is missing` means no value there,
+    as for a union's missing columns. Ops other than `query`, `describe` and `release` are refused on these handles.
+  - **`describe` and the card name likely join keys** (same column name, or `customer_id` against `customers.id`, with
+    how many values match). A file changed after opening makes answers refuse, as for patterns.
+  - `lens_open`'s schema grows by 85 tokens (483 to 568). `tests/lens-join.test.js`: the fixture, composite and null keys,
+    leading zeroes, a table over many files, incomplete input, each limit, and 200 random seeds against a nested loop
+    (counts, unmatched rows, exact sums; fan-out never `passed`). The round 19 replay is unchanged (8/8 in 9 calls).
+  - Not yet (step C): `unmatched` and `duplicates` statements, summing per key before joining, per-key money checks.
+
 - **MCP tool annotations on the proxy's own tools.** `jdogo_ctx`, `lens_list` and `lens_open` declare `readOnlyHint: true`,
   `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: false`. Every op reads the proxy's copy of a result
   or files under lens's roots, and `release` only drops that copy, so no source data ever changes. The `jdogo_ctx` the

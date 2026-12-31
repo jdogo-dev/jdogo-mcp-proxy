@@ -9,7 +9,8 @@ import { Worker, isMainThread, parentPort, workerData } from "worker_threads";
 import { getHeapStatistics } from "v8";
 import { compactForModel, toContent } from "./lens-compact";
 import { columnsLine } from "./lens-columns";
-import { ContextStore, REFS_ARG, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
+import { ContextStore, REFS_ARG, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, compactFieldTypes, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
+import { JoinTable, TABLE_NAME, joinQuery, likelyKeys } from "./lens-join";
 import { countTokens } from "./tokens";
 import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, raggedNote, quoteLongNumbers, typedRows } from "./table";
 import { IndexLimitError, STREAMED_OPS, StreamKind, StreamedTable, indexTable, readRows, rowLines, streamedOp } from "./stream";
@@ -144,6 +145,8 @@ export function listFiles(roots: string[]): { path: string; bytes: number }[] {
 
 /** Folders with at most this many table files list them in lens_open's description, so no lens_list call is needed. */
 const FILES_IN_DESCRIPTION = 40;
+/** Tables one lens_open `paths` may name. */
+const MAX_TABLES = 8;
 
 /** lens only reads files under its roots: read-only, never destructive, the same answer again, nothing outside them. */
 const LENS_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
@@ -163,11 +166,13 @@ export const LENS_TOOLS = [
       "A pattern such as logs/*.jsonl opens every matching file as one table, with _file and _line on each row: " +
       "ask about all of them in one query instead of opening each. Group by several columns and by time: " +
       "'top 3 group by service, day(ts) with count' (hour(ts), day(ts), month(ts) in UTC; hour(ts, \"+02:00\") for another offset). " +
+      "Tables to join: `paths` names them, then 'sum(payments.amount) from invoices left join payments on payments.invoice_id = invoices.id'. " +
       "Pass `query` to open and answer in one call: your first call should carry the query (open without one only to explore).",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", description: "A path from lens_list, or a pattern over several files: * (any name), ** (any folders), ? and [abc], e.g. 'app/*.jsonl' or 'exports/**/*.csv'." },
+        paths: { type: "object", additionalProperties: { type: "string" }, description: "Instead of path: tables to join, name to path or pattern, e.g. {\"invoices\": \"erp/invoices.csv\", \"payments\": \"bank/*.csv\"}." },
         handle: { type: "string", description: "Instead of path: a handle (ctx_...) an earlier lens_open returned, to ask another query about the same files without reading them again." },
         query: { type: "string", description: 'Optional: a jdogo_ctx query answered right after opening, e.g. \'sum(amount) where status = "paid"\' or \'top 3 group by region with count\'. The answer (exact, checked) follows the handle card; the handle stays open for more jdogo_ctx calls. ' + QUERY_GRAMMAR },
       },
@@ -222,6 +227,8 @@ export class Lens {
   private readonly unions = new Map<string, UnionFile[]>();
   /** The card of each union read from disk, shown again when the same unchanged files are opened again. */
   private readonly unionCards = new Map<string, string>();
+  /** Handles over several named tables (4.6 joins): each table's rows, with their file and line. */
+  private readonly multis = new Map<string, Map<string, JoinTable>>();
   constructor(readonly cfg: LensConfig) {
     this.store = new ContextStore({
       maxBytes: cfg.maxMemoryBytes, persistDir: cfg.contextDir, sessionId: cfg.sessionId,
@@ -310,6 +317,7 @@ export class Lens {
     // a streamed handle the store dropped (budget, release) frees its index too
     for (const h of this.streams.keys()) if (!this.store.has(h)) this.streams.delete(h);
     for (const h of this.unions.keys()) if (!this.store.has(h)) { this.unions.delete(h); this.unionCards.delete(h); }
+    for (const h of this.multis.keys()) if (!this.store.has(h)) this.multis.delete(h);
     if (name === "lens_list") {
       const files = listFiles(this.cfg.roots);
       if (!files.length) return { text: "No table files under the allowed folders." };
@@ -321,9 +329,11 @@ export class Lens {
       return this.call("jdogo_ctx", query ? { op: "query", handle: args.handle.trim(), expr: query } : { op: "describe", handle: args.handle.trim() });
     }
     if (name === "lens_open") {
+      const tablesArg = args.paths !== undefined && args.paths !== null && !(typeof args.path === "string" && args.path.trim());
       const path = String(args.path ?? "");
       // a file whose name holds pattern characters (order[1].csv) opens as that file: the name wins over the pattern
-      const opened = isPattern(path) && "error" in resolveInRoots(this.cfg.roots, path) ? this.openUnion(path) : this.open(path);
+      const opened = tablesArg ? this.openTables(args.paths)
+        : isPattern(path) && "error" in resolveInRoots(this.cfg.roots, path) ? this.openUnion(path) : this.open(path);
       const query = typeof args.query === "string" ? args.query.trim() : "";
       const handle = /ctx_[0-9a-f]{16}/.exec(opened.text)?.[0];
       if (opened.isError || !query || !handle) return opened;
@@ -353,6 +363,21 @@ export class Lens {
           }
         }
       }
+      const tables = this.multis.get(handle);
+      if (tables) {
+        const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.slice("jdogo_".length);
+        const entry = this.store.get(handle);
+        if (op === "release") { this.multis.delete(handle); this.unions.delete(handle); return executeVirtualTool(this.store, "jdogo_release", { handle }, "readable"); }
+        if (!entry) { this.multis.delete(handle); return { isError: true, text: `Context handle "${handle}" not found or expired.` }; }
+        if (op === "describe") return { text: JSON.stringify(this.describeTables(handle, tables)) };
+        if (op !== "query") {
+          return { isError: true, text: `op ${op || "(none)"} is not offered on a handle of several tables: ask with op "query", naming the table ('count from ${[...tables.keys()][0]}') or a join; describe lists the tables and likely keys.` };
+        }
+        return joinQuery({ handle, version: entry.version, tool: entry.tool }, tables, args, {
+          maxBytes: Math.floor(this.cfg.maxMemoryBytes / 2), deadline: Date.now() + this.timeoutSeconds * 1000,
+          timeoutSeconds: this.timeoutSeconds, cancelled: this.hooks.cancelled,
+        });
+      }
       const t = this.streams.get(handle);
       if (t) {
         const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.slice("jdogo_".length);
@@ -370,6 +395,93 @@ export class Lens {
       return executeVirtualTool(this.store, name, args, "readable");
     }
     return { isError: true, text: `Unknown tool: ${name}` };
+  }
+
+  /**
+   * 4.6: two or more named tables (each a file or a pattern) as one handle, read into memory, joined by the queries.
+   * Each table keeps its rows' file and line, and every table's files are checked for changes before each answer.
+   */
+  private openTables(paths: unknown): { text: string; isError?: boolean } {
+    if (!paths || typeof paths !== "object" || Array.isArray(paths)) {
+      return { isError: true, text: `paths must be an object of table names and paths, e.g. {"invoices": "erp/invoices.csv", "payments": "bank/payments.csv"}.` };
+    }
+    const entries = Object.entries(paths as Record<string, unknown>);
+    if (entries.length < 2) return { isError: true, text: `paths names ${entries.length} table${entries.length === 1 ? "" : "s"}: give two or more to join, or open one file with path.` };
+    if (entries.length > MAX_TABLES) return { isError: true, text: `paths names ${entries.length} tables, more than ${MAX_TABLES}: join fewer at a time.` };
+    for (const [n, p] of entries) {
+      if (!TABLE_NAME.test(n)) return { isError: true, text: `Table name ${JSON.stringify(n)} is not usable in queries: use letters, digits and _, starting with a letter or _.` };
+      if (typeof p !== "string" || !p.trim()) return { isError: true, text: `paths.${n} must be a path or a pattern.` };
+    }
+    const max = this.cfg.maxFiles ?? DEFAULT_MAX_FILES;
+    const tables = new Map<string, JoinTable>();
+    const all: UnionFile[] = [];
+    let used = 0;
+    for (const [name, raw] of entries) {
+      const p = (raw as string).trim();
+      let files: UnionFile[];
+      const extra: string[] = [];
+      if (isPattern(p) && "error" in resolveInRoots(this.cfg.roots, p)) {
+        const found = expandPattern(this.cfg.roots, p, Math.max(1, max - all.length), LENS_EXTENSIONS, (q) => resolveInRoots(this.cfg.roots, q), this.cfg.discovery);
+        if ("error" in found) return { isError: true, text: `${name}: ${found.error}` };
+        files = found.files;
+        extra.push(...found.incomplete);
+      } else {
+        const r = resolveInRoots(this.cfg.roots, p);
+        if ("error" in r) return { isError: true, text: `${name}: ${r.error}` };
+        const st = statSync(r.path);
+        const shown = relative(this.cfg.roots.find((root) => !relative(root, r.path).startsWith("..")) ?? "", r.path).split(sep).join("/");
+        files = [{ real: r.path, shown, size: st.size, mtimeMs: st.mtimeMs }];
+      }
+      const big = files.find((f) => f.size > this.cfg.maxFileBytes);
+      if (big) return { isError: true, text: `${name}: ${big.shown} is ${big.size} bytes, above the limit of ${this.cfg.maxFileBytes} (--max-file-mb).` };
+      const u = readUnion(files, this.cfg.maxMemoryBytes - used, estimateRowBytes, () => (this.hooks.cancelled?.() ? `Cancelled by the client while reading ${name}; nothing was opened.` : undefined));
+      if ("error" in u) {
+        return { isError: true, text: u.stopped ? u.error : `The tables need more than --max-memory-mb once parsed (joins read their tables into memory): ${name} did not fit. Raise --max-memory-mb, or open fewer or smaller files.` };
+      }
+      if (!u.rows.length) return { isError: true, text: `${name} (${p}) has no rows${u.incomplete ? ` (${u.incomplete})` : ""}.` };
+      used += Math.max(u.textBytes, estimateRowBytes(u.rows));
+      if (used > this.cfg.maxMemoryBytes) return { isError: true, text: `The tables need more than --max-memory-mb once parsed (joins read their tables into memory): ${name} did not fit. Raise --max-memory-mb, or open fewer or smaller files.` };
+      const incomplete = [...extra, ...(u.incomplete ? [u.incomplete] : [])].join("; ") || undefined;
+      tables.set(name, { name, source: p, rows: u.rows, columns: u.columns, fileColumn: u.fileColumn, lineColumn: u.lineColumn, perFile: u.perFile, notes: u.notes, ...(incomplete ? { incomplete } : {}) });
+      all.push(...files);
+    }
+    const names = [...tables.keys()];
+    const key = createHash("sha256").update(entries.map(([n]) => `${n}\0${tables.get(n)!.perFile.map((f) => f.shown).join("\0")}`).join("\n")).digest("hex").slice(0, 16);
+    const tool = `lens_open tables ${names.join(", ")}`;
+    const fingerprint = all.map((f) => `${f.real}\0${f.size}\0${f.mtimeMs}`).join("\n");
+    const summary = [...tables.values()].map((t) => ({ table: t.name, source: t.source, rows: t.rows.length, columns: t.columns.length }));
+    const incomplete = [...tables.values()].filter((t) => t.incomplete).map((t) => `${t.name}: ${t.incomplete}`).join("; ") || undefined;
+    this.dropPrevious(tool, key, false);
+    const { entry } = this.store.put(tool, key, summary, summary, undefined, fingerprint, 0, undefined, used, { persist: false, ...(incomplete ? { incomplete } : {}) });
+    if (!this.store.get(entry.handle)) return { isError: true, text: `The tables could not be kept open within --max-memory-mb; raise it or open smaller files.` };
+    this.multis.set(entry.handle, tables);
+    this.unions.set(entry.handle, all);
+    const lines = [`JDogo tables handle: ${entry.handle} (v${entry.version}, ${names.length} tables: ${names.join(", ")})`];
+    for (const t of tables.values()) {
+      const files = t.perFile.length === 1 ? t.perFile[0].shown : `${t.perFile.length} files matching ${t.source}`;
+      lines.push(`${t.name}: ${files}, ${t.rows.length} rows. Schema: ${compactFieldTypes(t.rows.slice(0, 200))}`);
+      if (t.incomplete) lines.push(`  Incomplete: ${t.incomplete}. Answers say so instead of "passed".`);
+      if (t.notes.length) lines.push(`  Note: ${t.notes.join("; ")}.`);
+    }
+    const keys = likelyKeys([...tables.values()], 4);
+    if (keys.length) lines.push(`Likely join keys: ${keys.map((k) => `${k.left} = ${k.right} (${k.matching})`).join("; ")}.`);
+    const k = keys[0];
+    const example = k ? `count from ${k.left.split(".")[0]} join ${k.right.split(".")[0]} on ${k.right} = ${k.left}` : `count from ${names[0]} join ${names[1]} on ${names[1]}.<key> = ${names[0]}.<key>`;
+    lines.push(`Ask with a query naming the join, e.g. '${example}' (left join keeps unmatched rows; columns as table.column). Answers count unmatched rows, duplicate and null keys.`);
+    return { text: lines.join("\n") };
+  }
+
+  private describeTables(handle: string, tables: Map<string, JoinTable>): Record<string, unknown> {
+    return {
+      protocol: "jcp/1.0", handle, kind: "tables",
+      tables: [...tables.values()].map((t) => ({
+        name: t.name, source: t.source, rows: t.rows.length, files: t.perFile, columns: t.columns,
+        schema: compactFieldTypes(t.rows.slice(0, 200)), ...(t.incomplete ? { incomplete: t.incomplete } : {}),
+      })),
+      likely_keys: likelyKeys([...tables.values()]),
+      capabilities: ["query", "describe", "release"],
+      query: "count | sum(t.col) | top N group by t.col with ... then from a [left] join b on b.key = a.key [and ...], then where ...",
+    };
   }
 
   /** 4.5A: every file matching a pattern, read into one in-memory handle with each row's file and line. */
@@ -504,6 +616,7 @@ export class Lens {
       this.streams.delete(prev.handle);
       this.unions.delete(prev.handle);
       this.unionCards.delete(prev.handle);
+      this.multis.delete(prev.handle);
     }
   }
 
