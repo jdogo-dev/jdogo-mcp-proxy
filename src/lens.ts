@@ -17,6 +17,8 @@ import { EXACT_DIGITS, estimateRowBytes, longNote, parseDelimited, raggedNote, q
 import { IndexLimitError, STREAMED_OPS, StreamKind, StreamedTable, indexTable, readRows, rowLines, streamedOp } from "./stream";
 import { encodeVerbatim } from "jdogo/prompt";
 import { DEFAULT_MAX_FILES, UnionFile, changedFiles, expandPattern, filesLines, isPattern, readUnion, streamedUnion } from "./lens-union";
+import { readColumns } from "./lens-read";
+import type { ColumnTable } from "./lens-table";
 
 export { parseDelimited, significantDigits, quoteLongNumbers, typedRows, estimateRowBytes } from "./table";
 
@@ -156,7 +158,10 @@ export function listFiles(roots: string[]): { path: string; bytes: number }[] {
 const FILES_IN_DESCRIPTION = 40;
 /** Tables one lens_open `paths` may name. */
 const MAX_TABLES = 8;
-/** Reading tables to join peaks at this many times their rows' estimated size, plus OPEN_PEAK_FIXED (measured). */
+/**
+ * Reading tables to join peaks at this many times what their columns hold, plus OPEN_PEAK_FIXED: the row index
+ * (12 bytes a row) and one part of rows are held beside the columns while a file is read (4.7, measured).
+ */
 const OPEN_PEAK_FACTOR = 1.25;
 const OPEN_PEAK_FIXED = 32 * 1048576;
 
@@ -472,24 +477,25 @@ export class Lens {
       }
       const big = files.find((f) => f.size > this.cfg.maxFileBytes);
       if (big) return { isError: true, text: `${name}: ${big.shown} is ${big.size} bytes, above the limit of ${this.cfg.maxFileBytes} (--max-file-mb).` };
-      const u = readUnion(files, this.cfg.maxMemoryBytes - used, estimateRowBytes, () => (this.hooks.cancelled?.() ? `Cancelled by the client while reading ${name}; nothing was opened.` : undefined));
+      const u = readColumns(name, files, {
+        budgetBytes: this.cfg.maxMemoryBytes - used, readBytes: this.readBytes,
+        stop: () => (this.hooks.cancelled?.() ? `Cancelled by the client while reading ${name}; nothing was opened.` : undefined),
+      });
       if ("error" in u) {
         return { isError: true, text: u.stopped ? u.error : `The tables need more than --max-memory-mb once parsed (joins read their tables into memory): ${name} did not fit. Raise --max-memory-mb, or open fewer or smaller files.` };
       }
-      if (!u.rows.length) return { isError: true, text: `${name} (${p}) has no rows${u.incomplete ? ` (${u.incomplete})` : ""}.` };
-      used += Math.max(u.textBytes, estimateRowBytes(u.rows));
-      // reading takes more than the rows it keeps (the text and the parse): measured at most 1.25 × their estimate
-      // plus a fixed 32 MB (scripts/benchmark-lens-join.md)
+      if (!u.table.length) return { isError: true, text: `${name} (${p}) has no rows${u.incomplete ? ` (${u.incomplete})` : ""}.` };
+      used += u.bytes;
       if (used * OPEN_PEAK_FACTOR + OPEN_PEAK_FIXED > this.cfg.maxMemoryBytes) return { isError: true, text: `The tables need more than --max-memory-mb once parsed (joins read their tables into memory): ${name} did not fit. Raise --max-memory-mb, or open fewer or smaller files.` };
       const incomplete = [...extra, ...(u.incomplete ? [u.incomplete] : [])].join("; ") || undefined;
-      tables.set(name, { name, source: p, rows: u.rows, columns: u.columns, fileColumn: u.fileColumn, lineColumn: u.lineColumn, perFile: u.perFile, notes: u.notes, ...(incomplete ? { incomplete } : {}) });
+      tables.set(name, { name, source: p, data: u.table, columns: u.columns, fileColumn: u.fileColumn, lineColumn: u.lineColumn, perFile: u.perFile, notes: u.notes, ...(incomplete ? { incomplete } : {}) });
       all.push(...files);
     }
     const names = [...tables.keys()];
     const key = createHash("sha256").update(entries.map(([n]) => `${n}\0${tables.get(n)!.perFile.map((f) => f.shown).join("\0")}`).join("\n")).digest("hex").slice(0, 16);
     const tool = `lens_open tables ${names.join(", ")}`;
     const fingerprint = all.map((f) => `${f.real}\0${f.size}\0${f.mtimeMs}`).join("\n");
-    const summary = [...tables.values()].map((t) => ({ table: t.name, source: t.source, rows: t.rows.length, columns: t.columns.length }));
+    const summary = [...tables.values()].map((t) => ({ table: t.name, source: t.source, rows: t.data.length, columns: t.columns.length }));
     const incomplete = [...tables.values()].filter((t) => t.incomplete).map((t) => `${t.name}: ${t.incomplete}`).join("; ") || undefined;
     this.dropPrevious(tool, key, false);
     const { entry } = this.store.put(tool, key, summary, summary, undefined, fingerprint, 0, undefined, used, { persist: false, ...(incomplete ? { incomplete } : {}) });
@@ -500,10 +506,10 @@ export class Lens {
     const lines = [`JDogo tables handle: ${entry.handle} (v${entry.version}, ${names.length} tables: ${names.join(", ")})`];
     for (const t of tables.values()) {
       const files = t.perFile.length === 1 ? t.perFile[0].shown : `${t.perFile.length} files matching ${t.source}`;
-      lines.push(`${t.name}: ${files}, ${t.rows.length} rows. Schema: ${compactFieldTypes(t.rows.slice(0, 200))}`);
+      lines.push(`${t.name}: ${files}, ${t.data.length} rows. Schema: ${compactFieldTypes(t.data.rows(0, 200))}`);
       if (t.incomplete) lines.push(`  Incomplete: ${t.incomplete}. Answers say so instead of "passed".`);
       if (t.notes.length) lines.push(`  Note: ${t.notes.join("; ")}.`);
-      const dates = dateRanges(t.rows);
+      const dates = dateRangesOf(t.data);
       if (dates) lines.push(`  Dates: ${dates}.`);
     }
     const keys = likelyKeys([...tables.values()], 4);
@@ -519,8 +525,8 @@ export class Lens {
     return {
       protocol: "jcp/1.0", handle, kind: "tables",
       tables: [...tables.values()].map((t) => ({
-        name: t.name, source: t.source, rows: t.rows.length, files: t.perFile, columns: t.columns,
-        schema: compactFieldTypes(t.rows.slice(0, 200)), ...(t.incomplete ? { incomplete: t.incomplete } : {}),
+        name: t.name, source: t.source, rows: t.data.length, files: t.perFile, columns: t.columns,
+        schema: compactFieldTypes(t.data.rows(0, 200)), ...(t.incomplete ? { incomplete: t.incomplete } : {}),
       })),
       likely_keys: likelyKeys([...tables.values()]),
       capabilities: ["query", "describe", "release"],
@@ -967,6 +973,24 @@ if (!isMainThread && workerData && (workerData as { jdogoLens?: boolean }).jdogo
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 /** "issued 2026-01-01..2026-12-31, paid_at ..." for the columns whose every value is an ISO date or time; "" when none. */
+/** dateRanges over a column table, a column at a time: the same text as over its rows. */
+export function dateRangesOf(t: ColumnTable): string {
+  const out: string[] = [];
+  for (const c of t.allColumns) {
+    if (c.startsWith("_")) continue;
+    const read = t.column(c);
+    let lo: string | undefined, hi = "", ok = true;
+    for (let r = 0; r < t.length && ok; r++) {
+      const v = read(r);
+      if (v === null || v === undefined || v === "") continue;
+      if (typeof v !== "string" || !ISO_DATE.test(v)) { ok = false; break; }
+      if (lo === undefined) { lo = hi = v; } else { if (v < lo) lo = v; if (v > hi) hi = v; }
+    }
+    if (ok && lo !== undefined) out.push(`${c} ${lo}..${hi}`);
+  }
+  return out.join(", ");
+}
+
 export function dateRanges(rows: Record<string, unknown>[]): string {
   const cols = new Map<string, { lo: string; hi: string } | null>();
   for (const r of rows) {

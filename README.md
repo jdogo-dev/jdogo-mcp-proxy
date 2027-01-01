@@ -347,9 +347,17 @@ Every join answer has a `join` block: rows on each side, matched and unmatched b
 of them joined), null keys (never matched, as in SQL) and key types that differ (`"007"` never matches `7`). The join
 is recounted key by key. A sum over a table whose rows repeat in the join (an invoice matched by two payments) is
 `not checked: fan-out`, never `passed`, and says to join `totals(...)` instead; other money over a join is `passed`
-only after a per-key check recomputes it from the source rows as exact decimals. Joins too big to hold are aggregated
-part by part (three-table balances over 1M invoices and 1.5M payments in about 24 s), and `--max-memory-mb` refuses a
-join that would not fit, with the memory it needs. In CI, 2,200 answers over 200 random seeds agree with DuckDB.
+only after a per-key check recomputes it from the source rows as exact decimals. `--max-memory-mb` refuses a join
+that would not fit, with the memory it needs. In CI, 2,200 answers over 200 random seeds agree with DuckDB.
+
+**Big tables (since 4.7.0).** Tables opened with `paths` are held by column (numbers in typed arrays, repeated text as
+dictionary codes, mostly distinct text as UTF-8), about 44 bytes a row instead of 190, and join keys are hashed from
+those columns instead of kept as strings. A join of more than 65,536 rows is aggregated 65,536 rows at a time, reading
+only the columns the query names; its answer says `"streamed": "the N joined rows aggregated in K parts"` and gives
+the same values, checks and `row_refs` as over whole rows. 1M invoices with 1.5M payments answer the reconciliation
+questions with `--max-memory-mb 512`, and 5M invoices with 7.5M payments (419 MiB of CSV) with `--max-memory-mb 1024`
+(4.6 needed 1,536 for 1M). Tables that do not fit the columns within `--max-memory-mb` are refused at open:
+joins are not read from disk. Timings: [scripts/benchmark-lens-join.md](scripts/benchmark-lens-join.md).
 
 The lens server keeps reading requests while a call runs: it answers `ping` at once, and a client's
 `notifications/cancelled` stops the running call at its next run of rows or file (with no answer, as MCP asks) or

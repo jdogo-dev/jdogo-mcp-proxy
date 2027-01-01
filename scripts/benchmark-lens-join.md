@@ -1,4 +1,4 @@
-# Data Lens joins at scale: results (4.6 step E)
+# Data Lens joins at scale: results (4.6 step E, 4.7)
 
 `scripts/benchmark-lens-join.js` generates customers, invoices and payments from a fixed seed. The payments have 0 to 3 per invoice, 1% orphans (a fifth of them without an invoice) and about 0.2% repeated payment IDs. The script works out the exact answers in cents while writing, opens the three tables with the real `jdogo-mcp-proxy lens` server over stdio, and asks five reconciliation questions through `jdogo_ctx`. A second cell writes 3,000,000 request log lines over 30 JSONL files and asks for error counts per hour bucket. An answer counts only when it is correct, `complete: true` and `verified: "passed"`. Each cell runs in a fresh process. Peak memory is the process's peak resident set (`VmHWM`), Node.js itself included (about 59 MiB idle). DuckDB 2.0.1 answers the same join questions over the same files as a yardstick only.
 
@@ -16,7 +16,41 @@ Questions:
 4. **unmatched payments.**
 5. **duplicate payment IDs.**
 
-## Results, 31 December 2026
+## 4.7: tables by column, joins part by part, keys hashed from the columns (2 January 2027)
+
+4.6 (0015fcc) and 4.7 (`feat/lens-columns`) on the same 1M-invoice files, run one after the other, twice, with
+`--max-memory-mb 12000`. The machine was busy with other work (load average 2.4–5.6), so compare the two within a run,
+not with the table further down.
+
+| 1M invoices, 1.5M payments | open | 1 by region | 2 outstanding | 3 paid open | 4 unmatched | 5 duplicates | peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4.6, run 1 (load 2.4) | 14.24 s | 30.52 s | 24.92 s | 14.56 s | 5.97 s | 2.86 s | 2,858 MiB |
+| 4.7, run 1 (load 3.9) | 10.35 s | 15.03 s | 14.24 s | 14.29 s | 4.91 s | 2.44 s | 536 MiB |
+| 4.6, run 2 (load 5.3) | 11.99 s | 36.84 s | 28.44 s | 17.77 s | 6.45 s | 3.15 s | 2,826 MiB |
+| 4.7, run 2 (load 5.6) | 10.64 s | 13.59 s | 9.32 s | 8.87 s | 3.75 s | 1.87 s | 516 MiB |
+
+All answers were correct, complete and passed in every run.
+
+With the server's heap capped at `--max-memory-mb` (`--cap-heap`):
+
+| invoices (payments, CSV) | `--max-memory-mb` | 4.6 | 4.7 | 4.7 peak RSS |
+|---|---:|---|---|---:|
+| 1,000,000 (1,511,371; 82.1 MiB) | 512 | refused at open | 5/5 correct, passed | 467 MiB |
+| 1,000,000 | 1,024 | 0/5, refused with the memory needed | 5/5 correct, passed | — |
+| 5,000,000 (7,547,105; 419.4 MiB) | 1,024 | — (step 2 of 4.7: 0/5, refused) | 5/5 correct, passed | 1,356 MiB |
+
+- At 5M, question by question with the heap capped at 1 GB, at load about 3 and 7–9: duplicates 8–11 s, unmatched
+  19–29 s, paid on open invoices 37–56 s, outstanding total 56–86 s, by region 58–100 s. The open took 61 s. The
+  design's ≤ 60 s per question was met by all five at load about 3 (the slowest, by region, at 58 s) and not at load
+  7–9; no run on a quiet machine was possible.
+- The 30-file log case, which 4.7 does not change, took 51.08 s in this session's run at load 5.6–7.3 against 19.11 s
+  below at load 3: an idea of how much the load slows everything here.
+- Per-query work memory is now charged at 32 bytes per row of the tables a query reads, calibrated on the process's
+  peak RSS over the open tables (at most 25 at 5M; the key indexes are typed arrays outside V8's heap).
+- Tables that do not fit the column store within `--max-memory-mb` are still refused at open: 4.7 does not read joined
+  tables from disk.
+
+## Results, 31 December 2026 (4.6)
 
 Node v22.24.0, 8 × Intel Core i7-6820HQ @ 2.70 GHz, load average about 3.
 
@@ -54,7 +88,7 @@ At first the flag was checked only against the tables' estimated size, and joine
 
 The lens now charges what it measured, with room to spare:
 - **Opening tables to join:** 1.25 × their estimate plus 32 MB must fit, which covers the text and the parse.
-- **Each join query, `unmatched` and `duplicates`:** about 300 bytes per row of the tables it reads (hash maps, `totals()`, the checks) is charged before anything runs. A query that does not fit is refused at once with the memory it needs. Joined rows that do not fit what is left are aggregated part by part.
+- **Each join query, `unmatched` and `duplicates`:** 32 bytes per row of the tables it reads (key indexes, `totals()`, the checks) is charged before anything runs (300 until 4.7; measured as peak RSS over the open tables, at most 25 at 5M invoices, see `WORK_BYTES_PER_ROW`). A query that does not fit is refused at once with the memory it needs. Joined rows that do not fit what is left are aggregated part by part.
 - **Totals keep their source rows as row numbers,** not as file:line texts. That took the 1M balance query from more than 1.4 GB of heap to less.
 
 The check uses the same benchmark with `--cap-heap`: the server's heap is capped at `--max-memory-mb`. Each question must answer or refuse; going over the cap would crash the server.
