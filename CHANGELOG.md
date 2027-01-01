@@ -2,7 +2,7 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
-## Unreleased
+## 4.6.0 - 2027-01-01
 
 - **`lens`: tables joined in one query (4.6 step B).** `lens_open {paths: {invoices: "erp/invoices.csv", payments: "bank/*.csv"}}`
   opens two to eight named tables (each a file or a pattern) as one handle, and a query names the join in a `from`

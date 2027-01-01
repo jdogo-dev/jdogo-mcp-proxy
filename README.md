@@ -330,7 +330,7 @@ by service, _file`, `top 5 where status >= 500 group by service, day(ts)`), seve
 `order by` at the end (by the value it changes nothing, `asc` turns `top` into `bottom`; any other `order by` is
 dropped and the answer says so in `ignored`).
 
-**Tables joined in one query (unreleased, 4.6).** `paths` opens two to eight named tables, each a file or a
+**Tables joined in one query (since 4.6.0).** `paths` opens two to eight named tables, each a file or a
 pattern, as one handle: `lens_open {paths: {"invoices": "erp/invoices/*.csv", "payments": "bank/payments.jsonl"}}`.
 A query names the join in a `from` clause: `sum(payments.amount) from invoices left join payments on
 payments.invoice_id = invoices.id where ...` (inner and left equi-joins, one or more `=` keys, several joins in a row,
@@ -402,7 +402,7 @@ the model (7 of 24 first attempts in this test); counting those attempts the Cod
 `required = true` fixes (above). Evidence:
 [rounds 14, 17 and 18](https://github.com/jdogo-dev/jdogo/tree/main/scripts/bench/jdogo_4_0_live/results/rounds).
 
-Joins and reconciliation (round 22, unreleased 4.6 build): customers, invoices in 12 monthly files and payments, with
+Joins and reconciliation (round 22, 4.6.0 build): customers, invoices in 12 monthly files and payments, with
 planted orphans, duplicate customers and fan-out traps, 8 questions, 3 repeats, answers from DuckDB, on a test set no
 run had seen:
 
