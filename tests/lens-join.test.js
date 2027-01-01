@@ -6,7 +6,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { Lens, parseLensArgs } = require("../dist/lens");
-const { runJoin, parseFrom, tokens, collapse, columnMap, rewriteColumns, joinedRows, moneyCheck, joinQuery, ExactSum } = require("../dist/lens-join");
+const { runJoin, parseFrom, tokens, collapse, columnMap, rewriteColumns, joinedRows, moneyCheck, joinQuery, ExactSum, ExactSums } = require("../dist/lens-join");
 const { decToText } = require("../dist/decimal");
 const { queryRows } = require("../dist/context");
 const { ColumnTable } = require("../dist/lens-table");
@@ -554,6 +554,29 @@ try {
     assert.deepStrictEqual(es([1e-7, 3]), [3.0000001, "3.0000001"]);
     assert.deepStrictEqual(es([10, 2.5], [1, -1]), [7.5, "7.5"]);
     assert.deepStrictEqual(es([0.30000000000000004, 0.3], [1, -1]), [4e-17, "0.00000000000000004"]);
+    // 4.7: many groups' sums in arrays (ExactSums), and one sum added to another (addSum), as ExactSum gives them
+    let seed = 11;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const pick = () => {
+      const r = rnd();
+      return r < 0.5 ? Math.round(rnd() * 1e7) / 100 : r < 0.6 ? -Math.round(rnd() * 1e9) : r < 0.7 ? 9007199254740991 - Math.floor(rnd() * 3)
+        : r < 0.8 ? rnd() * 1e-9 : r < 0.85 ? 1.5e21 * rnd() : r < 0.9 ? 0.1 + rnd() : r < 0.95 ? -0 : Math.round(rnd() * 1e12) / 1e6;
+    };
+    for (let round = 0; round < 40; round++) {
+      const G = 1 + Math.floor(rnd() * 30), acc = new ExactSums(G), ref = Array.from({ length: G }, () => new ExactSum());
+      for (let k = 0; k < 400; k++) { const g = Math.floor(rnd() * G), x = pick(), sg = rnd() < 0.3 ? -1 : 1; assert.strictEqual(acc.add(g, x, sg), ref[g].add(x, sg)); }
+      for (let g = 0; g < G; g++) {
+        assert.deepStrictEqual(acc.value(g), ref[g].value(), `ExactSums group ${g}`);
+        const t1 = new ExactSum(), t2 = new ExactSum();
+        t1.add(0.05); t2.add(0.05);
+        acc.addTo(t1, g, -1);
+        t2.addDec(ref[g].dec(), -1);
+        assert.deepStrictEqual(t1.value(), t2.value(), `addTo group ${g}`);
+        const t3 = new ExactSum(); t3.add(1.25); t3.addSum(ref[g], 1);
+        const t4 = new ExactSum(); t4.add(1.25); t4.addDec(ref[g].dec(), 1);
+        assert.deepStrictEqual(t3.value(), t4.value(), `addSum group ${g}`);
+      }
+    }
   }
 
   console.log("✓ lens joins: named tables, inner and left joins, totals per key, unmatched and duplicates, per-key money check, redistribution, fan-out never passed, sources, limits, joins in parts, round 22 spellings and test sets, 200 seeds");

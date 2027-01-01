@@ -22,7 +22,7 @@ import { deriveArithmetic } from "./arith";
 import { type Dec, add, cmp, decOfNumber, decToText, div, parseDec, sub, toNumber } from "./decimal";
 import { estimateOneRowBytes } from "./table";
 import { COMPUTE_MAX_ROWS, streamedOp, type StreamedTable } from "./stream";
-import { ColumnTable, parts } from "./lens-table";
+import { ColumnTable, ColumnTableBuilder, parts } from "./lens-table";
 
 export interface JoinTable {
   /** The name queries use: a key of lens_open's `paths`. */
@@ -564,8 +564,8 @@ export function runJoin(tables: Map<string, JoinTable>, clause: JoinClause, limi
 }
 
 /** The joined rows with their flat column names (JOIN_ROW_ID first), or an error when they would not fit. */
-export function joinedRows(j: Joined, map: ColumnMap, limits: JoinLimits): Record<string, unknown>[] | { error: string } {
-  const first = materialize(j, map, 0);
+export function joinedRows(j: Joined, map: ColumnMap, limits: JoinLimits, only?: Set<string>): Record<string, unknown>[] | { error: string } {
+  const first = materialize(j, map, 0, only);
   if (first && j.count * (estimateOneRowBytes(first) + 64) > limits.maxBytes) {
     return { error: `The ${j.count} joined rows need more memory than --max-memory-mb leaves. Filter the tables first (where), or raise --max-memory-mb.` };
   }
@@ -575,19 +575,20 @@ export function joinedRows(j: Joined, map: ColumnMap, limits: JoinLimits): Recor
       if (limits.cancelled?.()) return { error: "Cancelled by the client while building the joined rows." };
       if (Date.now() > limits.deadline) return { error: `Stopped after ${limits.timeoutSeconds} s (--query-timeout-seconds) while building the joined rows. Filter first or raise --query-timeout-seconds.` };
     }
-    rows[t] = materialize(j, map, t)!;
+    rows[t] = materialize(j, map, t, only)!;
   }
   return rows;
 }
 
-function materialize(j: Joined, map: ColumnMap, t: number): Record<string, unknown> | null {
+/** Joined row t; with `only`, just those flat columns (and the row id). */
+function materialize(j: Joined, map: ColumnMap, t: number, only?: Set<string>): Record<string, unknown> | null {
   if (t >= j.count) return null;
   const row: Record<string, unknown> = { [JOIN_ROW_ID]: t };
   j.order.forEach((tab, q) => {
     const r = j.picks[q][t];
     // no row (a left join's unmatched side): its columns are null, as a union's missing columns are
     const zero = r < 0 && tab.totals ? new Set([...tab.totals.sums, tab.totals.rowsColumn]) : undefined;
-    for (const [c, f] of map.flat.get(tab.name)!) row[f] = r >= 0 ? (tab.data.get(r, c) ?? null) : zero?.has(c) ? 0 : null;
+    for (const [c, f] of map.flat.get(tab.name)!) { if (!only || only.has(f)) row[f] = r >= 0 ? (tab.data.get(r, c) ?? null) : zero?.has(c) ? 0 : null; }
   });
   return row;
 }
@@ -722,13 +723,23 @@ export function joinQuery(
     if ("error" in s) return fail(s.error);
     ({ rowsOf, inner } = s);
   } else {
-    const rows = joinedRows(joined, map, limits);
-    if ("error" in rows) return { isError: true, text: rows.error };
+    // 4.7: an aggregate reads only the columns it names, so only those are built (about a third of the memory and
+    // time of whole rows); anything else, and any error, runs over whole rows as before
+    const named = namedColumns(rw.expr, map);
+    const run = (only?: Set<string>) => {
+      const rows = joinedRows(joined, map, limits, only);
+      if ("error" in rows) return rows;
+      // no joined rows: the engine finds columns in rows, so arithmetic inside an aggregate cannot be read; the answer
+      // over no rows does not depend on it (sum 0, no groups), so the argument becomes a plain column
+      const expr = rows.length ? rw.expr : rw.expr.replace(/\b(sum|avg|min|max|median)\s*\(([^()]*[-+*/][^()]*)\)/gi, "$1(__no_rows)");
+      return { rows, inner: queryRows({ ...ctx, ...(incomplete ? { incomplete } : {}) }, rows, { ...args, expr }) };
+    };
+    let r = named ? run(named) : run();
+    if (named && !("error" in r) && r.inner.isError) r = run();
+    if ("error" in r) return { isError: true, text: r.error };
+    const rows = r.rows;
     rowsOf = (from, to) => rows.slice(from, to);
-    // no joined rows: the engine finds columns in rows, so arithmetic inside an aggregate cannot be read; the answer
-    // over no rows does not depend on it (sum 0, no groups), so the argument becomes a plain column
-    const expr = rows.length ? rw.expr : rw.expr.replace(/\b(sum|avg|min|max|median)\s*\(([^()]*[-+*/][^()]*)\)/gi, "$1(__no_rows)");
-    inner = queryRows({ ...ctx, ...(incomplete ? { incomplete } : {}) }, rows, { ...args, expr });
+    inner = r.inner;
   }
   if (inner.isError) return { ...inner, text: renameText(inner.text, map).replace(rw.expr, rest) };
   let out: Record<string, unknown>;
@@ -834,6 +845,15 @@ function streamedJoin(
 
 const tellBackText = (s: string, map: ColumnMap) => renameText(s, map);
 
+/** An aggregate's flat columns (count, sum, avg, min, max, median, group by); null for anything else (a listing). */
+function namedColumns(expr: string, map: ColumnMap): Set<string> | null {
+  const head = lower(tokens(expr).find((t) => t.kind === "word"));
+  if (!/^(count|sum|avg|min|max|median|top|bottom|group|rank)$/.test(head) && !/\bgroup\s+by\b/i.test(expr)) return null;
+  const out = new Set<string>([JOIN_ROW_ID]);
+  for (const t of tokens(expr)) if (t.kind === "word" && map.shown.has(t.text)) out.add(t.text);
+  return out;
+}
+
 function sourcesOf(j: Joined, t: number): Record<string, string | null> {
   const out: Record<string, string | null> = {};
   j.order.forEach((tab, q) => {
@@ -926,25 +946,33 @@ export function moneyCheck(j: Joined, map: ColumnMap, expr: string, rowsIn: Reco
     else return { applicable: false, why: NOT_COVERED };
   }
   // totals recounted from the source rows, apart from collapse()
-  const recounted = new Map<string, KeyMap<{ sums: Map<string, ExactSum>; n: number; dec?: Map<string, Dec> }>>();
+  const recounted = new Map<string, { index: KeyMap<number>; n: number[]; sums: Map<string, ExactSums> }>();
   for (const tab of j.order) {
     if (!tab.totals) continue;
     const src = raw.get(tab.name)!;
     let wm: Uint8Array | null = null;
     if (tab.totals.where) { try { wm = tableMask(src.data, bareWhere(tab.totals.where, tab.name)); } catch { return { applicable: false, why: NOT_COVERED }; } }
-    const m = new KeyMap<{ sums: Map<string, ExactSum>; n: number; dec?: Map<string, Dec> }>();
+    const index = new KeyMap<number>(), n: number[] = [];
     const sums = tab.totals.sums, keys = tab.totals.keys;
-    const keyRead = keys.map((c) => src.data.column(c)), sumRead = sums.map((c) => src.data.column(c));
+    const keyRead = keys.map((c) => src.data.column(c));
+    // each source row's key number, then the sums a column at a time
+    const gOf = new Int32Array(src.data.length).fill(-1);
     for (let i = 0; i < src.data.length; i++) {
       if (wm && !wm[i]) continue;
       const kv = keyRead.map((f) => f(i));
       if (kv.some((v) => v === null || v === undefined)) continue;
-      let g = m.get(kv);
-      if (!g) { g = { sums: new Map(sums.map((c) => [c, new ExactSum()])), n: 0 }; m.set(kv, g); }
-      g.n++;
-      sums.forEach((c, q) => { const v = sumRead[q](i); if (typeof v === "number") g!.sums.get(c)!.add(v); });
+      let g = index.get(kv);
+      if (g === undefined) { g = n.length; n.push(0); index.set(kv, g); }
+      n[g]++;
+      gOf[i] = g;
     }
-    recounted.set(tab.name, m);
+    const accs = new Map<string, ExactSums>();
+    for (const c of sums) {
+      const read = src.data.column(c), acc = new ExactSums(n.length);
+      for (let i = 0; i < gOf.length; i++) { if (gOf[i] < 0) continue; const v = read(i); if (typeof v === "number") acc.add(gOf[i], v); }
+      accs.set(c, acc);
+    }
+    recounted.set(tab.name, { index, n, sums: accs });
   }
   const pos = new Map(j.order.map((t, q) => [t.name, q]));
   const zero = decOfNumber(0)!;
@@ -960,6 +988,8 @@ export function moneyCheck(j: Joined, map: ColumnMap, expr: string, rowsIn: Reco
     return { term, shown, tname, col, q, tab, total };
   });
   const vals: (number | Dec | null)[] = new Array(plan.length);
+  // a recounted total: added from its group's exact sum (no fraction per row)
+  const accOf: (ExactSums | null)[] = new Array(plan.length).fill(null), gOfTerm = new Int32Array(plan.length);
   // the joined rows (for the where and the group) in parts, so a join too big for memory is checked too
   const PART = 10_000;
   let part: Record<string, unknown>[] = [], partStart = 0, mask: Uint8Array | null = null;
@@ -977,20 +1007,17 @@ export function moneyCheck(j: Joined, map: ColumnMap, expr: string, rowsIn: Reco
     let skip = false;
     for (let k = 0; k < plan.length && !skip; k++) {
       const pl = plan[k];
+      accOf[k] = null;
       if (pl.lit) { vals[k] = pl.lit; continue; }
       const r = j.picks[pl.q!][t];
       const tab = pl.tab!;
       if (pl.total) {
         if (r < 0) { vals[k] = 0; continue; }
-        const g = recounted.get(pl.tname!)!.get(tab.totals!.keys.map((c) => tab.data.get(r, c)));
-        if (!g) return { applicable: true, ok: false, detail: `${pl.tname} has a total for a key with no rows`, rows: counted };
-        if (pl.col === tab.totals!.rowsColumn) vals[k] = g.n;
-        else {
-          g.dec ??= new Map();
-          let d = g.dec.get(pl.col!);
-          if (!d) { d = g.sums.get(pl.col!)!.dec(); g.dec.set(pl.col!, d); }
-          vals[k] = d;
-        }
+        const rc = recounted.get(pl.tname!)!;
+        const g = rc.index.get(tab.totals!.keys.map((c) => tab.data.get(r, c)));
+        if (g === undefined) return { applicable: true, ok: false, detail: `${pl.tname} has a total for a key with no rows`, rows: counted };
+        if (pl.col === tab.totals!.rowsColumn) vals[k] = rc.n[g];
+        else { accOf[k] = rc.sums.get(pl.col!)!; gOfTerm[k] = g; }
       } else {
         const x = r < 0 ? null : tab.data.get(r, pl.col!);
         if (x === null || x === undefined) skip = true;
@@ -1000,7 +1027,9 @@ export function moneyCheck(j: Joined, map: ColumnMap, expr: string, rowsIn: Reco
     }
     if (skip) continue;
     for (let k = 0; k < plan.length; k++) {
-      const v = vals[k]!, sign = plan[k].term.sign;
+      const sign = plan[k].term.sign;
+      if (accOf[k]) { accOf[k]!.addTo(g.sum, gOfTerm[k], sign); continue; }
+      const v = vals[k]!;
       if (typeof v === "number") g.sum.add(v, sign); else g.sum.addDec(v, sign);
     }
     g.n++;
@@ -1060,7 +1089,8 @@ export class ExactSum {
     }
     this.big = this.big! * 10n ** BigInt(k);
   }
-  private addInt(i: number, s: number, sign: number): void {
+  /** Adds sign × i / 10^s (i a safe integer). */
+  addInt(i: number, s: number, sign: number): void {
     this.rescale(s);
     const m = 10 ** (this.scale - s);
     if (this.big === null) {
@@ -1085,6 +1115,16 @@ export class ExactSum {
     this.rest = this.rest ? add(this.rest, sd) : sd;
     return true;
   }
+  /** Adds sign × another sum, exactly: as scaled integers while both are, else as fractions. */
+  addSum(o: ExactSum, sign = 1): void {
+    if (o.big === null && o.rest === null) { this.addInt(o.small, o.scale, sign); return; }
+    if (o.rest) this.addDec(o.rest, sign);
+    if (o.big !== null) {
+      this.rescale(o.scale);
+      if (this.big === null) this.big = BigInt(this.small);
+      this.big = this.big + BigInt(sign) * o.big * 10n ** BigInt(this.scale - o.scale);
+    } else this.addInt(o.small, o.scale, sign);
+  }
   addDec(d: Dec, sign = 1): void {
     const sd = sign === 1 ? d : { n: -d.n, d: d.d };
     this.rest = this.rest ? add(this.rest, sd) : sd;
@@ -1092,13 +1132,8 @@ export class ExactSum {
   /** The sum as a row holds it: a number when one holds it exactly, else its decimal text (asValue). */
   value(): number | string {
     if (this.big === null && this.rest === null) {
-      if (this.scale === 0) return this.small;
-      const neg = this.small < 0;
-      let digits = String(Math.abs(this.small)).padStart(this.scale + 1, "0");
-      digits = `${digits.slice(0, -this.scale)}.${digits.slice(-this.scale)}`.replace(/\.?0+$/, "");
-      const text = (neg && digits !== "0" ? "-" : "") + digits;
-      const n = Number(text);
-      if (String(n) === text) return n;
+      const n = scaledNumber(this.small, this.scale);
+      if (n !== undefined) return n;
     }
     return asValue(this.dec());
   }
@@ -1106,6 +1141,85 @@ export class ExactSum {
     const n = this.big ?? BigInt(this.small);
     const d = parseDec(`${n}e-${this.scale}`)!;
     return this.rest ? add(d, this.rest) : d;
+  }
+}
+
+/** small / 10^scale as a number when the number writes it exactly, else undefined. */
+function scaledNumber(small: number, scale: number): number | undefined {
+  if (scale === 0) return small;
+  const neg = small < 0;
+  let digits = String(Math.abs(small)).padStart(scale + 1, "0");
+  digits = `${digits.slice(0, -scale)}.${digits.slice(-scale)}`.replace(/\.?0+$/, "");
+  const text = (neg && digits !== "0" ? "-" : "") + digits;
+  const n = Number(text);
+  return String(n) === text ? n : undefined;
+}
+
+/**
+ * Exact sums for many groups at once, as ExactSum gives them: each group a scaled integer in a double while it is a
+ * safe integer at one scale, and an ExactSum of its own from the first value that does not fit that (a BigInt, an
+ * exponent, a scale past 255). No object per group for ordinary amounts.
+ */
+export class ExactSums {
+  private small: Float64Array;
+  private scale: Uint8Array;
+  private over = new Map<number, ExactSum>();
+  private isOver: Uint8Array;
+  constructor(n: number) { this.small = new Float64Array(n); this.scale = new Uint8Array(n); this.isOver = new Uint8Array(n); }
+
+  private escalate(g: number): ExactSum {
+    const e = new ExactSum();
+    e.addInt(this.small[g], this.scale[g], 1);
+    this.over.set(g, e);
+    this.isOver[g] = 1;
+    return e;
+  }
+
+  /** Adds sign × x to group g; false when x is not a finite number. */
+  add(g: number, x: number, sign = 1): boolean {
+    if (this.isOver[g]) return this.over.get(g)!.add(x, sign);
+    let i: number, s: number;
+    if (Number.isSafeInteger(x)) { i = x; s = 0; }
+    else {
+      if (!Number.isFinite(x)) return false;
+      const t = String(x);
+      const dot = t.indexOf(".");
+      if (dot < 0 || t.indexOf("e") >= 0) return this.escalate(g).add(x, sign);
+      i = Number(t.slice(0, dot) + t.slice(dot + 1));
+      s = t.length - dot - 1;
+      if (!Number.isSafeInteger(i) || s > 255) return this.escalate(g).add(x, sign);
+    }
+    const cur = this.scale[g];
+    let v = this.small[g];
+    if (s > cur) {
+      const k = 10 ** (s - cur);
+      const w = v * k;
+      if (!Number.isSafeInteger(w) || Math.abs(v) > Number.MAX_SAFE_INTEGER / k) return this.escalate(g).add(x, sign);
+      v = w;
+      this.scale[g] = s;
+      this.small[g] = v;
+    }
+    const m = 10 ** (this.scale[g] - s);
+    const im = i * m, nv = v + sign * im;
+    if (!Number.isSafeInteger(nv) || !Number.isSafeInteger(im)) return this.escalate(g).add(x, sign);
+    this.small[g] = nv;
+    return true;
+  }
+
+  /** Group g's sum as a row holds it (ExactSum.value). */
+  value(g: number): number | string {
+    if (this.isOver[g]) return this.over.get(g)!.value();
+    const n = scaledNumber(this.small[g], this.scale[g]);
+    if (n !== undefined) return n;
+    const e = new ExactSum();
+    e.addInt(this.small[g], this.scale[g], 1);
+    return e.value();
+  }
+
+  /** Adds sign × group g's sum to an ExactSum. */
+  addTo(target: ExactSum, g: number, sign = 1): void {
+    if (this.isOver[g]) target.addSum(this.over.get(g)!, sign);
+    else target.addInt(this.small[g], this.scale[g], sign);
   }
 }
 
@@ -1319,45 +1433,63 @@ export function collapse(table: JoinTable, step: JoinStep): JoinTable | { error:
   });
   let rowsColumn = "_rows";
   for (let k = 2; table.columns.includes(rowsColumn); k++) rowsColumn = `_rows_${k}`;
-  const groups = new KeyMap<{ key: unknown[]; sums: ExactSum[]; seen: boolean[]; n: number; idx: number }>();
-  const groupOf = new Int32Array(table.data.length).fill(-1);
-  let ng = 0;
-  let inRows = 0, nullKeys = 0;
-  const cKeys = keys.map((c) => table.data.column(c)), cNums = numeric.map((c) => table.data.column(c));
-  for (let i = 0; i < table.data.length; i++) {
+  // each row's group: a key's number in the order keys are first seen (one key column: the value is its own key)
+  const n = table.data.length;
+  const groupOf = new Int32Array(n).fill(-1);
+  const keyVals = keys.map((c) => table.data.values(c));
+  const firstRow: number[] = [];
+  const prim = new Map<unknown, number>(), other = new KeyMap<number>();
+  let ng = 0, inRows = 0, nullKeys = 0;
+  for (let i = 0; i < n; i++) {
     if (mask && !mask[i]) continue;
     inRows++;
-    const kv = cKeys.map((f) => f(i));
-    if (kv.some((v) => v === null || v === undefined)) { nullKeys++; continue; }
-    let g = groups.get(kv);
-    if (!g) { g = { key: kv, sums: numeric.map(() => new ExactSum()), seen: numeric.map(() => false), n: 0, idx: ng++ }; groups.set(kv, g); }
-    g.n++;
-    groupOf[i] = g.idx;
-    for (let q = 0; q < numeric.length; q++) {
-      const v = cNums[q](i);
-      if (typeof v === "number" && g.sums[q].add(v)) g.seen[q] = true;
+    let g: number | undefined;
+    if (keyVals.length === 1) {
+      const v = keyVals[0][i];
+      if (v === null || v === undefined) { nullKeys++; continue; }
+      if (isPrim(v)) { g = prim.get(v); if (g === undefined) { g = ng++; prim.set(v, g); firstRow.push(i); } }
+      else { g = other.get([v]); if (g === undefined) { g = ng++; other.set([v], g); firstRow.push(i); } }
+    } else {
+      const kv = keyVals.map((a) => a[i]);
+      if (kv.some((v) => v === null || v === undefined)) { nullKeys++; continue; }
+      g = other.get(kv);
+      if (g === undefined) { g = ng++; other.set(kv, g); firstRow.push(i); }
     }
+    groupOf[i] = g;
   }
-  const rows: Record<string, unknown>[] = [];
+  // the sums, exactly, a column at a time
+  const count = new Float64Array(ng);
+  for (let i = 0; i < n; i++) if (groupOf[i] >= 0) count[groupOf[i]]++;
+  const sums = numeric.map((c) => {
+    const read = table.data.column(c), acc = new ExactSums(ng), seen = new Uint8Array(ng);
+    for (let i = 0; i < n; i++) {
+      const g = groupOf[i];
+      if (g < 0) continue;
+      const v = read(i);
+      if (typeof v === "number" && acc.add(g, v)) seen[g] = 1;
+    }
+    return { acc, seen };
+  });
   // the source rows of each total, grouped: a counting sort of the row numbers by group
   const srcStart = new Int32Array(ng + 1);
-  for (let i = 0; i < groupOf.length; i++) if (groupOf[i] >= 0) srcStart[groupOf[i] + 1]++;
+  for (let i = 0; i < n; i++) if (groupOf[i] >= 0) srcStart[groupOf[i] + 1]++;
   for (let g = 0; g < ng; g++) srcStart[g + 1] += srcStart[g];
   const fill = srcStart.slice(0, ng);
   const srcRows = new Int32Array(srcStart[ng]);
-  for (let i = 0; i < groupOf.length; i++) if (groupOf[i] >= 0) srcRows[fill[groupOf[i]]++] = i;
-  // in the order the keys were first seen, the order srcStart counts them in
-  const byIdx = [...groups.values()].sort((a, b) => a.idx - b.idx);
-  for (const g of byIdx) {
-    const row: Record<string, unknown> = {};
-    keys.forEach((c, q) => { row[c] = g.key[q]; });
-    numeric.forEach((c, q) => { row[c] = g.seen[q] ? g.sums[q].value() : 0; });
-    row[rowsColumn] = g.n;
-    rows.push(row);
+  for (let i = 0; i < n; i++) if (groupOf[i] >= 0) srcRows[fill[groupOf[i]]++] = i;
+  // one row per key, in the order the keys were first seen
+  const columns = [...keys, ...numeric, rowsColumn];
+  const b = new ColumnTableBuilder({ columns, fileColumn: table.fileColumn, lineColumn: table.lineColumn, provenance: false });
+  const row: Record<string, unknown> = {};
+  for (let g = 0; g < ng; g++) {
+    const r = firstRow[g];
+    keys.forEach((c, q) => { row[c] = keyVals[q][r]; });
+    numeric.forEach((c, q) => { row[c] = sums[q].seen[g] ? sums[q].acc.value(g) : 0; });
+    row[rowsColumn] = count[g];
+    b.addRow(row);
   }
   return {
-    ...table, data: ColumnTable.fromRows(rows, { columns: [...keys, ...numeric, rowsColumn], fileColumn: table.fileColumn, lineColumn: table.lineColumn, provenance: false }),
-    columns: [...keys, ...numeric, rowsColumn],
+    ...table, data: b.finish(), columns,
     totals: { keys, sums: numeric, rowsColumn, inRows, nullKeys, ...(where ? { where } : {}), srcRows, srcStart, from: table },
   };
 }
