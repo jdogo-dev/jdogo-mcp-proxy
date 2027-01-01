@@ -17,7 +17,7 @@ const DICT_MIN = 4096;
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const wellFormed = (s: string) => !LONE_SURROGATE.test(s);
 
-type Kind = "empty" | "num" | "dict" | "text" | "plain";
+export type Kind = "empty" | "num" | "dict" | "text" | "plain";
 
 /** One column, grown one value at a time. It starts as numbers and becomes text codes or a plain array when it must. */
 class Column {
@@ -164,6 +164,11 @@ class Column {
     }
   }
 
+  /** The column's storage, read-only, for hashing and comparing keys without decoding them (lens-keys.ts). */
+  view(): ColumnView {
+    return { kind: this.kind, n: this.n, num: this.num, nulls: this.nulls, codes: this.codes, words: this.words, buf: this.buf, ends: this.ends, plain: this.plain, get: (r) => this.get(r) };
+  }
+
   /** Drops spare capacity and the building map once every value is in. */
   finish(): void {
     if (this.num && this.num.length > this.n) { this.num = this.num.slice(0, this.n); if (this.nulls) this.nulls = this.nulls.slice(0, this.n); }
@@ -191,6 +196,22 @@ class Column {
     return 0;
   }
 }
+
+/** A column's storage as lens-keys.ts reads it: text as UTF-8 bytes ends[r-1]..ends[r], dictionary codes, numbers. */
+export interface ColumnView {
+  kind: Kind;
+  n: number;
+  num: Float64Array | null;
+  nulls: Uint8Array | null;
+  codes: Uint32Array | null;
+  words: string[];
+  buf: Buffer | null;
+  ends: Uint32Array | null;
+  plain: unknown[] | null;
+  get(r: number): unknown;
+}
+
+export { NULL_CODE };
 
 export interface ColumnTableInfo {
   /** The data columns, in order (the file and line columns are not among them). */
@@ -330,6 +351,12 @@ export class ColumnTable {
     const out: Record<string, unknown>[] = new Array(Math.max(0, end - from));
     for (let r = from; r < end; r++) out[r - from] = this.row(r);
     return out;
+  }
+
+  /** One data column's storage (lens-keys.ts); null for the file and line columns or a column the table lacks. */
+  view(col: string): ColumnView | null {
+    const i = this.index.get(col);
+    return i === undefined ? null : this.cols[i].view();
   }
 
   /** What each column is stored as, for tests and the benchmark. */

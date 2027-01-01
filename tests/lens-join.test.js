@@ -409,13 +409,13 @@ try {
     assert.ok(!r.isError, r.text);
     const big = S.call("jdogo_ctx", { op: "query", handle: hs, expr: "count from a join b on b.k = a.k" });
     assert.ok(big.isError && /more than --max-memory-mb leaves room for/.test(big.text), big.text);
-    // a query's working memory (120 bytes a row of its tables since 4.7) is charged before it runs
+    // a query's working memory (32 bytes a row of its tables since 4.7) is charged before it runs
     const two = S.multis.get(hs);
-    const short = joinQuery({ handle: hs, version: 1, tool: "t" }, two, { expr: "count from a join b on b.k = a.k" }, { maxBytes: 500_000, tablesBytes: 5 * 1048576, deadline: Date.now() + 9e5, timeoutSeconds: 900 });
+    const short = joinQuery({ handle: hs, version: 1, tool: "t" }, two, { expr: "count from a join b on b.k = a.k" }, { maxBytes: 100_000, tablesBytes: 5 * 1048576, deadline: Date.now() + 9e5, timeoutSeconds: 900 });
     assert.ok(short.isError && /reads 6000 rows and needs about 1 MB to work in, beyond the 5 MB the open tables take/.test(short.text), short.text);
-    assert.match(short.text, /Raise --max-memory-mb to about 7\b/);
+    assert.match(short.text, /Raise --max-memory-mb to about 6\b/);
     for (const e of ["unmatched a vs b on b.k = a.k", "duplicates a on k"]) {
-      const x = joinQuery({ handle: hs, version: 1, tool: "t" }, two, { expr: e }, { maxBytes: 100_000, deadline: Date.now() + 9e5, timeoutSeconds: 900 });
+      const x = joinQuery({ handle: hs, version: 1, tool: "t" }, two, { expr: e }, { maxBytes: 50_000, deadline: Date.now() + 9e5, timeoutSeconds: 900 });
       assert.ok(x.isError && /needs about \d+ MB to work in/.test(x.text), x.text);
     }
     // a cancel from the client stops the loop

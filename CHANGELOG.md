@@ -30,6 +30,21 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
   - `totals(t)` sums in arrays per key, exactly (the same values), and the money check adds each recounted total as
     its exact sum instead of a fraction per joined row. The join counts its probe side's keys by number instead of a
     map of every key, with the same recount and the same duplicate examples in the same order.
+- **`lens`: join keys hashed from the columns (4.7 step 3).** Keys are no longer decoded into strings and kept in maps:
+  each is hashed from the bytes the column store holds (UTF-8 text, dictionary words, numbers) into a key index of
+  typed arrays, one number per distinct key. Keys are equal exactly when 4.6's maps called them equal ("42" is not 42,
+  -0 is 0). The join, its recount, `totals(t)`, the money check, `unmatched` and `duplicates` all use it; each recount
+  and check uses an index of its own with a different hash function, and `duplicates` counts its keys a second time
+  that way instead of sorting them.
+  - 5M invoices and 7.5M payments (419 MiB of CSV) now answer the five benchmark questions with
+    `--max-memory-mb 1024`; before, every question was refused or ran out of memory.
+  - Work memory charged per row of the tables a query reads goes from 120 to 32 bytes, calibrated on the process's peak
+    RSS over the open tables (at most 25 bytes a row at 5M), since the key indexes live outside V8's heap.
+  - The guard against joins that multiply rows charges only joined rows beyond the rows the query reads (those are in
+    the 32 bytes); a join that gives more rows than that is still stopped when they do not fit.
+  - Sums skip writing each amount as text when it has at most 6 decimals (the same digits, checked on 3M values).
+  - Tables that do not fit the column store within `--max-memory-mb` are still refused at open: joins do not read
+    tables from disk.
 
 ## 4.6.0 - 2027-01-01
 
