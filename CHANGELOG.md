@@ -107,10 +107,12 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
 - **Measured against each agent's own tools (round 22, customers, invoices and payments with planted orphans,
   duplicates and fan-out traps; answers from DuckDB; 8 questions, 3 repeats):** on a test set no run had seen, with
   the build fixed before it ran, cost per correct answer against the CLI's shell tools was −64% with Claude Haiku
-  (24/24 right against 22/24), −53% with Claude Sonnet and −6% with Gemini (agy) (24/24 each), at 1.2 to 2.2 lens
+  (24/24 right against 22/24), −53% with Claude Sonnet and −16% with Gemini (agy) (24/24 each), at 1.2 to 2.2 lens
   calls per question against 4.2 to 12.6; no wrong answer was marked `passed`. On the first test set, before the
-  changes above, the lens was −30%, −40% and +14%; the changes were found on that set and two more, which are
-  therefore not unseen data. Details: the hub's `scripts/bench/jdogo_4_0_live/results/rounds/round22/README.md`.
+  changes above, the lens was −30%, −40% and +5%; the changes were found on that set and two more, which are
+  therefore not unseen data. Gemini costs count its thinking tokens once (corrected on 1 January 2027; first published
+  as −6% and +14%, which counted them twice). Details: the hub's
+  `scripts/bench/jdogo_4_0_live/results/rounds/round22/README.md`.
 
 - **MCP tool annotations on the proxy's own tools.** `jdogo_ctx`, `lens_list` and `lens_open` declare `readOnlyHint: true`,
   `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: false`. Every op reads the proxy's copy of a result
@@ -141,7 +143,7 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
 - **Fewer model turns in the lens (round 21 analysis):** when `lens_open`'s description names every file (at most 40), `lens_list` is no longer offered, since models called it first in 50-90% of runs for a list they already had (it still answers if called), and the instructions match. Previews written as a query (`head 5`, `first 5 rows`, `sample`, `schema`, `columns`, `describe`) return rows or the columns instead of a parse error. Lens answers list three row references (`row_refs_total` still counts them all; they were 24% of an answer's text); the proxy keeps 20.
 - Arithmetic between columns on a file read from disk (`count where price * qty > total`) returned a parse error since 4.4.1; it now runs the exact in-memory arithmetic over the columns it names, and says why when they do not fit.
 - Offline replay of the round 19 log questions (`scripts/replay-round19.js`, against the hub's generated week of logs): 8 of 8 answered, 0 wrong, 9 calls in all, in memory and from disk, against 15.8 calls per question for one-file lens in round 19.
-- **Measured against each agent's own tools (round 21, the round 19 week of logs and a held-out twin, 24 runs per set):** cost per correct answer against the CLI's shell tools was −62% and −54% with Claude Haiku, −55% and −43% with Claude Sonnet and −4% and −10% with Gemini (agy), every lens answer right (144/144). Codex was not measured (account usage limit). The held-out twin was used while tuning this release, so it is not unseen data. Claude lens runs waited for MCP servers to connect before the first turn. Details: the hub's `scripts/bench/jdogo_4_0_live/results/rounds/round21/README.md`.
+- **Measured against each agent's own tools (round 21, the round 19 week of logs and a held-out twin, 24 runs per set):** cost per correct answer against the CLI's shell tools was −62% and −54% with Claude Haiku, −55% and −43% with Claude Sonnet and −9% and −17% with Gemini (agy; corrected on 1 January 2027 from −4% and −10%, which counted Gemini's thinking tokens twice), every lens answer right (144/144). Codex was not measured (account usage limit). The held-out twin was used while tuning this release, so it is not unseen data. Claude lens runs waited for MCP servers to connect before the first turn. Details: the hub's `scripts/bench/jdogo_4_0_live/results/rounds/round21/README.md`.
 - Tests: `tests/lens-union.test.js` (answers against values computed from the generated rows, provenance including blank lines and quoted CSV newlines, mixed files, aliases, limits, changed files).
 
 ## 4.4.1 - 2026-12-27

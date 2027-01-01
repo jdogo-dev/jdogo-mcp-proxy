@@ -410,10 +410,11 @@ run had seen:
 |---|---|---|---|
 | Claude Code (Haiku 4.5) | 22/24, $0.1283 | 24/24, $0.0462 (−64%) | 12.6 / 2.2 |
 | Claude Code (Sonnet 5) | 24/24, $0.2274 | 24/24, $0.1064 (−53%) | 6.8 / 1.2 |
-| Gemini (agy) | 24/24, $0.0437 | 24/24, $0.0412 (−6%) | 4.2 / 1.9 |
+| Gemini (agy) | 24/24, $0.0398 | 24/24, $0.0335 (−16%) | 4.2 / 1.9 |
 
-No wrong answer was marked `passed`. The build was fixed on three earlier test sets, where Gemini was 14% dearer with
-the lens before the changes. Evidence:
+No wrong answer was marked `passed`. The build was fixed on three earlier test sets, where Gemini was 5% dearer with
+the lens before the changes. Gemini costs count its thinking tokens once; the figures first published counted them
+twice (−6% here, +14% on the first set), corrected on 1 January 2027. Evidence:
 [round 22](https://github.com/jdogo-dev/jdogo/tree/main/scripts/bench/jdogo_4_0_live/results/rounds/round22).
 
 ## Does it help you? `report` and `doctor` (4.3)
