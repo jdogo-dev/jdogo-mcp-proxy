@@ -408,8 +408,8 @@ run had seen:
 
 | Agent | Own tools: correct, cost per correct answer | `lens`: correct, cost per correct answer | Calls per question, own tools / `lens` |
 |---|---|---|---|
-| Claude Code (Haiku) | 22/24, $0.1283 | 24/24, $0.0462 (−64%) | 12.6 / 2.2 |
-| Claude Code (Sonnet) | 24/24, $0.2274 | 24/24, $0.1064 (−53%) | 6.8 / 1.2 |
+| Claude Code (Haiku 4.5) | 22/24, $0.1283 | 24/24, $0.0462 (−64%) | 12.6 / 2.2 |
+| Claude Code (Sonnet 5) | 24/24, $0.2274 | 24/24, $0.1064 (−53%) | 6.8 / 1.2 |
 | Gemini (agy) | 24/24, $0.0437 | 24/24, $0.0412 (−6%) | 4.2 / 1.9 |
 
 No wrong answer was marked `passed`. The build was fixed on three earlier test sets, where Gemini was 14% dearer with
