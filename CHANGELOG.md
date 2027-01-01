@@ -2,7 +2,7 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
-## Unreleased
+## 4.7.0 - 2027-01-02
 
 - **`lens`: joined tables held by column (4.7 step 1).** Tables opened with `paths` were one JavaScript object per row,
   about 190 bytes a row with its file and line; they are now held by column: numbers in a `Float64Array`, repeated
