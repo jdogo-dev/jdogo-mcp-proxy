@@ -330,6 +330,27 @@ by service, _file`, `top 5 where status >= 500 group by service, day(ts)`), seve
 `order by` at the end (by the value it changes nothing, `asc` turns `top` into `bottom`; any other `order by` is
 dropped and the answer says so in `ignored`).
 
+**Tables joined in one query (unreleased, 4.6).** `paths` opens two to eight named tables, each a file or a
+pattern, as one handle: `lens_open {paths: {"invoices": "erp/invoices/*.csv", "payments": "bank/payments.jsonl"}}`.
+A query names the join in a `from` clause: `sum(payments.amount) from invoices left join payments on
+payments.invoice_id = invoices.id where ...` (inner and left equi-joins, one or more `=` keys, several joins in a row,
+columns as `table.column`). For reconciliation:
+
+| Query | Answers |
+|---|---|
+| `sum(invoices.amount - payments.amount) from invoices left join totals(payments) on payments.invoice_id = invoices.id` | The outstanding balance: `totals(payments)` is one row per invoice with the payments summed and `_rows` (0 when none), so nothing is counted twice; with `group by invoices.customer_id`, per customer |
+| `count from invoices left join totals(payments) on ... where payments._rows = 0` | Unpaid invoices |
+| `unmatched payments vs invoices on payments.invoice_id = invoices.id` | Payments with no invoice: count, exact totals and up to 20 rows with file and line |
+| `duplicates customers on customer_id` | Keys that occur more than once, with their source rows |
+
+Every join answer has a `join` block: rows on each side, matched and unmatched both ways, duplicate keys (and how many
+of them joined), null keys (never matched, as in SQL) and key types that differ (`"007"` never matches `7`). The join
+is recounted key by key. A sum over a table whose rows repeat in the join (an invoice matched by two payments) is
+`not checked: fan-out`, never `passed`, and says to join `totals(...)` instead; other money over a join is `passed`
+only after a per-key check recomputes it from the source rows as exact decimals. Joins too big to hold are aggregated
+part by part (three-table balances over 1M invoices and 1.5M payments in about 24 s), and `--max-memory-mb` refuses a
+join that would not fit, with the memory it needs. In CI, 2,200 answers over 200 random seeds agree with DuckDB.
+
 The lens server keeps reading requests while a call runs: it answers `ping` at once, and a client's
 `notifications/cancelled` stops the running call at its next run of rows or file (with no answer, as MCP asks) or
 drops a call still waiting its turn. A call sent with `_meta.progressToken` gets `notifications/progress` (rows or
@@ -380,6 +401,20 @@ the model (7 of 24 first attempts in this test); counting those attempts the Cod
 17 and 18, costs including those attempts): Claude Code −43%, Codex +2%. The Codex attempts without tools are what
 `required = true` fixes (above). Evidence:
 [rounds 14, 17 and 18](https://github.com/jdogo-dev/jdogo/tree/main/scripts/bench/jdogo_4_0_live/results/rounds).
+
+Joins and reconciliation (round 22, unreleased 4.6 build): customers, invoices in 12 monthly files and payments, with
+planted orphans, duplicate customers and fan-out traps, 8 questions, 3 repeats, answers from DuckDB, on a test set no
+run had seen:
+
+| Agent | Own tools: correct, cost per correct answer | `lens`: correct, cost per correct answer | Calls per question, own tools / `lens` |
+|---|---|---|---|
+| Claude Code (Haiku) | 22/24, $0.1283 | 24/24, $0.0462 (−64%) | 12.6 / 2.2 |
+| Claude Code (Sonnet) | 24/24, $0.2274 | 24/24, $0.1064 (−53%) | 6.8 / 1.2 |
+| Gemini (agy) | 24/24, $0.0437 | 24/24, $0.0412 (−6%) | 4.2 / 1.9 |
+
+No wrong answer was marked `passed`. The build was fixed on three earlier test sets, where Gemini was 14% dearer with
+the lens before the changes. Evidence:
+[round 22](https://github.com/jdogo-dev/jdogo/tree/main/scripts/bench/jdogo_4_0_live/results/rounds/round22).
 
 ## Does it help you? `report` and `doctor` (4.3)
 

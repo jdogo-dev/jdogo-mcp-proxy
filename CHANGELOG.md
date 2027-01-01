@@ -74,49 +74,43 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
     rows that do not fit what is left are aggregated part by part. `totals()` keeps its source rows as row numbers.
     Checked with Node's heap capped at the limit: 100k invoices answer from 192 MB and 1M from 1,536 MB, and below
     that the questions are refused, never run out of memory.
-- **`lens`: what a model reads before its first call (round 22, test set 3, 2027-01-01).** Gemini thought about 2.5
-  times as long with the lens as with a shell (1,240 against 470 thinking tokens a question), after reading the
-  server's instructions and lens_open's schema, which agy saves as files.
-  - **Files in one folder with the same columns are named once, as a pattern:** `invoices/*.csv (12 files, 1014 KB)`,
-    its columns said once. Twelve monthly files were named with their columns twelve times, in the description and
-    the instructions (5,400 characters, now 4,150 with the line below).
-  - **The instructions say how to join when the files hold several tables:** `paths`, `left join totals(...)` and
-    `_rows`, `unmatched ... vs ...`, `duplicates ... on ...`, `having`, with example names that are not the files',
-    and that an answer marked `passed` was recounted from the source rows and needs no second query.
-  - **lens_open's `query` parameter points to lens_open for more queries** when it is the only tool, not to `jdogo_ctx`.
-- **`lens`: where Gemini's tokens went in round 22's second test set (2027-01-01).**
-  - **A tie at the cut names the places left and 5 more, not up to 200 groups:** `top 20 group by customer_id with
-    count` over 2,000 customers (4 listed twice) named 200 groups tied at 1, about 4,400 tokens for 4 groups. Every
-    group ahead of the tie is still listed, `tied_at_cutoff_count` still counts them all, and a `tie_hint` says how to
-    ask for only the groups ahead (`having > 1`). Before, a tie listed up to 200 tied groups.
-  - **SQL's `having count > 1`** is read as the grammar's `with count ... having > 1`, also without `with`; a
-    different aggregate after `having` is still an error.
-  - **A where comparing two columns is money-checked over joins:** `sum(payments.amount - invoices.amount) ... where
-    payments.amount > invoices.amount` was `not checked`, and models summed each side again to check it; the check
-    now evaluates the comparison over derived columns, as the answer does.
-  - **A bare `count` on a handle of several tables answers each table's rows** instead of an error; a group by with
-    `count distinct` (which the grammar has no form for) says to join `totals(...)` instead.
-- **`lens`: what models checked again after a right answer in round 22's test set (2026-12-31).**
-  - **Duplicated join keys say how many of them joined:** `duplicate_keys_left` and `duplicate_keys_right` gain
-    `matched`, the duplicated keys that found a row on the other side. Only those can repeat rows; customers listed
-    twice with no invoices (`matched: 0`) do not change a sum over invoices, and the answer now says so.
-  - **The tables card lists date ranges:** a `Dates:` line under each table for the columns whose every value is
-    an ISO date or time (`issued 2026-01-01..2026-12-31`), so a question about a year or a month needs no
-    `min`/`max` calls first.
-- **`lens`: what models wrote over joins in round 22's pilot (2026-12-31).**
-  - **The `fan_out` note names only a table the answer counts or sums:** the tables a sum, average or median reads,
-    and for a plain `count` the from table. Before, every repeated table was noted, so in any many-to-one join
-    (each customer once per invoice) a `passed` sum over invoices carried "customers rows appear more than once",
-    and a model checked the answer again with several more calls. The `fan-out` verdict itself is unchanged.
-  - **Several aggregates in one query work over joins,** as on one table: `sum(invoices.amount), count from invoices
-    join customers on ...` (and with a trailing `group by`) runs each aggregate as its own query and lists every
-    value with its check and groups; the join block is kept.
-  - **`sum(a) - sum(b)` says what to write** instead of the parser's "Unexpected character '-'": both aggregates in
-    one query, or the arithmetic inside one (`sum(a - b)`), and over a join the `totals(...)` form for balances.
-  - **Likely join keys leave out columns of decimals:** `invoices.amount = payments.amount` was offered because amounts
-    coincide.
-  - `tests/lens-join.test.js` has a block for each; the DuckDB oracle (2,200 answers) and the round 19 replay (8/8 in
-    9 calls) are unchanged.
+- **`lens`: what models did over joins in round 22 (2026-12-31 to 2027-01-01).** Each change comes from a run's
+  trace, where a model wrote something the lens refused, or checked a right answer again.
+  - **Before the first call.** When the files hold several tables, the server's instructions give the join grammar
+    (`paths`, `left join totals(...)` and `_rows`, `unmatched ... vs ...`, `duplicates ... on ...`, `having`), with
+    example names that are not the files', and say that an answer marked `passed` was recounted from the source
+    rows and needs no second query. Files in one folder with the same columns are named once, as a pattern
+    (`invoices/*.csv (12 files, 1014 KB)`), with their columns once: twelve monthly files were named with their
+    columns twelve times, in the description and the instructions (5,400 characters, now 4,150 with the join
+    grammar). `lens_open`'s `query` parameter points to `lens_open` for more queries when it is the only tool.
+  - **The tables card** lists date ranges (`Dates: issued 2026-01-01..2026-12-31`) for columns whose every value is
+    an ISO date or time, and its likely join keys leave out columns of decimals (`invoices.amount =
+    payments.amount` was offered because amounts coincide).
+  - **The `join` block:** the `fan_out` note names only a table the answer counts or sums (the tables a sum, average
+    or median reads, and for a plain `count` the from table); before, a `passed` sum over invoices joined to
+    customers carried "customers rows appear more than once". `duplicate_keys_left`/`_right` gain `matched`, the
+    duplicated keys that found a row on the other side: customers listed twice with no invoices (`matched: 0`) do
+    not change a sum over invoices. The `fan-out` verdict itself is unchanged.
+  - **More money is checked:** a where comparing two columns (`... where payments.amount > invoices.amount`) goes
+    through the per-key check, evaluated over derived columns as the answer is; it was `not checked`, and models
+    summed each side again.
+  - **Spellings:** several aggregates in one query work over joins (`sum(invoices.amount), count from ... join ...`,
+    each its own query, the join block kept); SQL's `having count > 1` is read as `with count ... having > 1`; a bare
+    `count` on several tables answers each table's rows. `sum(a) - sum(b)` and a group by with `count distinct`
+    (neither has a form in the grammar) are errors that say what to write instead, over a join `totals(...)`.
+  - **Tie answers are shorter:** a `top N` whose cut falls in a tie names the places left and 5 more tied groups,
+    not up to 200 (`top 20 group by customer_id with count` over 2,000 customers, 4 listed twice, was about 4,400
+    tokens for 4 groups). Every group ahead of the tie is still listed, `tied_at_cutoff_count` counts them all, and
+    `tie_hint` says how to ask for only the groups ahead (`having > 1`).
+  - `tests/lens-join.test.js` has a block for each; `tests/adaptive.test.js` expects the shorter tie (10 groups of
+    85). The DuckDB oracle (2,200 answers, 0 disagreements) and the round 19 replay (8/8 in 9 calls) are unchanged.
+- **Measured against each agent's own tools (round 22, customers, invoices and payments with planted orphans,
+  duplicates and fan-out traps; answers from DuckDB; 8 questions, 3 repeats):** on a test set no run had seen, with
+  the build fixed before it ran, cost per correct answer against the CLI's shell tools was −64% with Claude Haiku
+  (24/24 right against 22/24), −53% with Claude Sonnet and −6% with Gemini (agy) (24/24 each), at 1.2 to 2.2 lens
+  calls per question against 4.2 to 12.6; no wrong answer was marked `passed`. On the first test set, before the
+  changes above, the lens was −30%, −40% and +14%; the changes were found on that set and two more, which are
+  therefore not unseen data. Details: the hub's `scripts/bench/jdogo_4_0_live/results/rounds/round22/README.md`.
 
 - **MCP tool annotations on the proxy's own tools.** `jdogo_ctx`, `lens_list` and `lens_open` declare `readOnlyHint: true`,
   `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: false`. Every op reads the proxy's copy of a result
