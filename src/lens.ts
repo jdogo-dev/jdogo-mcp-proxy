@@ -8,7 +8,7 @@ import { createInterface } from "readline";
 import { Worker, isMainThread, parentPort, workerData } from "worker_threads";
 import { getHeapStatistics } from "v8";
 import { compactForModel, toContent } from "./lens-compact";
-import { columnsLine } from "./lens-columns";
+import { type FileGroup, columnsLine, fileGroups, groupColumnsLine } from "./lens-columns";
 import { ContextStore, REFS_ARG, VIRTUAL_TOOLS, VIRTUAL_TOOL_NAMES, compactFieldTypes, executeVirtualTool, extractRows, formatLazyHandle } from "./context";
 import { JoinTable, TABLE_NAME, joinQuery, likelyKeys } from "./lens-join";
 import { runSpelled } from "./spellings";
@@ -119,6 +119,14 @@ export function resolveInRoots(roots: string[], p: string): { path: string } | {
 
 /** The query grammar in one line, for lens_open's `query` and the server's instructions. */
 const QUERY_GRAMMAR = 'Grammar: [top N group by col[, col] with] count | count distinct(col) | sum/avg/min/max/median(col), then where col = "text" and col >= 5 and col in ["a","b"] (also !=, <, <=, >, or, is missing); time as hour(ts), day(ts), month(ts): day(ts) = "2026-12-23", hour(ts) = 14 (hour of the day).';
+/** Joins, said before the first call when the files hold several tables (round 22: Gemini learned totals(), unmatched,
+ *  duplicates and having from the card after opening, and thought about 2.5x as long as with a shell). */
+const JOIN_GRAMMAR = "Joins: `paths` names the tables ({\"orders\": \"orders/*.csv\", \"refunds\": \"refunds.jsonl\"}), then " +
+  "'sum(orders.total) from orders join accounts on orders.account_id = accounts.id where accounts.country = \"FR\"' " +
+  "(left join keeps unmatched rows; columns as table.column); 'left join totals(refunds) on refunds.order_id = orders.id' joins one " +
+  "row per key with its numbers summed and _rows (0 when none), so 'sum(orders.total - refunds.total)' over it is a net per order; " +
+  "'unmatched refunds vs orders on refunds.order_id = orders.id'; 'duplicates accounts on id'; 'group by k with count having > 1'. " +
+  "An answer marked passed was recounted independently from the source rows (and says if rows repeat in a join): it needs no second query.";
 
 export function listFiles(roots: string[]): { path: string; bytes: number }[] {
   const out: { path: string; bytes: number }[] = [];
@@ -194,6 +202,15 @@ function lensArgs(name: string, args: Record<string, unknown>): Record<string, u
 }
 
 /** lens_open's path hint without lens_list, for when that tool is not offered. */
+/** With lens_open the only tool, its query parameter points to lens_open for more queries, not jdogo_ctx. */
+function oneToolSchema(schema: unknown): unknown {
+  const s = schema as { properties?: Record<string, { description?: string }> };
+  const q = s.properties?.query;
+  if (!q?.description) return schema;
+  const d = q.description.replace("Optional: a jdogo_ctx query", "Optional: a query").replace("the handle stays open for more jdogo_ctx calls", "for more queries call lens_open with the handle");
+  return { ...s, properties: { ...s.properties, query: { ...q, description: d } } };
+}
+
 function renamePathHint(schema: unknown): unknown {
   const s = schema as { properties?: Record<string, { description?: string }> };
   const path = s.properties?.path;
@@ -262,13 +279,15 @@ export class Lens {
     // the files are named here, so lens_list is not offered: in round 21 models called it first in 50-90% of runs,
     // a model turn for a list they already had (it still answers if called)
     // the columns too, so the first call can carry the query (round 21: Gemini opened to learn them in 13 of 16 runs)
-    const cols = this.columns(files);
+    const cols = groupColumnsLine(this.groups(files));
     // and lens_open is the only tool: it takes a handle for more queries, so a model reads one schema and picks no tool
     // (round 21: Gemini read jdogo_ctx's schema file in 38-50% of runs); jdogo_ctx still answers if called
+    const groups = this.groups(files);
+    const named = groups.map((g) => g.files > 1 ? `${g.label} (${g.files} files, ${kb(g.bytes)})` : `${g.label} (${kb(g.bytes)})`).join(", ");
     return LENS_TOOLS.filter((t) => t.name === "lens_open").map((t) => ({
       ...t,
-      description: `${t.description.replace("Then answer with jdogo_ctx", "Then ask more with lens_open's `handle` and `query`")} Files: ${files.map((f) => `${f.path} (${kb(f.bytes)})`).join(", ")}.${cols ? ` ${cols}` : ""}`,
-      inputSchema: renamePathHint(t.inputSchema),
+      description: `${t.description.replace("Then answer with jdogo_ctx", "Then ask more with lens_open's `handle` and `query`")} Files: ${named}.${cols ? ` ${cols}` : ""}`,
+      inputSchema: oneToolSchema(renamePathHint(t.inputSchema)),
     }));
   }
 
@@ -285,6 +304,13 @@ export class Lens {
     }));
   }
 
+  private groups(files: { path: string; bytes: number }[]): FileGroup[] {
+    return fileGroups(files.map((f) => {
+      const at = resolveInRoots(this.cfg.roots, f.path);
+      return { path: f.path, bytes: f.bytes, full: "path" in at ? at.path : f.path };
+    }));
+  }
+
   /** The server's instructions: lens_list is named only when it is offered. */
   instructions(): string {
     const files = listFiles(this.cfg.roots);
@@ -297,8 +323,10 @@ export class Lens {
         ? "For more queries on the same files, call lens_open again with the handle it returned: {\"handle\": \"ctx_...\", \"query\": \"...\"}."
         : "For more queries on the same files, use jdogo_ctx (handle, op \"query\", expr) on the handle lens_open returns; lens_list lists the files.");
     if (!listed) return `${base} ${QUERY_GRAMMAR}`;
-    const cols = this.columns(files);
-    return `${base} Files: ${files.map((f) => f.path).join(", ")}.${cols ? ` ${cols}` : ""} ${QUERY_GRAMMAR}`;
+    const groups = this.groups(files);
+    const cols = groupColumnsLine(groups);
+    const named = groups.map((g) => g.files > 1 ? `${g.label} (${g.files} files)` : g.label).join(", ");
+    return `${base} Files: ${named}.${cols ? ` ${cols}` : ""} ${QUERY_GRAMMAR}${groups.length > 1 ? ` ${JOIN_GRAMMAR}` : ""}`;
   }
 
   /** Whether the handle reads its rows from disk (for tests and diagnostics). */

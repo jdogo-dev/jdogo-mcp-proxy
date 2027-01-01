@@ -305,6 +305,29 @@ try {
     assert.match(over.money_check, /^passed/);
   }
 
+  // ---------------------------------------------------------------- round 22 test set 3: what Gemini read before its first call
+  {
+    write("desc/orders/2026-01.csv", "id,account_id,total\nO1,A1,5\n");
+    write("desc/orders/2026-02.csv", "id,account_id,total\nO2,A2,7\n");
+    write("desc/orders/notes.csv", "note\nhello\n");
+    write("desc/accounts.csv", "id,country\nA1,FR\n");
+    const D = new Lens(parseLensArgs(["--root", path.join(root, "desc")]));
+    const ins = D.instructions(), tool = D.tools()[0];
+    // files in one folder with the same columns are one pattern, their columns said once; a file with others stays apart
+    assert.match(ins, /Files: accounts\.csv, orders\/2026-01\.csv, orders\/2026-02\.csv, orders\/notes\.csv\.|Files: accounts\.csv, orders\/\*\.csv/, ins);
+    write("desc/orders/notes.csv", "id,account_id,total\nO3,A1,1\n");
+    const E = new Lens(parseLensArgs(["--root", path.join(root, "desc")]));
+    assert.match(E.instructions(), /Files: accounts\.csv, orders\/\*\.csv \(3 files\)\./, E.instructions());
+    assert.strictEqual((E.tools()[0].description.match(/account_id/g) || []).length, 1, E.tools()[0].description);
+    // several tables: the instructions say how to join, with names that are not the files'
+    assert.match(E.instructions(), /Joins: .*totals\(refunds\).*passed was recounted independently/);
+    // the query parameter points to lens_open when it is the only tool
+    assert.doesNotMatch(JSON.stringify(tool.inputSchema), /jdogo_ctx/);
+    // one table: no join line
+    const F = new Lens(parseLensArgs(["--root", path.join(root, "desc", "orders")]));
+    assert.doesNotMatch(F.instructions(), /Joins:/, F.instructions());
+  }
+
   // ---------------------------------------------------------------- round 22 test set 2: ties at the cut, SQL's having
   {
     const ids = Array.from({ length: 300 }, (_, i) => `C${String(i).padStart(3, "0")}`);

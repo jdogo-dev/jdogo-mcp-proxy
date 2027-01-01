@@ -74,6 +74,16 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
     rows that do not fit what is left are aggregated part by part. `totals()` keeps its source rows as row numbers.
     Checked with Node's heap capped at the limit: 100k invoices answer from 192 MB and 1M from 1,536 MB, and below
     that the questions are refused, never run out of memory.
+- **`lens`: what a model reads before its first call (round 22, test set 3, 2027-01-01).** Gemini thought about 2.5
+  times as long with the lens as with a shell (1,240 against 470 thinking tokens a question), after reading the
+  server's instructions and lens_open's schema, which agy saves as files.
+  - **Files in one folder with the same columns are named once, as a pattern:** `invoices/*.csv (12 files, 1014 KB)`,
+    its columns said once. Twelve monthly files were named with their columns twelve times, in the description and
+    the instructions (5,400 characters, now 4,150 with the line below).
+  - **The instructions say how to join when the files hold several tables:** `paths`, `left join totals(...)` and
+    `_rows`, `unmatched ... vs ...`, `duplicates ... on ...`, `having`, with example names that are not the files',
+    and that an answer marked `passed` was recounted from the source rows and needs no second query.
+  - **lens_open's `query` parameter points to lens_open for more queries** when it is the only tool, not to `jdogo_ctx`.
 - **`lens`: where Gemini's tokens went in round 22's second test set (2027-01-01).**
   - **A tie at the cut names the places left and 5 more, not up to 200 groups:** `top 20 group by customer_id with
     count` over 2,000 customers (4 listed twice) named 200 groups tied at 1, about 4,400 tokens for 4 groups. Every
