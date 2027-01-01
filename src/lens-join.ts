@@ -16,8 +16,9 @@
  * A sum, average or median over a table whose rows repeat in the join (fan-out: one invoice matching two payments)
  * is never "passed": the amount would count the repeated rows once per match.
  */
-import { qualifyVerification, queryRows, type VirtualToolResult } from "./context";
-import { matchingRows } from "./aggregate";
+import { REFS_ARG, qualifyVerification, queryRows, type VirtualToolResult } from "./context";
+import { groupSpec, matchingRows } from "./aggregate";
+import { runCompute } from "jdogo/compute";
 import { deriveArithmetic } from "./arith";
 import { type Dec, add, cmp, decOfNumber, decToText, div, parseDec, sub, toNumber } from "./decimal";
 import { estimateOneRowBytes } from "./table";
@@ -86,6 +87,8 @@ export interface JoinLimits {
   deadline: number;
   timeoutSeconds: number;
   cancelled?: () => boolean;
+  /** Joins with more rows are aggregated part by part; STREAM_JOIN_ROWS (tests set it lower). */
+  streamRows?: number;
 }
 
 export const TABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -98,10 +101,18 @@ export const JOIN_ROW_ID = "_join_row_id";
 
 /**
  * Working memory a join query takes per row of its tables: the hash join's maps, totals() and the checks. Measured
- * (V8 heap at the smallest --max-old-space-size that answers) at 100k and 1M invoices with 1.5 payments each: at most
- * about 200 bytes per row beyond the tables; 300 leaves room. scripts/benchmark-lens-join.md.
+ * (V8 heap at the smallest --max-old-space-size that answers, and the process's peak RSS with that heap) at 1M
+ * invoices with 1.5 payments each: 4.6 took about 200 bytes per row beyond the tables; 4.7 (columns, parts, keys by
+ * number) at most 80, the five benchmark questions answering with a 184-244 MiB heap and at most +190 MiB of RSS over
+ * the open tables. 120 leaves room. scripts/benchmark-lens-join.md.
  */
-export const WORK_BYTES_PER_ROW = 300;
+export const WORK_BYTES_PER_ROW = 120;
+
+/**
+ * Joins with more rows than this are aggregated part by part, reading only the columns a query names (4.7): the same
+ * values and checks as over whole rows, in a fraction of the memory; the answer says "aggregated in N parts".
+ */
+export const STREAM_JOIN_ROWS = 65_536;
 
 const MiB = 1048576;
 
@@ -431,10 +442,10 @@ export function runJoin(tables: Map<string, JoinTable>, clause: JoinClause, limi
         const parts = String(k).split("\u0001").map((p) => { const c = p.indexOf(":"); const ty = p.slice(0, c), v = p.slice(c + 1); return ty === "number" ? Number(v) : ty === "boolean" ? v === "true" : v; });
         return parts.length === 1 ? parts[0] : parts;
       };
-      // build: the new table's rows by key
-      // a key's rows: its one row number, or -(1 + i) for lists[i] when it has several (no array for most keys)
+      // build: the new table's rows by key, each key a number (id): its first row, and its other rows when it has several
       const build = new Map<Key, number>();
-      const lists: number[][] = [];
+      const firstOf: number[] = [];
+      const moreOf = new Map<number, number[]>();
       let nullRight = 0;
       const rTypes = step.on.map(() => new Set<string>()), lTypes = step.on.map(() => new Set<string>());
       for (let r = 0; r < right.data.length; r++) {
@@ -442,15 +453,17 @@ export function runJoin(tables: Map<string, JoinTable>, clause: JoinClause, limi
         for (let i = 0; i < rCols.length; i++) { const k = kindOf(rRead[i](r)); if (k) rTypes[i].add(k); }
         const k = rKey(r);
         if (k === null) { nullRight++; continue; }
-        const at = build.get(k);
-        if (at === undefined) build.set(k, r);
-        else if (at >= 0) { lists.push([at, r]); build.set(k, -lists.length); }
-        else lists[-at - 1].push(r);
+        const id = build.get(k);
+        if (id === undefined) { build.set(k, firstOf.length); firstOf.push(r); }
+        else { const m = moreOf.get(id); if (m) m.push(r); else moreOf.set(id, [r]); }
       }
       // probe: the rows joined so far, in order
       const out: Grow[] = order.slice(0, s + 2).map(() => new Grow(count));
       const usedRight = new Uint8Array(right.data.length);
-      const leftKeys = new Map<Key, number>();
+      // the probe side's keys counted (4.7: no map of every left key): those that matched by their id, those that did not
+      // in a map of their own; each with where it first appears, the order a map of every left key would list them in
+      const nL = new Int32Array(firstOf.length), firstL = new Int32Array(firstOf.length);
+      const um = new Map<Key, number>(), umN: number[] = [], umFirst: number[] = [];
       let matchedLeft = 0, unmatchedLeft = 0, nullLeft = 0, outCount = 0;
       const tupleBytes = 4 * (s + 2) + 16;
       const emit = (t: number, r: number) => {
@@ -466,13 +479,16 @@ export function runJoin(tables: Map<string, JoinTable>, clause: JoinClause, limi
         check(`joining ${right.name}`);
         for (let i = 0; i < lefts.length; i++) { const k = kindOf(leftValue(t, i)); if (k) lTypes[i].add(k); }
         const k = lKey(t);
-        const at = k === null ? undefined : build.get(k);
+        const id = k === null ? undefined : build.get(k);
         if (k === null) nullLeft++;
-        else leftKeys.set(k, (leftKeys.get(k) ?? 0) + 1);
-        if (at !== undefined) {
+        else if (id !== undefined) { if (nL[id]++ === 0) firstL[id] = t; }
+        else { const u = um.get(k); if (u === undefined) { um.set(k, umN.length); umN.push(1); umFirst.push(t); } else umN[u]++; }
+        if (id !== undefined) {
           matchedLeft++;
-          if (at >= 0) { usedRight[at] = 1; emit(t, at); }
-          else for (const r of lists[-at - 1]) { usedRight[r] = 1; emit(t, r); }
+          const r0 = firstOf[id];
+          usedRight[r0] = 1; emit(t, r0);
+          const more = moreOf.get(id);
+          if (more) for (const r of more) { usedRight[r] = 1; emit(t, r); }
         }
         else { unmatchedLeft++; if (step.kind === "left") emit(t, -1); }
       }
@@ -490,18 +506,23 @@ export function runJoin(tables: Map<string, JoinTable>, clause: JoinClause, limi
         rowIdx[r] = i;
       }
       const rcnt = Int32Array.from(rcntA);
-      let expected = step.kind === "left" ? nullLeft : 0;
-      const leftIdx: { k: Key; n: number; i: number }[] = [];
-      for (const [k, n] of leftKeys) {
-        const i = rIdx.get(k) ?? -1;
-        const m = i >= 0 ? rcnt[i] : 0;
-        expected += n * (m || (step.kind === "left" ? 1 : 0));
-        if (m) leftIdx.push({ k, n, i });
-      }
       // joined rows per key: how often each right row was joined, added up by that row's own key
       const rjoined = new Float64Array(rcnt.length);
       const outR = out[s + 1].a;
       for (let t = 0; t < outCount; t++) { const r = outR[t]; if (r >= 0 && rowIdx[r] >= 0) rjoined[rowIdx[r]]++; }
+      let expected = step.kind === "left" ? nullLeft : 0;
+      // every distinct left key: its rows n, its number i among the right keys of the second pass (-1 for none), where it
+      // first appears (the matched ones read their key back from their first right row); the first key, in that order,
+      // whose joined rows are not its rows times the right key's
+      let keyMismatchAt = -1, keyMismatchKey: Key | undefined;
+      const visitLeft = (k: Key, n: number, first: number) => {
+        const i = rIdx.get(k) ?? -1;
+        const m = i >= 0 ? rcnt[i] : 0;
+        expected += n * (m || (step.kind === "left" ? 1 : 0));
+        if (m && rjoined[i] !== n * rcnt[i] && (keyMismatchAt < 0 || first < keyMismatchAt)) { keyMismatchAt = first; keyMismatchKey = k; }
+      };
+      for (let id = 0; id < nL.length; id++) if (nL[id]) visitLeft(rKey(firstOf[id])!, nL[id], firstL[id]);
+      for (const [k, u] of um) visitLeft(k, umN[u], umFirst[u]);
       // every pair the join made has equal keys, compared value by value (type and value), not by the hash key
       let badPair: string | undefined;
       for (let t = 0; t < outCount && badPair === undefined; t++) {
@@ -517,14 +538,19 @@ export function runJoin(tables: Map<string, JoinTable>, clause: JoinClause, limi
           }
         }
       }
-      let keyMismatch: string | undefined;
-      for (const { k, n, i } of leftIdx) if (rjoined[i] !== n * rcnt[i]) { keyMismatch = String(shownKey(k)); break; }
+      const keyMismatch = keyMismatchKey !== undefined ? String(shownKey(keyMismatchKey)) : undefined;
       const recount = badPair !== undefined ? `mismatch: ${badPair}`
         : expected !== outCount ? `mismatch: ${outCount} joined rows, ${expected} expected from the key counts`
         : keyMismatch !== undefined ? `mismatch: key ${keyMismatch} gives a different number of rows than its counts` : "passed";
       const dupRight: [Key, number][] = [];
       for (const [k, i] of rIdx) if (rcnt[i] > 1) dupRight.push([k, rcnt[i]]);
-      const dupLeft = [...leftKeys].filter(([, n]) => n > 1);
+      // left keys with more than one row, in the order they first appear
+      const dupLeftAt: { k: Key; first: number }[] = [];
+      for (let id = 0; id < nL.length; id++) if (nL[id] > 1) dupLeftAt.push({ k: rKey(firstOf[id])!, first: firstL[id] });
+      for (const [k, u] of um) if (umN[u] > 1) dupLeftAt.push({ k, first: umFirst[u] });
+      dupLeftAt.sort((x, y) => x.first - y.first);
+      const dupLeft = dupLeftAt.map((d) => [d.k] as [Key]);
+      const leftHas = (k: Key) => { const id = build.get(k); return (id !== undefined && nL[id] > 0) || um.has(k); };
       let usedR = 0;
       for (const u of usedRight) usedR += u;
       const mixed = step.on.map((p, i) => {
@@ -540,7 +566,7 @@ export function runJoin(tables: Map<string, JoinTable>, clause: JoinClause, limi
         output_rows: outCount,
         // matched: how many of the duplicated keys found a row on the other side (only those can repeat rows)
         duplicate_keys_left: { count: dupLeft.length, examples: dupLeft.slice(0, KEY_EXAMPLES).map(([k]) => shownKey(k)), matched: dupLeft.filter(([k]) => rIdx.has(k)).length },
-        duplicate_keys_right: { count: dupRight.length, examples: dupRight.slice(0, KEY_EXAMPLES).map(([k]) => shownKey(k)), matched: dupRight.filter(([k]) => leftKeys.has(k)).length },
+        duplicate_keys_right: { count: dupRight.length, examples: dupRight.slice(0, KEY_EXAMPLES).map(([k]) => shownKey(k)), matched: dupRight.filter(([k]) => leftHas(k)).length },
         null_keys: { left: nullLeft, right: nullRight },
         ...(mixed.length ? { key_types: mixed.join("; ") } : {}),
         ...(right.totals ? { totals: { rows: right.totals.inRows, keys: right.data.length, null_keys: right.totals.nullKeys, ...(right.totals.where ? { where: right.totals.where } : {}), summed: right.totals.sums.map((c) => `${right.name}.${c}`) } } : {}),
@@ -716,10 +742,14 @@ export function joinQuery(
   let rowsOf: (from: number, to: number) => Record<string, unknown>[];
   let inner: VirtualToolResult;
   const first = materialize(joined, map, 0);
-  if (joined.count > COMPUTE_MAX_ROWS || (first && joined.count * (estimateOneRowBytes(first) + 64) > limits.maxBytes)) {
-    // more joined rows than one query holds: made and aggregated part by part (count, sum, avg, min, max, count
-    // distinct, group by), as a file too big for memory is read; sums of columns added or subtracted become a column
-    const s = streamedJoin(ctx, joined, map, rw.expr, args, limits, incomplete);
+  const mustStream = joined.count > COMPUTE_MAX_ROWS || (first && joined.count * (estimateOneRowBytes(first) + 64) > limits.maxBytes);
+  const s = mustStream || joined.count > (limits.streamRows ?? STREAM_JOIN_ROWS) ? streamedJoin(ctx, joined, map, rw.expr, args, limits, incomplete) : null;
+  // an answer with no matching rows (or 0) gets the engine's hints of the values there are: from whole rows
+  const zero = (r: VirtualToolResult) => { try { const o = JSON.parse(r.text); return o.matched_rows === 0 || o.value === 0; } catch { return false; } };
+  if (s && (mustStream || (!("error" in s) && !s.inner.isError && !zero(s.inner)))) {
+    // more joined rows than one query holds, or than STREAM_JOIN_ROWS: made and aggregated part by part (count, sum,
+    // avg, min, max, count distinct, group by), as a file too big for memory is read; sums of columns added or
+    // subtracted become a column. A form the parts cannot answer runs over whole rows below, when they fit.
     if ("error" in s) return fail(s.error);
     ({ rowsOf, inner } = s);
   } else {
@@ -802,10 +832,12 @@ function streamedJoin(
     return { error: `the join gives ${j.count} rows, more than ${COMPUTE_MAX_ROWS} one query holds at once, so it is aggregated part by part: inside sum, avg, min or max that takes columns added or subtracted (and numbers), not "${tellBackText(bad, map)}"; filter the tables first (where) to use other arithmetic` };
   }
   let notNumber: string | undefined;
+  // 4.7: an aggregate's parts hold only the columns it names
+  const only = namedColumns(expr, map) ?? undefined;
   const rowsOf = (from: number, to: number) => {
     const out: Record<string, unknown>[] = new Array(Math.max(0, to - from));
     for (let t = from; t < to; t++) {
-      const row = materialize(j, map, t)!;
+      const row = materialize(j, map, t, only)!;
       for (const d of derived) {
         const sum = new ExactSum();
         let v: number | string | null = 0;
@@ -840,10 +872,47 @@ function streamedJoin(
     text = text.split(d.name).join(e.replace(/"/g, ""));
   }
   text = text.replace(/"streamed":"read from disk in (\d+) parts?"/, (_, n) => `"streamed":"the ${j.count} joined rows aggregated in ${n} part${n === "1" ? "" : "s"}"`);
+  // the rows the answer counts, as the engine lists them (row_refs): the joined rows its where clause keeps, in order,
+  // the first REFS_CAP of them (joinQuery tells each back as its sources)
+  const refs = only ? matchedRefs(j.count, rowsOf, whereOf(expr), limits) : null;
+  if (refs) {
+    try {
+      const o = JSON.parse(text);
+      const shown = typeof args[REFS_ARG] === "number" ? (args[REFS_ARG] as number) : 20;
+      o.row_refs = refs.slice(0, shown);
+      o.row_refs_total = refs.length;
+      text = JSON.stringify(o);
+    } catch { /* an answer that is not JSON keeps its text */ }
+  }
   return { inner: { ...inner, text }, rowsOf };
 }
 
 const tellBackText = (s: string, map: ColumnMap) => renameText(s, map);
+
+/** The engine lists at most this many row references (row_refs_total counts up to it). */
+const REFS_CAP = 1000;
+
+/** The where clause of an aggregate (a group by's, without its having), or "" for none. */
+function whereOf(expr: string): string {
+  const spec = /\bgroup\s+by\b/i.test(expr) ? groupSpec(expr) : null;
+  if (spec) return spec.where ?? "";
+  const m = /\swhere\s+(.+)$/is.exec(expr);
+  return m ? m[1] : "";
+}
+
+/** The first REFS_CAP joined rows a where clause keeps (all rows without one), read part by part; null on an error. */
+function matchedRefs(count: number, rowsOf: (from: number, to: number) => Record<string, unknown>[], where: string, limits: JoinLimits): number[] | null {
+  const out: number[] = [];
+  if (!where) { for (let t = 0; t < Math.min(count, REFS_CAP); t++) out.push(t); return out; }
+  const PART = 65_536;
+  for (let a = 0; a < count && out.length < REFS_CAP; a += PART) {
+    if (limits.cancelled?.() || Date.now() > limits.deadline) return null;
+    const r = runCompute(`count where ${where}`, rowsOf(a, Math.min(count, a + PART)), { withRefs: true });
+    if (!r.ok) return null;
+    for (const i of (r.row_refs ?? []) as number[]) { if (out.length >= REFS_CAP) break; out.push(a + i); }
+  }
+  return out;
+}
 
 /** An aggregate's flat columns (count, sum, avg, min, max, median, group by); null for anything else (a listing). */
 function namedColumns(expr: string, map: ColumnMap): Set<string> | null {
@@ -1345,27 +1414,56 @@ function duplicatesStatement(ctx: { handle: string; version: number }, tables: M
   const where = i < tk.length ? raw.slice(tk[i].end).trim() : "";
   let wm: Uint8Array | null = null;
   if (where) { try { wm = tableMask(t.data, bareWhere(where, t.name)); } catch (e) { return fail((e as Error).message); } }
-  const groups = new Map<string, { key: unknown; rows: number[] }>();
-  const encoded: string[] = [];
+  // 4.7: each key a number (no object or list per key); one key column: the value is its own key
+  const vals = cols.map((c) => t.data.values(c));
+  const one = cols.length === 1;
+  const ids = new Map<unknown, number>();
+  const cnt: number[] = [], first: number[] = [];
+  const keyed: number[] = []; // the rows with a key, for the check
   let nullKeys = 0, total = 0;
-  const dRead = cols.map((c) => t.data.column(c));
   for (let n = 0; n < t.data.length; n++) {
     if (wm && !wm[n]) continue;
     total++;
-    const kv = dRead.map((f) => f(n));
-    if (kv.some((v) => v === null || v === undefined)) { nullKeys++; continue; }
-    const k = kv.map(keyPart).join("\u0001");
-    encoded.push(checkKey(kv));
-    const g = groups.get(k);
-    if (g) g.rows.push(n); else groups.set(k, { key: kv.length === 1 ? kv[0] : kv, rows: [n] });
+    let k: unknown;
+    if (one) { k = vals[0][n]; if (k === null || k === undefined) { nullKeys++; continue; } if (!isPrim(k)) k = keyPart(k); }
+    else {
+      const kv = vals.map((a) => a[n]);
+      if (kv.some((v) => v === null || v === undefined)) { nullKeys++; continue; }
+      k = kv.map(keyPart).join("\u0001");
+    }
+    keyed.push(n);
+    const g = ids.get(k);
+    if (g === undefined) { ids.set(k, cnt.length); cnt.push(1); first.push(n); } else cnt[g]++;
   }
-  const dups = [...groups.values()].filter((g) => g.rows.length > 1).sort((x, y) => y.rows.length - x.rows.length || x.rows[0] - y.rows[0]);
-  // the check: the keys sorted, runs of equal keys counted
-  encoded.sort();
+  const dupIds: number[] = [];
+  for (let g = 0; g < cnt.length; g++) if (cnt[g] > 1) dupIds.push(g);
+  dupIds.sort((x, y) => cnt[y] - cnt[x] || first[x] - first[y]);
+  // the rows of the keys listed (their first 10), from a second pass
+  const listedRows = new Map<number, number[]>(dupIds.slice(0, LISTED).map((g) => [g, []]));
+  if (listedRows.size) {
+    const idOf = (n: number): number | undefined => {
+      if (one) { const k = vals[0][n]; return ids.get(isPrim(k) ? k : keyPart(k)); }
+      return ids.get(vals.map((a) => a[n]).map(keyPart).join("\u0001"));
+    };
+    for (const n of keyed) { const g = idOf(n); const l = g === undefined ? undefined : listedRows.get(g); if (l && l.length < 10) l.push(n); }
+  }
+  const keyAt = (n: number) => (one ? vals[0][n] : vals.map((a) => a[n]));
+  const dups = dupIds.map((g) => ({ key: keyAt(first[g]), rows: { length: cnt[g] } as { length: number }, listed: listedRows.get(g) ?? [] }));
+  // the check: the rows sorted by key (type, then value), runs of equal keys counted; apart from the map above
+  const rank = (v: unknown) => (typeof v === "number" ? 0 : typeof v === "string" ? 1 : typeof v === "boolean" ? 2 : 3);
+  const cmpVal = (a: unknown, b: unknown): number => {
+    const ra = rank(a), rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    if (ra === 0) return (a as number) - (b as number);
+    if (ra === 3) { const x = JSON.stringify(a), y = JSON.stringify(b); return x < y ? -1 : x > y ? 1 : 0; }
+    return a === b ? 0 : (a as string) < (b as string) ? -1 : 1;
+  };
+  const cmpRow = (x: number, y: number): number => { for (const a of vals) { const c = cmpVal(a[x], a[y]); if (c) return c; } return 0; };
+  const sorted = Int32Array.from(keyed).sort(cmpRow);
   let runKeys = 0, runRows = 0;
-  for (let q = 0; q < encoded.length;) {
+  for (let q = 0; q < sorted.length;) {
     let e = q + 1;
-    while (e < encoded.length && encoded[e] === encoded[q]) e++;
+    while (e < sorted.length && cmpRow(sorted[e], sorted[q]) === 0) e++;
     if (e - q > 1) { runKeys++; runRows += e - q; }
     q = e;
   }
@@ -1376,7 +1474,7 @@ function duplicatesStatement(ctx: { handle: string; version: number }, tables: M
     handle: ctx.handle, version: ctx.version, expr: raw, statement: "duplicates",
     key: cols.map((c) => `${t.name}.${c}`).join(", "),
     value: dups.length, rows_in_duplicates: inDups, total_rows: total, null_keys: nullKeys,
-    keys: dups.slice(0, LISTED).map((g) => ({ key: g.key, count: g.rows.length, rows: g.rows.slice(0, 10).map((n) => sourceAt(t, n)) })),
+    keys: dups.slice(0, LISTED).map((g) => ({ key: g.key, count: g.rows.length, rows: g.listed.map((n) => sourceAt(t, n)) })),
     ...(dups.length > LISTED ? { keys_shown: LISTED } : {}),
     complete: !incomplete.length, verified,
   };
@@ -1436,7 +1534,8 @@ export function collapse(table: JoinTable, step: JoinStep): JoinTable | { error:
   // each row's group: a key's number in the order keys are first seen (one key column: the value is its own key)
   const n = table.data.length;
   const groupOf = new Int32Array(n).fill(-1);
-  const keyVals = keys.map((c) => table.data.values(c));
+  // keys read as they are needed (no array of every key: most rows' keys are dropped once counted)
+  const keyRead = keys.map((c) => table.data.column(c));
   const firstRow: number[] = [];
   const prim = new Map<unknown, number>(), other = new KeyMap<number>();
   let ng = 0, inRows = 0, nullKeys = 0;
@@ -1444,13 +1543,13 @@ export function collapse(table: JoinTable, step: JoinStep): JoinTable | { error:
     if (mask && !mask[i]) continue;
     inRows++;
     let g: number | undefined;
-    if (keyVals.length === 1) {
-      const v = keyVals[0][i];
+    if (keyRead.length === 1) {
+      const v = keyRead[0](i);
       if (v === null || v === undefined) { nullKeys++; continue; }
       if (isPrim(v)) { g = prim.get(v); if (g === undefined) { g = ng++; prim.set(v, g); firstRow.push(i); } }
       else { g = other.get([v]); if (g === undefined) { g = ng++; other.set([v], g); firstRow.push(i); } }
     } else {
-      const kv = keyVals.map((a) => a[i]);
+      const kv = keyRead.map((f) => f(i));
       if (kv.some((v) => v === null || v === undefined)) { nullKeys++; continue; }
       g = other.get(kv);
       if (g === undefined) { g = ng++; other.set(kv, g); firstRow.push(i); }
@@ -1483,7 +1582,7 @@ export function collapse(table: JoinTable, step: JoinStep): JoinTable | { error:
   const row: Record<string, unknown> = {};
   for (let g = 0; g < ng; g++) {
     const r = firstRow[g];
-    keys.forEach((c, q) => { row[c] = keyVals[q][r]; });
+    keys.forEach((c, q) => { row[c] = keyRead[q](r); });
     numeric.forEach((c, q) => { row[c] = sums[q].seen[g] ? sums[q].acc.value(g) : 0; });
     row[rowsColumn] = count[g];
     b.addRow(row);

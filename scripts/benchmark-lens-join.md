@@ -54,7 +54,7 @@ At first the flag was checked only against the tables' estimated size, and joine
 
 The lens now charges what it measured, with room to spare:
 - **Opening tables to join:** 1.25 × their estimate plus 32 MB must fit, which covers the text and the parse.
-- **Each join query, `unmatched` and `duplicates`:** about 300 bytes per row of the tables it reads (hash maps, `totals()`, the checks) is charged before anything runs. A query that does not fit is refused at once with the memory it needs. Joined rows that do not fit what is left are aggregated part by part.
+- **Each join query, `unmatched` and `duplicates`:** 120 bytes per row of the tables it reads (hash maps, `totals()`, the checks) is charged before anything runs (300 until 4.7; measured at most 80 since, see `WORK_BYTES_PER_ROW`). A query that does not fit is refused at once with the memory it needs. Joined rows that do not fit what is left are aggregated part by part.
 - **Totals keep their source rows as row numbers,** not as file:line texts. That took the 1M balance query from more than 1.4 GB of heap to less.
 
 The check uses the same benchmark with `--cap-heap`: the server's heap is capped at `--max-memory-mb`. Each question must answer or refuse; going over the cap would crash the server.

@@ -19,7 +19,17 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
   - `where` clauses on a whole table (`totals(t where ...)`, `unmatched ... where`, `duplicates ... where`, and the
     money check's recount) are evaluated 65,536 rows at a time; each row is judged on its own values, so the rows kept
     are the same, and tables above the evaluator's 1,000,000 rows no longer stop it.
-  - Memory charged against `--max-memory-mb` is what the columns hold; work memory per query is unchanged (step 2).
+  - Memory charged against `--max-memory-mb` is what the columns hold.
+- **`lens`: large joins answered part by part, from the columns (4.7 step 2).** A join of more than 65,536 rows is
+  aggregated 65,536 rows at a time, each part built with only the columns the query names, as joins above 1,000,000
+  rows already were: the same values, groups and checks, and the answer says `"streamed": "the N joined rows aggregated
+  in K parts"`. Its `row_refs` are the rows the engine lists over whole rows (the joined rows its where clause keeps,
+  the first 1,000). A form the parts cannot answer (arithmetic other than + and -, a listing) and an answer with no
+  matching rows (for the engine's hint of the values there are) run over whole rows as before.
+  - Smaller joins build their joined rows with only the columns an aggregate names; any error reruns over whole rows.
+  - `totals(t)` sums in arrays per key, exactly (the same values), and the money check adds each recounted total as
+    its exact sum instead of a fraction per joined row. The join counts its probe side's keys by number instead of a
+    map of every key, with the same recount and the same duplicate examples in the same order.
 
 ## 4.6.0 - 2027-01-01
 

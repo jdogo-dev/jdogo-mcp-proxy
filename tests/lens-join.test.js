@@ -409,11 +409,11 @@ try {
     assert.ok(!r.isError, r.text);
     const big = S.call("jdogo_ctx", { op: "query", handle: hs, expr: "count from a join b on b.k = a.k" });
     assert.ok(big.isError && /more than --max-memory-mb leaves room for/.test(big.text), big.text);
-    // a query's working memory (300 bytes a row of its tables) is charged before it runs
+    // a query's working memory (120 bytes a row of its tables since 4.7) is charged before it runs
     const two = S.multis.get(hs);
-    const short = joinQuery({ handle: hs, version: 1, tool: "t" }, two, { expr: "count from a join b on b.k = a.k" }, { maxBytes: 1_000_000, tablesBytes: 5 * 1048576, deadline: Date.now() + 9e5, timeoutSeconds: 900 });
-    assert.ok(short.isError && /reads 6000 rows and needs about 2 MB to work in, beyond the 5 MB the open tables take/.test(short.text), short.text);
-    assert.match(short.text, /Raise --max-memory-mb to about 8\b/);
+    const short = joinQuery({ handle: hs, version: 1, tool: "t" }, two, { expr: "count from a join b on b.k = a.k" }, { maxBytes: 500_000, tablesBytes: 5 * 1048576, deadline: Date.now() + 9e5, timeoutSeconds: 900 });
+    assert.ok(short.isError && /reads 6000 rows and needs about 1 MB to work in, beyond the 5 MB the open tables take/.test(short.text), short.text);
+    assert.match(short.text, /Raise --max-memory-mb to about 7\b/);
     for (const e of ["unmatched a vs b on b.k = a.k", "duplicates a on k"]) {
       const x = joinQuery({ handle: hs, version: 1, tool: "t" }, two, { expr: e }, { maxBytes: 100_000, deadline: Date.now() + 9e5, timeoutSeconds: 900 });
       assert.ok(x.isError && /needs about \d+ MB to work in/.test(x.text), x.text);
@@ -579,7 +579,53 @@ try {
     }
   }
 
-  console.log("✓ lens joins: named tables, inner and left joins, totals per key, unmatched and duplicates, per-key money check, redistribution, fan-out never passed, sources, limits, joins in parts, round 22 spellings and test sets, 200 seeds");
+  // ---------------------------------------------------------------- 4.7: part by part, the same answer as whole rows
+  {
+    const { readColumns } = require("../dist/lens-read");
+    const dir = path.join(tmp, "parts");
+    fs.mkdirSync(dir, { recursive: true });
+    let seed = 5;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const regions = ["EU", "US", "APAC", "LATAM"], methods = ["card", "wire", "cash"];
+    fs.writeFileSync(path.join(dir, "customers.csv"), "id,region\n" + Array.from({ length: 200 }, (_, i) => `${i},${regions[i % 4]}`).join("\n") + "\n");
+    fs.writeFileSync(path.join(dir, "invoices.csv"), "id,customer_id,amount,status\n" + Array.from({ length: 3000 }, (_, i) =>
+      `INV-${i},${Math.floor(rnd() * 210)},${(rnd() * 1000).toFixed(2)},${rnd() < 0.3 ? "open" : "closed"}`).join("\n") + "\n");
+    const pays = [];
+    for (let i = 0; i < 4500; i++) pays.push(`P${i},${rnd() < 0.02 ? "" : `INV-${Math.floor(rnd() * 3100)}`},${(rnd() * 500).toFixed(2)},${methods[i % 3]}`);
+    fs.writeFileSync(path.join(dir, "payments.csv"), "id,invoice_id,amount,method\n" + pays.join("\n") + "\n");
+    const tbls = new Map();
+    for (const n of ["customers", "invoices", "payments"]) {
+      const real = path.join(dir, `${n}.csv`), st = fs.statSync(real);
+      const c = readColumns(n, [{ real, shown: `${n}.csv`, size: st.size, mtimeMs: st.mtimeMs }], { budgetBytes: 1e9, readBytes: 1 << 16 });
+      tbls.set(n, { name: n, source: n, data: c.table, columns: c.columns, fileColumn: c.fileColumn, lineColumn: c.lineColumn, perFile: c.perFile, notes: c.notes });
+    }
+    const IP = "from invoices join payments on payments.invoice_id = invoices.id";
+    const LT = "from invoices left join totals(payments) on payments.invoice_id = invoices.id";
+    const IC = "from invoices join customers on customers.id = invoices.customer_id";
+    const qs = [
+      `count ${IP}`, `count ${IP} where invoices.status = "open"`, `sum(payments.amount) ${IP}`, `avg(payments.amount) ${IP} where payments.amount > 100`,
+      `min(payments.amount) ${IP}`, `max(invoices.amount) ${IP} where invoices.status = "none"`, `sum(invoices.amount - payments.amount) ${LT}`,
+      `count ${LT} where payments._rows = 0`, `top 3 group by customers.region with sum(invoices.amount) ${IC}`,
+      `bottom 2 group by customers.region with count ${IC} where invoices.status = "open"`, `group by payments.method with avg(payments.amount) ${IP}`,
+      `top 2 group by customers.region with sum(invoices.amount - payments.amount) from invoices join customers on customers.id = invoices.customer_id left join totals(payments) on payments.invoice_id = invoices.id`,
+      `count distinct(invoices.id) ${IP}`, `median(payments.amount) ${IP}`, `sum(invoices.amount * 2) ${IP}`, `invoices.id ${IP} where payments.amount > 495`,
+    ];
+    const run = (expr, streamRows) => {
+      const r = joinQuery({ handle: "h", version: 1, tool: "t" }, tbls, { expr, __jdogo_refs: 3 }, { maxBytes: 1e9, deadline: Date.now() + 6e4, timeoutSeconds: 60, streamRows });
+      const o = r.isError ? { error: r.text } : JSON.parse(r.text);
+      return o;
+    };
+    let inParts = 0;
+    for (const q of qs) {
+      const whole = run(q, Infinity), part = run(q, 500);
+      if (part.streamed) inParts++;
+      for (const k of ["streamed", "rewritten_expr", "derived_columns", "arithmetic"]) { delete whole[k]; delete part[k]; }
+      assert.deepStrictEqual(part, whole, `${q}: part by part as over whole rows`);
+    }
+    assert.ok(inParts >= 10, `${inParts} of ${qs.length} answered part by part`);
+  }
+
+  console.log("✓ lens joins: named tables, inner and left joins, totals per key, unmatched and duplicates, per-key money check, redistribution, fan-out never passed, sources, limits, joins in parts, round 22 spellings and test sets, 200 seeds, large joins part by part as over whole rows");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
