@@ -37,6 +37,8 @@ export interface StreamedTable {
   union?: StreamedUnion;
   /** 4.5D: a view adding derived columns (time buckets) to the rows of another table as they are read. */
   derive?: StreamedDerive;
+  /** 4.6: rows made as they are read (the rows of a join), never held all at once. */
+  virtual?: { read(from: number, to: number, cols?: string[]): Record<string, unknown>[] };
 }
 
 export interface StreamedDerive {
@@ -387,10 +389,14 @@ export function indexTable(path: string, kind: StreamKind, opts: IndexOptions): 
 }
 
 /** Rows from..to (exclusive), read from the file. Throws if the file changed since it was indexed. */
+/** Rows of a virtual table made at a time. */
+const VIRTUAL_BATCH = 10_000;
+
 export function readRows(t: StreamedTable, from: number, to: number, cols?: string[]): Record<string, unknown>[] {
   from = Math.max(0, from);
   to = Math.min(t.rowCount, to);
   if (to <= from) return [];
+  if (t.virtual) return t.virtual.read(from, to, cols);
   if (t.derive) return deriveRows(t.derive, readRows(t.derive.base, from, to, deriveCols(t.derive, cols)), from, cols);
   if (t.union) {
     const u = t.union, out: Record<string, unknown>[] = [];
@@ -450,6 +456,11 @@ export function readRows(t: StreamedTable, from: number, to: number, cols?: stri
 
 /** Rows from..to in runs of at most about maxBytes of file each (a single longer row is one run). */
 export function* rowBatches(t: StreamedTable, from: number, to: number, maxBytes: number, cols?: string[]): Generator<{ start: number; rows: Record<string, unknown>[] }> {
+  if (t.virtual) {
+    const end = Math.min(t.rowCount, to);
+    for (let j = Math.max(0, from); j < end; j += VIRTUAL_BATCH) yield { start: j, rows: t.virtual.read(j, Math.min(end, j + VIRTUAL_BATCH), cols) };
+    return;
+  }
   if (t.derive) {
     const d = t.derive;
     for (const b of rowBatches(d.base, from, to, maxBytes, deriveCols(d, cols))) yield { start: b.start, rows: deriveRows(d, b.rows, b.start, cols) };

@@ -61,3 +61,44 @@ export function columnsLine(files: { path: string; full: string }[]): string | n
     : `Columns: ${per.map((p) => `${p.path}: ${p.cols!.join(", ")}`).join("; ")}.`;
   return line.length <= COLUMNS_IN_DESCRIPTION ? line : null;
 }
+
+/** Files a description names: one entry per file, or one pattern for files in one folder with the same extension
+ *  and columns (round 22: twelve monthly invoice files were named, with their columns, twelve times each in the
+ *  description and the instructions, about 5,400 characters a model read before its first call). */
+export interface FileGroup { label: string; files: number; bytes: number; cols: string[] | null }
+export function fileGroups(files: { path: string; full: string; bytes?: number }[]): FileGroup[] {
+  const slash = (p: string) => p.lastIndexOf("/");
+  const dirOf = (p: string) => (slash(p) < 0 ? "" : p.slice(0, slash(p) + 1));
+  const extOf = (p: string) => { const e = extname(p); return e ? e.toLowerCase() : ""; };
+  const peeked = files.map((f) => ({ ...f, cols: peekColumns(f.full) }));
+  const byKey = new Map<string, typeof peeked>();
+  for (const f of peeked) {
+    const k = `${dirOf(f.path)}\u0000${extOf(f.path)}`;
+    const g = byKey.get(k);
+    if (g) g.push(f); else byKey.set(k, [f]);
+  }
+  const out: FileGroup[] = [];
+  const seen = new Set<string>();
+  for (const f of peeked) {
+    const k = `${dirOf(f.path)}\u0000${extOf(f.path)}`;
+    if (seen.has(k)) continue;
+    const g = byKey.get(k)!;
+    const same = g.length > 1 && extOf(f.path) !== "" && g.every((x) => x.cols && x.cols.join("\u0000") === g[0].cols!.join("\u0000"));
+    if (same) {
+      seen.add(k);
+      out.push({ label: `${dirOf(f.path)}*${extOf(f.path)}`, files: g.length, bytes: g.reduce((n, x) => n + (x.bytes ?? 0), 0), cols: g[0].cols });
+    } else out.push({ label: f.path, files: 1, bytes: f.bytes ?? 0, cols: f.cols });
+  }
+  return out;
+}
+
+/** "Columns: ..." over file groups: once when every group has the same ones, else per group; null if too long. */
+export function groupColumnsLine(groups: FileGroup[]): string | null {
+  if (!groups.length || groups.some((g) => !g.cols)) return null;
+  const key = (c: string[]) => c.join("\u0000");
+  const same = groups.every((g) => key(g.cols!) === key(groups[0].cols!));
+  const line = same
+    ? `Columns${groups.length > 1 || groups[0].files > 1 ? " (every file)" : ""}: ${groups[0].cols!.join(", ")}.`
+    : `Columns: ${groups.map((g) => `${g.label}: ${g.cols!.join(", ")}`).join("; ")}.`;
+  return line.length <= COLUMNS_IN_DESCRIPTION ? line : null;
+}

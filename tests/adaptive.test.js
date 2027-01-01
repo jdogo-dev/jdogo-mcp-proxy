@@ -295,7 +295,9 @@ function respMsg(id, text) {
     { group: "203.0.113.77", score: 104 },
     { group: "192.0.2.144", score: 94 },
   ]);
-  assert.strictEqual(secPayload.groups.length, 85); // 3 leaders + 82 tied at cutoff
+  assert.strictEqual(secPayload.groups.length, 10); // 3 leaders + the 2 places left + 5 more of the 82 tied (round 22: not all of them)
+  assert.strictEqual(secPayload.truncated, true);
+  assert.match(secPayload.tie_hint, /82 groups tie at 1, 7 named; the 3 ahead of the tie are all listed/);
   assert.strictEqual(secPayload.value[0], "198.51.100.23");
   assert.strictEqual(secPayload.value[1], "203.0.113.77");
   assert.strictEqual(secPayload.value[2], "192.0.2.144");

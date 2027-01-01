@@ -332,6 +332,19 @@ export function pickGroups(spec: GroupSpec, scores: GroupScore[]): { value: unkn
 
 /** Most groups tied at the cut that a tie answer names. */
 const MAX_TIED_RETURNED = 200;
+/** Tied groups named past the ones that fill `top N` (round 22: `top 20 group by customer_id with count` over 2,000
+ *  customers, 4 of them listed twice, named 200 groups tied at 1, three times each: 4,400 tokens for 4 groups). */
+const TIED_PAST_N = 5;
+/** How many of `tiedAll` groups a tie answer names: enough to fill the N places, and a few more. */
+export function tiedShown(limit: number, leaders: number, tiedAll: number): number {
+  return Math.min(tiedAll, MAX_TIED_RETURNED, Math.max(limit - leaders, 0) + TIED_PAST_N);
+}
+/** What to ask instead when a tie answer leaves tied groups out. */
+export function tieHint(order: string | undefined, cut: number, tiedAll: number, shown: number, leaders: number): string {
+  const op = order === "bottom" ? "<" : ">";
+  return `${tiedAll} groups tie at ${cut}, ${shown} named; ${leaders ? `the ${leaders} ahead of the tie are all listed. ` : ""}` +
+    `For only the groups ${order === "bottom" ? "below" : "above"} ${cut}, add 'having ${op} ${cut}' after the aggregate (e.g. 'group by k with count having ${op} ${cut}').`;
+}
 
 /**
  * The answer to a `top N` / `bottom N` group by whose cut falls in a tie: the groups strictly ahead of the cut, then the
@@ -344,12 +357,13 @@ export function tieAnswer(spec: GroupSpec, scores: GroupScore[]): Record<string,
   const cut = ordered[Math.min(limit, ordered.length) - 1].value;
   const leaders = ordered.filter((x) => Math.abs(x.value - cut) >= TIE && sign * x.value < sign * cut);
   const tiedAll = ordered.filter((x) => Math.abs(x.value - cut) < TIE); // equal scores: already by first appearance
-  const tied = tiedAll.slice(0, MAX_TIED_RETURNED);
+  const tied = tiedAll.slice(0, tiedShown(limit, leaders.length, tiedAll.length));
   const scored = (xs: GroupScore[]) => xs.map((x) => ({ group: x.group, score: x.value }));
   return {
     value: [...leaders, ...tied].map((x) => x.group), leaders: scored(leaders), tied: true, tied_at_position: limit,
     cutoff_score: cut, tied_at_cutoff: tied.map((x) => x.group), tied_at_cutoff_count: tiedAll.length,
-    groups: scored([...leaders, ...tied]), ...(tiedAll.length > tied.length ? { truncated: true } : {}),
+    groups: scored([...leaders, ...tied]),
+    ...(tiedAll.length > tied.length ? { truncated: true, tie_hint: tieHint(spec.order, cut, tiedAll.length, tied.length, leaders.length) } : {}),
   };
 }
 
