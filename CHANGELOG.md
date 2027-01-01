@@ -2,6 +2,25 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## Unreleased
+
+- **`lens`: joined tables held by column (4.7 step 1).** Tables opened with `paths` were one JavaScript object per row,
+  about 190 bytes a row with its file and line; they are now held by column: numbers in a `Float64Array`, repeated
+  text as dictionary codes, mostly distinct text packed as UTF-8, anything else (objects, mixed types) as before, and
+  each row's file and line as small integers. CSV, TSV and JSONL files are read a part at a time through the row index
+  of streamed handles, so a file's whole text and all its row objects are never in memory at once. On 1M invoices,
+  1.5M payments and 100k customers (82 MiB of CSV) the three tables hold 110 MiB instead of 480 MiB (44 bytes a row
+  instead of 193) and opening them peaks at 406 MiB RSS instead of 1,600 MiB.
+  - **The same answers.** Every value reads back as the in-memory reader gave it (the same numbers, strings, nulls and
+    column order), and the notes, per-file row counts and incompleteness are the same; `tests/lens-table.test.js`
+    compares every cell on each column kind and on CSV, TSV, JSONL, JSON and multi-file tables. A JSON file, or a
+    file the row index cannot read, is read whole as before and then moved into columns, so it keeps its 4.6 notes
+    and errors. An empty file still counts as 0 rows.
+  - `where` clauses on a whole table (`totals(t where ...)`, `unmatched ... where`, `duplicates ... where`, and the
+    money check's recount) are evaluated 65,536 rows at a time; each row is judged on its own values, so the rows kept
+    are the same, and tables above the evaluator's 1,000,000 rows no longer stop it.
+  - Memory charged against `--max-memory-mb` is what the columns hold; work memory per query is unchanged (step 2).
+
 ## 4.6.0 - 2027-01-01
 
 - **`lens`: tables joined in one query (4.6 step B).** `lens_open {paths: {invoices: "erp/invoices.csv", payments: "bank/*.csv"}}`

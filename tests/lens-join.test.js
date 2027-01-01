@@ -9,6 +9,7 @@ const { Lens, parseLensArgs } = require("../dist/lens");
 const { runJoin, parseFrom, tokens, collapse, columnMap, rewriteColumns, joinedRows, moneyCheck, joinQuery, ExactSum } = require("../dist/lens-join");
 const { decToText } = require("../dist/decimal");
 const { queryRows } = require("../dist/context");
+const { ColumnTable } = require("../dist/lens-table");
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lens-join-")));
 const root = path.join(tmp, "root");
@@ -424,8 +425,9 @@ try {
     const cancelled = C.call("jdogo_ctx", { op: "query", handle: hc, expr: "count from a join b on b.k = a.k" }, { cancelled: () => ++calls > 3 });
     assert.ok(cancelled.isError && /Cancelled by the client while joining b/.test(cancelled.text), cancelled.text);
     // and so does the deadline
-    const parsedA = { name: "a", rows: Array.from({ length: 10000 }, (_, i) => ({ k: i % 3, _file: "a", _line: i + 2 })), columns: ["k", "_file", "_line"], fileColumn: "_file", lineColumn: "_line" };
-    const parsedB = { name: "b", rows: Array.from({ length: 10000 }, (_, i) => ({ k: i % 3, _file: "b", _line: i + 2 })), columns: ["k", "_file", "_line"], fileColumn: "_file", lineColumn: "_line" };
+    const cols = (rows) => ColumnTable.fromRows(rows, { columns: ["k"], fileColumn: "_file", lineColumn: "_line" });
+    const parsedA = { name: "a", data: cols(Array.from({ length: 10000 }, (_, i) => ({ k: i % 3, _file: "a", _line: i + 2 }))), columns: ["k", "_file", "_line"], fileColumn: "_file", lineColumn: "_line" };
+    const parsedB = { name: "b", data: cols(Array.from({ length: 10000 }, (_, i) => ({ k: i % 3, _file: "b", _line: i + 2 }))), columns: ["k", "_file", "_line"], fileColumn: "_file", lineColumn: "_line" };
     const map = new Map([["a", parsedA], ["b", parsedB]]);
     const clause = parseFrom("count from a join b on b.k = a.k", map).clause;
     const late = runJoin(map, clause, { maxBytes: 1e9, deadline: Date.now() - 1, timeoutSeconds: 7 });
@@ -436,7 +438,7 @@ try {
   {
     const words = tokens('count where name = "from x join y" from a').filter((t) => t.kind === "word").map((t) => t.text);
     assert.deepStrictEqual(words, ["count", "where", "name", "from", "a"]);
-    const map = new Map([["a", { name: "a", rows: [], columns: ["name"], fileColumn: "_file", lineColumn: "_line" }]]);
+    const map = new Map([["a", { name: "a", data: ColumnTable.fromRows([], { columns: ["name"], fileColumn: "_file", lineColumn: "_line" }), columns: ["name"], fileColumn: "_file", lineColumn: "_line" }]]);
     const p = parseFrom('count where name = "from x join y" from a', map);
     assert.strictEqual(p.rest, 'count where name = "from x join y"');
   }
