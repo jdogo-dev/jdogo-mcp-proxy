@@ -508,6 +508,9 @@ export function main(args: string[]): void {
       try { writeFileSync(parsed.insightsJson, JSON.stringify(insightsSummary(st), null, 2) + "\n", "utf8"); } catch { /* ignore */ }
     }
     process.exitCode = code ?? (signal ? 1 : 0);
+    // The session is over: stop reading the client, so the proxy exits even if the client keeps its end of stdin
+    // open (a client that stops the proxy with a signal, such as the Vercel AI SDK's stdio transport on close()).
+    process.stdin.destroy();
   });
 }
 
