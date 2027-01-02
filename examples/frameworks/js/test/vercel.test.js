@@ -44,7 +44,7 @@ test("tools listed", async () => {
   const [orders, lens] = await Promise.all([connect(servers().orders), connect(servers().lens)]);
   try {
     const tools = { ...(await orders.tools()), ...(await lens.tools()) };
-    assert.deepEqual(Object.keys(tools).sort(), ["fail", "lens_open", "note", "orders", "slow", "two_blocks"]);
+    assert.deepEqual(Object.keys(tools).sort(), ["fail", "lens_open", "note", "orders", "orders_typed", "slow", "two_blocks"]);
     assert.equal(tools.orders.description, "All orders as JSON.");
     assert.ok(tools.lens_open.description.includes("invoices.csv"));
   } finally { await Promise.all([orders.close(), lens.close()]); }

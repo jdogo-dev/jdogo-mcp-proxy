@@ -40,7 +40,7 @@ test("tools listed (and the default prefixed names still call)", async () => {
   const c = client();
   try {
     const tools = byName(await c.getTools());
-    assert.deepEqual(Object.keys(tools).sort(), ["fail", "lens_open", "note", "orders", "slow", "two_blocks"]);
+    assert.deepEqual(Object.keys(tools).sort(), ["fail", "lens_open", "note", "orders", "orders_typed", "slow", "two_blocks"]);
     assert.equal(tools.orders.description, "All orders as JSON.");
     assert.ok(tools.lens_open.description.includes("invoices.csv"), "lens names the files in lens_open");
     const props = Object.keys(tools.lens_open.schema.properties ?? tools.lens_open.schema.shape ?? {});
@@ -49,7 +49,7 @@ test("tools listed (and the default prefixed names still call)", async () => {
   const p = client({ prefixToolNameWithServerName: true });
   try {
     const tools = byName(await p.getTools());
-    assert.deepEqual(Object.keys(tools).sort(), ["lens_lens_open", "orders_fail", "orders_note", "orders_orders", "orders_slow", "orders_two_blocks"]);
+    assert.deepEqual(Object.keys(tools).sort(), ["lens_lens_open", "orders_fail", "orders_note", "orders_orders", "orders_orders_typed", "orders_slow", "orders_two_blocks"]);
     assert.deepEqual(texts((await call(tools.orders_note, {})).content), ["Orders are final after 30 days."]);
   } finally { await p.close(); }
 });

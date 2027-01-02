@@ -61,8 +61,8 @@ jobs:
         run: '"$RUNNER_TEMP/duck/bin/python" tests/oracle/duckdb_joins.py 200'
 
   frameworks-python:
-    # The proxy under LangChain's MCP adapters and a LangChain/LangGraph agent, with a scripted model (no LLM, no
-    # cost): tools listed, results unchanged, a lens join, timeouts, clean exit (examples/frameworks/langgraph-python).
+    # The proxy under LangChain/LangGraph, the OpenAI Agents SDK and LlamaIndex, with scripted models or direct tool
+    # calls (no LLM, no cost): tools listed, results unchanged, a lens join, timeouts, clean exit (examples/frameworks).
     name: Frameworks (Python)
     runs-on: ubuntu-latest
     steps:
@@ -73,15 +73,21 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - name: LangChain and LangGraph in their own virtual environment
+      - name: One virtual environment per framework (their mcp versions differ)
         run: |
-          python3 -m venv "$RUNNER_TEMP/fw"
-          "$RUNNER_TEMP/fw/bin/pip" install --quiet -r examples/frameworks/langgraph-python/requirements-test.txt
+          for fw in langgraph-python openai-agents-python llamaindex-python; do
+            python3 -m venv "$RUNNER_TEMP/$fw"
+            "$RUNNER_TEMP/$fw/bin/pip" install --quiet -r "examples/frameworks/$fw/requirements-test.txt"
+          done
       - name: Model-free checks
-        working-directory: examples/frameworks/langgraph-python
         env:
           JDOGO_PROXY: node ${{ github.workspace }}/dist/cli.js
-        run: '"$RUNNER_TEMP/fw/bin/python" -m pytest -q -p no:cacheprovider'
+          OPENAI_API_KEY: ""
+        run: |
+          for fw in langgraph-python openai-agents-python llamaindex-python; do
+            echo "== $fw"
+            (cd "examples/frameworks/$fw" && "$RUNNER_TEMP/$fw/bin/python" -m pytest -q -p no:cacheprovider)
+          done
 
   frameworks-js:
     # The proxy under LangChain.js's MCP adapters and a LangChain.js agent, and under the Vercel AI SDK's MCP client

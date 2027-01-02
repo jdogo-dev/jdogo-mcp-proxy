@@ -142,7 +142,7 @@ def test_tools_listed():
         async with client.session("orders") as orders, client.session("lens") as lens:
             return await load_mcp_tools(orders), await load_mcp_tools(lens)
     orders, lens = run(go())
-    assert sorted(t.name for t in orders) == ["fail", "note", "orders", "slow", "two_blocks"]
+    assert sorted(t.name for t in orders) == ["fail", "note", "orders", "orders_typed", "slow", "two_blocks"]
     # with up to 40 files, lens names them in lens_open and offers only that tool (follow-ups: handle + query)
     assert [t.name for t in lens] == ["lens_open"]
     by_name = {t.name: t for t in orders + lens}
@@ -158,7 +158,7 @@ def test_prefixed_names_still_call():
         tools = {t.name: t for t in await client.get_tools(server_name="orders")}
         return sorted(tools), await call(tools["orders_note"], {})
     names, msg = run(go())
-    assert names == ["orders_fail", "orders_note", "orders_orders", "orders_slow", "orders_two_blocks"]
+    assert names == ["orders_fail", "orders_note", "orders_orders", "orders_orders_typed", "orders_slow", "orders_two_blocks"]
     assert texts(msg.content) == ["Orders are final after 30 days."]
 
 

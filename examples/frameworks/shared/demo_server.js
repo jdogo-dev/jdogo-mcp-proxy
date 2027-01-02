@@ -3,6 +3,7 @@
 //   orders      200 orders as a JSON array (the kind of result the proxy rewrites as JDogo)
 //   note        one sentence (left as it is)
 //   two_blocks  a table and a sentence in two content blocks
+//   orders_typed the orders as JSON text and as structuredContent (MCP 2025-06-18 structured output)
 //   fail        an error result (isError)
 //   slow        answers after `ms` milliseconds
 "use strict";
@@ -21,6 +22,7 @@ const TOOLS = [
   { name: "orders", description: "All orders as JSON.", inputSchema: { type: "object", properties: {} } },
   { name: "note", description: "A short note.", inputSchema: { type: "object", properties: {} } },
   { name: "two_blocks", description: "The first 50 orders and a note, in two blocks.", inputSchema: { type: "object", properties: {} } },
+  { name: "orders_typed", description: "All orders, as text and as structuredContent.", inputSchema: { type: "object", properties: {} } },
   { name: "fail", description: "Always fails.", inputSchema: { type: "object", properties: {} } },
   {
     name: "slow", description: "Answers after ms milliseconds.",
@@ -34,6 +36,7 @@ function call(name, args) {
     case "orders": return { content: [text(JSON.stringify(orders))] };
     case "note": return { content: [text("Orders are final after 30 days.")] };
     case "two_blocks": return { content: [text(JSON.stringify(orders.slice(0, 50))), text("Refunds are listed as refunded.")] };
+    case "orders_typed": return { structuredContent: { orders }, content: [text(JSON.stringify(orders))] };
     case "fail": return { isError: true, content: [text("The orders database is offline.")] };
     default: return null;
   }

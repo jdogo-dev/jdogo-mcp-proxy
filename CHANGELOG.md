@@ -12,7 +12,10 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
 - **Agent framework examples with checks that need no model** (`examples/frameworks`):
   - LangChain and LangGraph in Python (`langchain-mcp-adapters`);
   - LangChain.js and LangGraph.js (`@langchain/mcp-adapters`);
-  - the Vercel AI SDK (`@ai-sdk/mcp`).
+  - the Vercel AI SDK (`@ai-sdk/mcp`);
+  - the OpenAI Agents SDK (`MCPServerStdio`; its 5 s default timeout is too short for big `lens` joins);
+  - LlamaIndex (`llama-index-tools-mcp`, with `mcp_text.py`: an open session, and the results' text instead of their
+    Python repr).
 
   They run in the CI jobs Frameworks (Python) and Frameworks (JS).
 

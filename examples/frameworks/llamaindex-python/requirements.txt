@@ -1,0 +1,4 @@
+# The versions this example is tested with (CI: "Frameworks (Python)"). Dependabot raises them.
+llama-index-core==0.14.26
+llama-index-tools-mcp==0.7.0
+mcp==2.4.1
