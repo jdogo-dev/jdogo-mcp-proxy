@@ -1,0 +1,20 @@
+{
+  "name": "jdogo-mcp-proxy-frameworks-js",
+  "private": true,
+  "description": "The JDogo MCP proxy in LangChain.js / LangGraph.js and the Vercel AI SDK, with model-free checks",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@ai-sdk/mcp": "2.0.122",
+    "@langchain/core": "1.5.7",
+    "@langchain/langgraph": "1.8.2",
+    "@langchain/mcp-adapters": "2.0.3",
+    "ai": "7.1.23",
+    "langchain": "1.6.16"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

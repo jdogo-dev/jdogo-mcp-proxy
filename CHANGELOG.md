@@ -2,6 +2,20 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## Unreleased
+
+- **The proxy exits when stopped by a signal with stdin still open.** On SIGTERM or SIGINT the proxy passed the signal
+  to the server, which exited, but the proxy itself waited for its stdin to end. A client that closes by signalling
+  and keeps its end of the pipe open (the Vercel AI SDK's stdio transport on `close()`) was left with one proxy
+  process per connection until the app exited. Now the proxy stops reading once the server has closed.
+  `tests/signal-exit.test.js` covers the proxy and `lens`, with both signals.
+- **Agent framework examples with checks that need no model** (`examples/frameworks`):
+  - LangChain and LangGraph in Python (`langchain-mcp-adapters`);
+  - LangChain.js and LangGraph.js (`@langchain/mcp-adapters`);
+  - the Vercel AI SDK (`@ai-sdk/mcp`).
+
+  They run in the CI jobs Frameworks (Python) and Frameworks (JS).
+
 ## 4.7.0 - 2027-01-02
 
 - **`lens`: joined tables held by column (4.7 step 1).** Tables opened with `paths` were one JavaScript object per row,

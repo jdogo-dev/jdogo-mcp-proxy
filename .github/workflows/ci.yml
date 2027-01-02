@@ -82,3 +82,29 @@ jobs:
         env:
           JDOGO_PROXY: node ${{ github.workspace }}/dist/cli.js
         run: '"$RUNNER_TEMP/fw/bin/python" -m pytest -q -p no:cacheprovider'
+
+  frameworks-js:
+    # The proxy under LangChain.js's MCP adapters and a LangChain.js agent, and under the Vercel AI SDK's MCP client
+    # and generateText, with scripted or mock models (no LLM, no cost) (examples/frameworks/js).
+    name: Frameworks (JS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            examples/frameworks/js/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - name: LangChain.js, LangGraph.js and the AI SDK
+        working-directory: examples/frameworks/js
+        run: npm ci
+      - name: Model-free checks
+        working-directory: examples/frameworks/js
+        env:
+          JDOGO_PROXY: node ${{ github.workspace }}/dist/cli.js
+        run: node --test --test-timeout=90000
+

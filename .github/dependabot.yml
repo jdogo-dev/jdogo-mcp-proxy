@@ -33,3 +33,13 @@ updates:
     groups:
       frameworks-python:
         patterns: ["*"]
+  - package-ecosystem: npm
+    directory: /examples/frameworks/js
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      frameworks-js:
+        patterns: ["*"]
+
