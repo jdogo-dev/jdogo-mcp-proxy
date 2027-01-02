@@ -30,6 +30,10 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    # langchain-mcp-adapters 0.3.2 (the newest) needs mcp<2.0.0; drop this once an adapter release allows mcp 2
+    ignore:
+      - dependency-name: mcp
+        versions: [">=2.0.0"]
     groups:
       frameworks-python:
         patterns: ["*"]
