@@ -115,8 +115,8 @@ async with client.session("orders") as session:
 
 **Long `lens` joins:** a join over 5 million invoices took up to 100 s on a busy machine, so allow for it in any
 timeout. **Clients that start a process per call** (`get_tools()`, `BasicMCPClient`) keep `lens` handles between
-calls only with `--context-dir <folder> --session-id <id>`. This covers one-file and joined (`paths`) handles, but
-not pattern or streamed handles.
+calls only with `--context-dir <folder> --session-id <id>`. This covers every kind of `lens` handle: one file,
+a pattern, several joined tables (`paths`), and files streamed from disk (pattern and streamed handles unreleased, on main).
 
 ---
 
@@ -404,7 +404,7 @@ into memory, and a query over rows already in memory (both bounded by `--max-mem
 | `--max-memory-mb <N>` | `512` | Memory for open files; the least recently used close first. A CSV, TSV or JSONL file that does not fit is read from disk (below) |
 | `--max-files <N>` | `200` | Most files one pattern may open as one table (since 4.5.0) |
 | `--query-timeout-seconds <N>` | `30` | Longest a query on data read from disk may run, and the reading of a pattern's files; past it nothing is answered (since 4.5.0) |
-| `--context-dir <path>` | none | Keep handles on disk; with `--session-id <id>` they survive a restart and can be used by another lens process of the session: one-file handles with their rows, joined (`paths`) handles as a record of their tables and files that is opened again (since 4.8.0). Pattern and streamed handles stay in memory |
+| `--context-dir <path>` | none | Keep handles on disk; with `--session-id <id>` they survive a restart and can be used by another lens process of the session: one-file handles with their rows, joined (`paths`) handles as a record of their tables and files that is opened again (since 4.8.0); pattern and streamed handles the same way (unreleased). A record holds no rows, and is refused if a file changed |
 
 **Files bigger than `--max-memory-mb` (since 4.2).** A CSV, TSV or JSONL file that does not fit in memory (on disk,
 or once parsed: its size plus five times the estimate of its rows, which is what an in-memory handle peaks at, judged
@@ -424,8 +424,9 @@ headers renamed.
 Totals of parts are added as exact decimals, so a streamed `sum` or `avg` is the value one pass gives and is checked
 (`verified: "passed"`). A group-by with more than 1,000 groups in a part is added up in one pass instead of group by
 group and says `verified: "not checked: ..."`. A JSON file (one array) cannot be read row by row: one bigger than the memory
-limit is refused with a hint to save it as JSONL. A streamed handle is not written to `--context-dir`; open the file
-again after a restart, or after it changes (a handle whose file changed refuses to read it).
+limit is refused with a hint to save it as JSONL. With `--context-dir` and `--session-id`, a streamed handle is kept
+as a record with no rows (the file's path, size and time), and another lens process of the session indexes the file
+again under the same handle (unreleased). A handle whose file changed refuses to read it: open the file again.
 
 Measured on eight questions over four exported files (44,000 to 171,000 tokens each), 3 repeats per arm, against the
 agent's own tools on the same files:

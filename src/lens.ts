@@ -262,6 +262,8 @@ export class Lens {
   private readonly unions = new Map<string, UnionFile[]>();
   /** The card of each union read from disk, shown again when the same unchanged files are opened again. */
   private readonly unionCards = new Map<string, string>();
+  /** 4.8: while a pattern or streamed handle kept as a record is opened again, the handle it must keep. */
+  private reopening: string | undefined;
   /** Handles over several named tables (4.6 joins): each table's rows, with their file and line. */
   private readonly multis = new Map<string, Map<string, JoinTable>>();
   /** The memory charged for each tables handle's rows (their estimated size). */
@@ -399,6 +401,10 @@ export class Lens {
         return { isError: true, text: `Unsupported operation: freshness "${String(args.freshness)}" on a lens file handle. Lens file handles are not refreshed in 4.4; call lens_open again for the file's current contents.` };
       }
       const handle = typeof args.handle === "string" ? args.handle.trim() : "";
+      const op0 = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.slice("jdogo_".length);
+      const record = this.store.has(handle) || this.multis.has(handle) ? undefined : this.reopenRecord(handle, op0);
+      if (record && "error" in record) return { isError: true, text: record.error };
+      if (record && "released" in record) return { text: JSON.stringify({ released: true, handle }) };
       const files = this.unions.get(handle);
       if (files) {
         const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.slice("jdogo_".length);
@@ -458,6 +464,63 @@ export class Lens {
    * (table names, sources, and each file's size and time): opens the same tables again under the same handle.
    * Undefined when there is no such record; an error when the files changed since, or the tables no longer open.
    */
+  /** What a pattern or streamed handle keeps in --context-dir (persist "record"), when lens runs with it (4.8). */
+  private recordOpts(source: { pattern: string } | { path: string }, files: Array<{ real: string; size: number; mtimeMs: number }>) {
+    if (!this.cfg.contextDir) return { persist: false as const };
+    return { persist: "record" as const, reopen: { ...source, files: files.map((f) => [f.real, f.size, f.mtimeMs]) }, handle: this.reopening };
+  }
+
+  /**
+   * 4.8: a pattern or streamed handle from another lens process of this session, kept in --context-dir as a record:
+   * opened again from the same files under the same handle, or refused if a file changed (or a pattern now matches
+   * other files). undefined when the handle has no record.
+   */
+  private reopenRecord(handle: string, op: string): { ok: true } | { released: true } | { error: string } | undefined {
+    if (!this.cfg.contextDir || !/^ctx_[0-9a-f]{16}$/.test(handle)) return undefined;
+    const rec = this.store.record(handle);
+    if (!rec) return undefined;
+    if (op === "release") { this.store.release(handle); return { released: true }; }
+    const r = rec.reopen as { pattern?: unknown; path?: unknown; files?: unknown } | null;
+    const gone = (why: string) => { this.forget(handle); return { error: `Context handle "${handle}" ${why} Open the files again with lens_open.` }; };
+    const files = Array.isArray(r?.files) ? (r!.files as unknown[]).filter(Array.isArray) as unknown[][] : [];
+    const source: { pattern: string } | { path: string } | undefined =
+      typeof r?.pattern === "string" ? { pattern: r.pattern as string } : typeof r?.path === "string" ? { path: r.path as string } : undefined;
+    if (!source || !files.length) return gone("cannot be reopened (its record names no files).");
+    const changed: string[] = [];
+    for (const [real, size, mtime] of files) {
+      try {
+        const st = statSync(String(real));
+        if (st.size !== size || st.mtimeMs !== mtime) changed.push(String(real));
+      } catch { changed.push(String(real)); }
+    }
+    if (changed.length) return gone(`was opened on files that changed since (${changed.length} of them), so it is not answered from them.`);
+    this.reopening = handle;
+    let opened: { text: string; isError?: boolean };
+    try {
+      opened = "pattern" in source ? this.openUnion(source.pattern) : this.open(source.path);
+    } finally {
+      this.reopening = undefined;
+    }
+    if (opened.isError) return gone(`could not be reopened: ${opened.text}`);
+    const other = /ctx_[0-9a-f]{16}/.exec(opened.text)?.[0];
+    const now = "pattern" in source ? (this.unions.get(handle) ?? []).map((f) => [f.real, f.size, f.mtimeMs]) : undefined;
+    const same = other === handle && this.store.has(handle) &&
+      (!now || (now.length === files.length && now.every((f, i) => f[0] === files[i][0] && f[1] === files[i][1] && f[2] === files[i][2])));
+    if (!same) {
+      // read again, the files did not give the same table (a pattern that matches other files now)
+      if (other && other !== handle) this.forget(other);
+      return gone("was opened on files that changed since, so it is not answered from them.");
+    }
+    return { ok: true };
+  }
+
+  /** Drops a handle from the store (and --context-dir) and from every index lens keeps for it. */
+  private forget(handle: string): void {
+    this.store.release(handle);
+    this.streams.delete(handle); this.unions.delete(handle); this.unionCards.delete(handle);
+    this.multis.delete(handle); this.multiBytes.delete(handle);
+  }
+
   private reopenTables(handle: string): { ok: true } | { error: string } | undefined {
     if (!this.cfg.contextDir || !/^ctx_[0-9a-f]{16}$/.test(handle)) return undefined;
     const entry = this.store.get(handle);
@@ -624,7 +687,7 @@ export class Lens {
     // opening the same pattern again keeps its handle (a new version), as opening the same file does
     this.dropPrevious(tool, key, false);
     const { entry } = this.store.put(tool, key, u.rows, u.rows, undefined, fingerprint, Math.round(u.textBytes / 4), undefined, memBytes,
-      { persist: false, incomplete: u.incomplete });
+      { ...this.recordOpts({ pattern }, found.files), incomplete: u.incomplete });
     if (!this.store.get(entry.handle)) {
       return { isError: true, text: `The files matching ${pattern} could not be kept open within --max-memory-mb; raise it or use a narrower pattern.` };
     }
@@ -692,7 +755,7 @@ export class Lens {
     const sample = readRows(su.table, 0, 1);
     const memBytes = su.table.indexBytes + estimateRowBytes(sample) + 1024;
     const fingerprint = found.files.map((f) => `${f.real}\0${f.size}\0${f.mtimeMs}`).join("\n");
-    const { entry } = this.store.put(tool, key, sample, sample, undefined, fingerprint, Math.round(su.table.size / 4), undefined, memBytes, { persist: false, incomplete });
+    const { entry } = this.store.put(tool, key, sample, sample, undefined, fingerprint, Math.round(su.table.size / 4), undefined, memBytes, { ...this.recordOpts({ pattern }, found.files), incomplete });
     if (!this.store.get(entry.handle)) {
       return { isError: true, text: `The files matching ${pattern} could not be kept open within --max-memory-mb; raise it or use a narrower pattern.` };
     }
@@ -799,7 +862,7 @@ export class Lens {
     // estimate (4 characters per token) is enough for the report
     const tokens = text.length <= EXACT_TOKEN_CHARS ? countTokens(text) : Math.round(text.length / 4);
     this.dropPrevious(tool, key, false);
-    const { entry } = this.store.put(tool, key, parsed.rows, parsed.rows, undefined, text, tokens, undefined, memBytes, { incomplete: parsed.incomplete });
+    const { entry } = this.store.put(tool, key, parsed.rows, parsed.rows, undefined, text, tokens, undefined, memBytes, { incomplete: parsed.incomplete, handle: this.reopening });
     // never hand out a handle that cannot answer: the store may have had to drop it to stay within its budget
     if (!this.store.get(entry.handle)) {
       return { isError: true, text: `${p} could not be kept open within --max-memory-mb; raise it or open a smaller file.` };
@@ -825,7 +888,7 @@ export class Lens {
     const sample = readRows(t, 0, 1);
     const memBytes = t.indexBytes + estimateRowBytes(sample) + 1024;
     const fingerprint = `${path}\0${t.size}\0${t.mtimeMs}`;
-    const { entry } = this.store.put(tool, key, sample, sample, undefined, fingerprint, Math.round(t.size / 4), undefined, memBytes, { persist: false });
+    const { entry } = this.store.put(tool, key, sample, sample, undefined, fingerprint, Math.round(t.size / 4), undefined, memBytes, this.recordOpts({ path: p }, [{ real: path, size: t.size, mtimeMs: t.mtimeMs }]));
     if (!this.store.get(entry.handle)) {
       return { isError: true, text: `${p} could not be kept open within --max-memory-mb; raise it or open a smaller file.` };
     }

@@ -2,6 +2,18 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
+## Unreleased
+
+- **`lens`: pattern and streamed handles kept in `--context-dir` too.** 4.8.0 kept one-file and joined handles
+  there; a handle from `lens_open` on a pattern (`sales/*.csv`), or on a file streamed from disk, was still kept in
+  memory only, so a client that starts a new lens process for every call lost it by the next call. The folder now keeps a
+  record of these handles: the pattern or path, and each file's path, size and time. The record holds no rows and no
+  example values. Another lens process of the same session opens the files again under the same handle and gives
+  the same answers. It refuses if a file changed since, or a pattern now matches other files, and then drops the
+  record. A release from any process of the session removes it. An adaptive proxy that shares the folder never
+  answers from a record. `tests/lens-reopen-records.test.js` covers a pattern read into memory, a file streamed from
+  disk and a pattern streamed from disk.
+
 ## 4.8.0 - 2027-01-02
 
 - **The proxy exits when stopped by a signal with stdin still open.** On SIGTERM or SIGINT the proxy passed the signal
