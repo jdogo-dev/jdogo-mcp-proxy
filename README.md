@@ -86,6 +86,38 @@ the tools were found in 14 of 100 cold starts without it and in 100 of 100 with 
 start when the server fails to. `init --client codex` adds the line (marked, so `unwrap` removes it), and `doctor`
 warns about wrapped Codex servers without it.
 
+### Agent frameworks (since 4.8.0)
+
+Frameworks that connect to MCP servers over stdio take the proxy as the command, like the clients above. For each
+of the frameworks below, [examples/frameworks](examples/frameworks) has an agent over a wrapped server and `lens`,
+and tests that run it in CI without a model. The tests check that:
+- the tools are listed;
+- results reach the model byte for byte as the proxy sent them;
+- a `lens` join gives the exact balance;
+- timeouts behave as described below;
+- closing leaves no processes.
+
+```python
+# LangChain / LangGraph (langchain-mcp-adapters)
+client = MultiServerMCPClient({"orders": {"transport": "stdio", "command": "npx",
+    "args": ["-y", "@jdogo/mcp-proxy", "--", "node", "orders_server.js"]}})
+async with client.session("orders") as session:
+    tools = await load_mcp_tools(session)
+```
+
+| Framework | Tested with | Change from the defaults |
+|---|---|---|
+| LangChain / LangGraph, Python | `langchain-mcp-adapters` 0.3.2 | Use `client.session(...)`: `get_tools()` starts a new server process for every call |
+| LangChain.js / LangGraph.js | `@langchain/mcp-adapters` 2.0.3 | `defaultToolTimeout` (60 s by default); tool names get the server's name in front unless `prefixToolNameWithServerName: false` |
+| Vercel AI SDK | `@ai-sdk/mcp` 2.0.122 | None (no default timeout); 4.8.0 exits when the SDK closes it (see the changelog) |
+| OpenAI Agents SDK, Python | `openai-agents` 0.30.0 | `client_session_timeout_seconds` (5 s by default). Keep `use_structured_content` off: it gives the model `structuredContent`, which the proxy leaves as it is |
+| LlamaIndex | `llama-index-tools-mcp` 0.7.0 | Pass an open `ClientSession` to `McpToolSpec`, and return the results' text: by default the model reads the `CallToolResult`'s Python repr. [`mcp_text.py`](examples/frameworks/llamaindex-python/mcp_text.py) does both |
+
+**Long `lens` joins:** a join over 5 million invoices took up to 100 s on a busy machine, so allow for it in any
+timeout. **Clients that start a process per call** (`get_tools()`, `BasicMCPClient`) keep `lens` handles between
+calls only with `--context-dir <folder> --session-id <id>`. This covers one-file and joined (`paths`) handles, but
+not pattern or streamed handles.
+
 ---
 
 ## Measured savings on official MCP servers
@@ -372,7 +404,7 @@ into memory, and a query over rows already in memory (both bounded by `--max-mem
 | `--max-memory-mb <N>` | `512` | Memory for open files; the least recently used close first. A CSV, TSV or JSONL file that does not fit is read from disk (below) |
 | `--max-files <N>` | `200` | Most files one pattern may open as one table (since 4.5.0) |
 | `--query-timeout-seconds <N>` | `30` | Longest a query on data read from disk may run, and the reading of a pattern's files; past it nothing is answered (since 4.5.0) |
-| `--context-dir <path>` | none | Keep handles on disk; with `--session-id <id>` they survive a restart |
+| `--context-dir <path>` | none | Keep handles on disk; with `--session-id <id>` they survive a restart and can be used by another lens process of the session: one-file handles with their rows, joined (`paths`) handles as a record of their tables and files that is opened again (since 4.8.0). Pattern and streamed handles stay in memory |
 
 **Files bigger than `--max-memory-mb` (since 4.2).** A CSV, TSV or JSONL file that does not fit in memory (on disk,
 or once parsed: its size plus five times the estimate of its rows, which is what an in-memory handle peaks at, judged
