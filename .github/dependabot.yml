@@ -23,3 +23,13 @@ updates:
     groups:
       npm:
         patterns: ["*"]
+  # The framework examples' pinned versions (examples/frameworks), tested in CI "Frameworks (Python)"
+  - package-ecosystem: pip
+    directory: /examples/frameworks/langgraph-python
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      frameworks-python:
+        patterns: ["*"]

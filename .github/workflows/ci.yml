@@ -59,3 +59,26 @@ jobs:
           "$RUNNER_TEMP/duck/bin/pip" install --quiet duckdb==2.0.1
       - name: 200 seeds, lens and DuckDB
         run: '"$RUNNER_TEMP/duck/bin/python" tests/oracle/duckdb_joins.py 200'
+
+  frameworks-python:
+    # The proxy under LangChain's MCP adapters and a LangChain/LangGraph agent, with a scripted model (no LLM, no
+    # cost): tools listed, results unchanged, a lens join, timeouts, clean exit (examples/frameworks/langgraph-python).
+    name: Frameworks (Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: LangChain and LangGraph in their own virtual environment
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fw"
+          "$RUNNER_TEMP/fw/bin/pip" install --quiet -r examples/frameworks/langgraph-python/requirements-test.txt
+      - name: Model-free checks
+        working-directory: examples/frameworks/langgraph-python
+        env:
+          JDOGO_PROXY: node ${{ github.workspace }}/dist/cli.js
+        run: '"$RUNNER_TEMP/fw/bin/python" -m pytest -q -p no:cacheprovider'
