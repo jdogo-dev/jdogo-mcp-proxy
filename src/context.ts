@@ -76,6 +76,12 @@ export interface ContextEntry {
   schemaSummary: string;
   /** Which put last touched this entry (store-wide counter), so a caller can tell whether a result was stored. */
   putSeq?: number;
+  /**
+   * 4.8: how to open the data again (lens: the lens_open path and the files' sizes and times), for an entry kept in
+   * --context-dir as a record without its rows (persist "record"). Its owner reopens it; the store never answers
+   * from a record.
+   */
+  reopen?: unknown;
 }
 
 export interface RouteMetrics {
@@ -386,9 +392,16 @@ export class ContextStore {
     if (!p) return;
     const tmp = `${p}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     try {
-      const serialized = {
+      // a record (persist "record") is kept without its rows: its owner opens the data again from entry.reopen
+      const serialized = entry.reopen === undefined ? {
         ...entry,
         versions: [...entry.versions.entries()],
+      } : {
+        ...entry,
+        data: null,
+        rows: [],
+        schemaSummary: "", // it quotes example values
+        versions: [...entry.versions.entries()].map(([v, snap]) => [v, { ...snap, rows: [], data: null }]),
       };
       const text = JSON.stringify(serialized);
       if (Buffer.byteLength(text, "utf8") > this.maxDiskBytes) {
@@ -416,6 +429,8 @@ export class ContextStore {
         versions: Array<[number, VersionSnapshot]>;
       };
       if (raw.sessionId !== this.sessionId) return undefined;
+      // a record has no rows: never answered from, only reopened by its owner (see record)
+      if (raw.reopen !== undefined) return undefined;
       // the file's mtime moves on every read (touchPersisted); lastAccessedAt inside it only on writes
       const lastUse = Math.max(raw.lastAccessedAt, statSync(p).mtimeMs);
       if (this.clock() - lastUse > this.ttlMillis) {
@@ -428,6 +443,29 @@ export class ContextStore {
       this.totalBytes += entryBytes(entry);
       this.byCallKey.set(`${entry.sessionId}\0${entry.tool}\0${entry.argsKey}`, handle);
       return entry;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * 4.8: a handle kept in --context-dir as a record (persist "record"), when it is not open in this process: its tool,
+   * its reopen data and when it was last used. Only this session's, within the TTL. Nothing is loaded into the store.
+   */
+  record(handle: string): { tool: string; argsKey: string; reopen: unknown } | undefined {
+    if (this.entries.has(handle)) return undefined;
+    const p = this.persistPath(handle);
+    if (!p || !existsSync(p)) return undefined;
+    try {
+      const raw = JSON.parse(readFileSync(p, "utf8")) as Partial<ContextEntry>;
+      if (raw.sessionId !== this.sessionId || raw.reopen === undefined || typeof raw.tool !== "string") return undefined;
+      const lastUse = Math.max(Number(raw.lastAccessedAt) || 0, statSync(p).mtimeMs);
+      if (this.clock() - lastUse > this.ttlMillis) {
+        try { unlinkSync(p); } catch { /* ignore */ }
+        return undefined;
+      }
+      this.ownFiles.add(p);
+      return { tool: raw.tool, argsKey: String(raw.argsKey ?? ""), reopen: raw.reopen };
     } catch {
       return undefined;
     }
@@ -524,7 +562,10 @@ export class ContextStore {
     jsonTokens: number,
     pagedArgs?: string,
     memBytes?: number, // bytes to charge against maxBytes, when the caller knows better than the raw text's size
-    opts: { persist?: boolean; incomplete?: string } = {}, // persist: false keeps the entry out of --context-dir (its rows are not the data); incomplete: why the rows are not the whole source, so query results never say "passed"
+    // persist: false keeps the entry out of --context-dir (its rows are not the data); "record" keeps it there
+    // without its rows, with reopen saying how to open the data again (4.8); incomplete: why the rows are not the
+    // whole source, so query results never say "passed"; handle: the handle to use for a new entry (4.8, reopening)
+    opts: { persist?: boolean | "record"; reopen?: unknown; incomplete?: string; handle?: string } = {},
   ): { entry: ContextEntry; delta: DeltaDiff | null } {
     this.evictExpired();
     const now = this.clock();
@@ -575,7 +616,7 @@ export class ContextStore {
       }
       this.totalBytes -= entryBytes(prev);
     } else {
-      handle = generateOpaqueHandle();
+      handle = opts.handle && /^ctx_[0-9a-f]{16}$/.test(opts.handle) && !this.entries.has(opts.handle) ? opts.handle : generateOpaqueHandle();
       versions = new Map();
     }
 
@@ -612,6 +653,7 @@ export class ContextStore {
       lastAccessedAt: now,
       schemaSummary: summary,
       putSeq: ++this.putCount,
+      ...(opts.persist === "record" ? { reopen: opts.reopen ?? null } : {}),
     };
 
     this.entries.delete(handle);
