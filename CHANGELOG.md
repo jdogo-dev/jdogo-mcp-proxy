@@ -9,6 +9,14 @@ Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https:/
   and keeps its end of the pipe open (the Vercel AI SDK's stdio transport on `close()`) was left with one proxy
   process per connection until the app exited. Now the proxy stops reading once the server has closed.
   `tests/signal-exit.test.js` covers the proxy and `lens`, with both signals.
+- **`lens`: joined handles kept in `--context-dir`.** With `--context-dir` and `--session-id`, a handle from
+  `lens_open {paths}` was kept in memory only, so a client that starts a new lens process for every call (LangChain's
+  `get_tools()`, LlamaIndex's `BasicMCPClient`) lost it by the next call. The folder now keeps a record of the
+  handle: each table's name and source, and each file's path, size and time, with no rows. Another lens process of the
+  same session opens the same tables again under the same handle and gives the same answers. It refuses if a file
+  has changed since, or a pattern now matches other files, and then drops the record. When a lens handle is not
+  found, the answer now says to open the files again, and names `--context-dir` and `--session-id`, instead of
+  telling the agent to re-run the original tool. `tests/lens-reopen.test.js` covers this.
 - **Agent framework examples with checks that need no model** (`examples/frameworks`):
   - LangChain and LangGraph in Python (`langchain-mcp-adapters`);
   - LangChain.js and LangGraph.js (`@langchain/mcp-adapters`);

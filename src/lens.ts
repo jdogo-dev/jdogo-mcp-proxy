@@ -154,6 +154,15 @@ export function listFiles(roots: string[]): { path: string; bytes: number }[] {
 
 // ------------------------------------------------------------------ the server
 
+/**
+ * What a joined handle (paths) keeps in --context-dir to be reopened by another lens process (4.8): each table's
+ * name and source (a file or a pattern, as given), and each file's real path, size and time at lens_open. No rows.
+ */
+interface TablesRecord {
+  tables: Array<{ table: string; source: string }>;
+  files: Array<[string, number, number]>;
+}
+
 /** Folders with at most this many table files list them in lens_open's description, so no lens_list call is needed. */
 const FILES_IN_DESCRIPTION = 40;
 /** Tables one lens_open `paths` may name. */
@@ -402,6 +411,8 @@ export class Lens {
           }
         }
       }
+      const reopened = this.multis.has(handle) ? undefined : this.reopenTables(handle);
+      if (reopened && "error" in reopened) return { isError: true, text: reopened.error };
       const tables = this.multis.get(handle);
       if (tables) {
         const op = name === "jdogo_ctx" ? (typeof args.op === "string" ? args.op.trim().toLowerCase() : "") : name.slice("jdogo_".length);
@@ -435,9 +446,52 @@ export class Lens {
           }, op, args);
         }
       }
-      return executeVirtualTool(this.store, name, args, "readable");
+      const out = executeVirtualTool(this.store, name, args, "readable");
+      // the store's hint is for a proxied tool; a lens handle comes back by opening its files again
+      return out.isError ? { ...out, text: out.text.replace(" Re-run the original tool to refresh the dataset.", ` Open the files again with lens_open.${this.cfg.contextDir ? "" : " To keep handles between lens processes (a client that starts one per call), start lens with --context-dir and --session-id."}`) } : out;
     }
     return { isError: true, text: `Unknown tool: ${name}` };
+  }
+
+  /**
+   * 4.8: a joined handle (paths) opened by another lens process of this session, kept in --context-dir as a record
+   * (table names, sources, and each file's size and time): opens the same tables again under the same handle.
+   * Undefined when there is no such record; an error when the files changed since, or the tables no longer open.
+   */
+  private reopenTables(handle: string): { ok: true } | { error: string } | undefined {
+    if (!this.cfg.contextDir || !/^ctx_[0-9a-f]{16}$/.test(handle)) return undefined;
+    const entry = this.store.get(handle);
+    if (!entry || !entry.tool.startsWith("lens_open tables ")) return undefined;
+    const record = entry.data as Partial<TablesRecord> | null;
+    const paths: Record<string, string> = {};
+    for (const t of Array.isArray(record?.tables) ? record!.tables : []) {
+      if (typeof t?.table === "string" && typeof t?.source === "string") paths[t.table] = t.source;
+    }
+    const gone = (why: string) => { this.store.release(handle); return { error: `Context handle "${handle}" ${why} Open the tables again with lens_open (paths).` }; };
+    if (Object.keys(paths).length < 2) return gone("cannot be reopened (its record names no tables).");
+    // the files as they were at lens_open: size and time, the same check as on a handle kept in memory
+    const changed: string[] = [];
+    for (const f of Array.isArray(record?.files) ? record!.files : []) {
+      const [real, size, mtime] = Array.isArray(f) ? f : [];
+      try {
+        const st = statSync(String(real));
+        if (st.size !== size || st.mtimeMs !== mtime) changed.push(String(real));
+      } catch { changed.push(String(real)); }
+    }
+    if (!Array.isArray(record?.files) || !record!.files.length) return gone("cannot be reopened (its record names no files).");
+    if (changed.length) return gone(`was opened on files that changed since (${changed.length} of them), so it is not answered from them.`);
+    const recorded = entry.fingerprint;
+    const opened = this.openTables(paths);
+    if (opened.isError) return gone(`could not be reopened: ${opened.text}`);
+    const other = /ctx_[0-9a-f]{16}/.exec(opened.text)?.[0];
+    if (other !== handle || this.store.get(handle)?.fingerprint !== recorded) {
+      // read again, the files did not give the same tables (a pattern that matches other files now)
+      for (const h of new Set([handle, other].filter((x): x is string => !!x))) {
+        this.store.release(h); this.multis.delete(h); this.multiBytes.delete(h); this.unions.delete(h);
+      }
+      return { error: `Context handle "${handle}" was opened on files that changed since, so it is not answered from them. Open the tables again with lens_open (paths).` };
+    }
+    return { ok: true };
   }
 
   /**
@@ -498,7 +552,10 @@ export class Lens {
     const summary = [...tables.values()].map((t) => ({ table: t.name, source: t.source, rows: t.data.length, columns: t.columns.length }));
     const incomplete = [...tables.values()].filter((t) => t.incomplete).map((t) => `${t.name}: ${t.incomplete}`).join("; ") || undefined;
     this.dropPrevious(tool, key, false);
-    const { entry } = this.store.put(tool, key, summary, summary, undefined, fingerprint, 0, undefined, used, { persist: false, ...(incomplete ? { incomplete } : {}) });
+    // 4.8: with --context-dir the entry is kept on disk as a record to reopen from (table names and sources, files'
+    // sizes and times, no rows), so another lens process in the same session can answer on the handle
+    const record: TablesRecord = { tables: summary.map((t) => ({ table: t.table, source: t.source })), files: all.map((f) => [f.real, f.size, f.mtimeMs]) };
+    const { entry } = this.store.put(tool, key, record, summary, undefined, fingerprint, 0, undefined, used, incomplete ? { incomplete } : {});
     if (!this.store.get(entry.handle)) return { isError: true, text: `The tables could not be kept open within --max-memory-mb; raise it or open smaller files.` };
     this.multis.set(entry.handle, tables);
     this.multiBytes.set(entry.handle, used);

@@ -28,7 +28,9 @@ async with client.session("lens") as lens:
 ```
 
 If you must use `get_tools()`, add `--context-dir <folder> --session-id <id>` to the proxy, so handles are kept on
-disk between processes. In 4.7 this works for a handle of one file, not for joined tables (`paths`).
+disk between processes. This works for a handle of one file and, since 4.8, for joined tables (`paths`): the
+folder keeps a small record of the tables and their files, no rows, and the next process opens them again (and
+refuses if a file has changed since).
 
 ## Long calls
 

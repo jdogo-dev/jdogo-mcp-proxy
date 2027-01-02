@@ -12,7 +12,8 @@ python agent.py "How much is still owed on the invoices?"
 
 1. **Keep a session open.** `BasicMCPClient` starts a new server process for every tool call, so a `lens` handle is
    gone by the next call ("not found or expired"), and tables are parsed again each time. `McpToolSpec` also takes an
-   open `mcp.ClientSession`, which the example opens with `stdio_client` and passes in.
+   open `mcp.ClientSession`, which the example opens with `stdio_client` and passes in. If you keep `BasicMCPClient`, add
+   `--context-dir <folder> --session-id <id>` to the proxy, so handles, joined ones too since 4.8, last between calls.
 2. **Give the model the text.** `McpToolSpec`'s tools return the MCP `CallToolResult`, which the model reads as its
    Python repr:
 

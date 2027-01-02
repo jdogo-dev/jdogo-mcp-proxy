@@ -8,7 +8,7 @@ What is checked:
 4. long calls: a call longer than the read timeout fails with a clear error; without one, it completes
 5. clean exit: closing the session stops the proxy and the server
 6. get_tools(): each tool call is a new process, so a handle is gone by the next call unless the proxy keeps it on
-   disk (--context-dir with --session-id); in 4.7 that works for one file, not for joined tables (paths)
+   disk (--context-dir with --session-id), for one file and, since 4.8, for joined tables (paths)
 """
 import asyncio
 import csv
@@ -295,6 +295,7 @@ def lens_by_get_tools(extra: list[str], opened_with: dict, query: str) -> ToolMe
 def test_get_tools_loses_the_handle_without_a_context_dir():
     msg = lens_by_get_tools([], {"path": "invoices.csv"}, "count")
     assert msg.status == "error" and "not found or expired" in texts(msg.content)[0]
+    assert "--context-dir and --session-id" in texts(msg.content)[0], "says how to keep handles"
 
 
 def test_get_tools_keeps_a_file_handle_with_a_context_dir():
@@ -305,8 +306,6 @@ def test_get_tools_keeps_a_file_handle_with_a_context_dir():
     shutil.rmtree(ctx)
 
 
-@pytest.mark.xfail(strict=True, reason="4.7: handles of joined tables (paths) are not kept in --context-dir; "
-                                       "use a session that stays open (client.session)")
 def test_get_tools_keeps_a_joined_handle_with_a_context_dir():
     ctx = tempfile.mkdtemp(prefix="jdogo-ctx-")
     try:
