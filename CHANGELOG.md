@@ -2,7 +2,7 @@
 
 Changes to `@jdogo/mcp-proxy`. Until 4.0.0 the proxy lived in [jdogo-js](https://github.com/jdogo-dev/jdogo-js) (`mcp-proxy/`); this repository keeps that history. Releases are tagged `vX.Y.Z` here (earlier tags were `mcp-proxy-vX.Y.Z` in jdogo-js).
 
-## Unreleased
+## 4.8.0 - 2027-01-02
 
 - **The proxy exits when stopped by a signal with stdin still open.** On SIGTERM or SIGINT the proxy passed the signal
   to the server, which exited, but the proxy itself waited for its stdin to end. A client that closes by signalling
